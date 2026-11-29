@@ -11,7 +11,7 @@
 
 
 <link rel="search" type="application/opensearchdescription+xml" title="Copacetic" href="/copacetic/website/opensearch.xml"><link rel="stylesheet" href="/copacetic/website/assets/css/styles.badf9b53.css">
-<script src="/copacetic/website/assets/js/runtime~main.fab87270.js" defer="defer"></script>
+<script src="/copacetic/website/assets/js/runtime~main.13c3eb82.js" defer="defer"></script>
 <script src="/copacetic/website/assets/js/main.570ffb81.js" defer="defer"></script>
 </head>
 <body>
@@ -47,7 +47,7 @@
 <li class=""><a href="https://github.com/fatih/vim-go" target="_blank" rel="noopener noreferrer" class="">Vim</a></li>
 <li class=""><a href="https://zed.dev/docs/languages/go" target="_blank" rel="noopener noreferrer" class="">Zed</a></li>
 </ul>
-<p>After choosing your IDE, we should install <a href="https://github.com/mvdan/gofumpt" target="_blank" rel="noopener noreferrer" class="">gofumpt</a>. It&#x27;s a stricter formatter than <code>gofmt</code> which Copacetic requires to pass all tests. Once installed, you may optionally set it up to run in your IDE of choice by following the instructions about halfway down the page.</p>
+<p>Run <code>make setup</code> to install the pinned versions of <a href="https://github.com/mvdan/gofumpt" target="_blank" rel="noopener noreferrer" class="">gofumpt</a> and golangci-lint used by the project. These tools are installed with <code>go install</code> to <code>GOBIN</code>, or to <code>$(go env GOPATH)/bin</code> when <code>GOBIN</code> is unset; that directory must be on your <code>PATH</code>. Editor integration is optional and described in the <a href="https://github.com/mvdan/gofumpt#installation" target="_blank" rel="noopener noreferrer" class="">gofumpt README</a>. Run <code>make format</code> to format the code.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="docker-setup">Docker Setup<a href="#docker-setup" class="hash-link" aria-label="Direct link to Docker Setup" title="Direct link to Docker Setup" translate="no">​</a></h3>
 <p>Copacetic requires Docker for patching images. To install Docker, follow the <a href="https://docs.docker.com/engine/install/" target="_blank" rel="noopener noreferrer" class="">Docker installation guide</a>.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="tests">Tests<a href="#tests" class="hash-link" aria-label="Direct link to Tests" title="Direct link to Tests" translate="no">​</a></h3>
@@ -55,7 +55,7 @@
 <ul>
 <li class="">Pass unit tests via <code>make test</code>.</li>
 <li class="">Lint cleanly via <code>make lint</code>.</li>
-<li class="">Be formatted with <code>gofumpt</code>.</li>
+<li class="">Be formatted with <code>gofumpt</code> via <code>make format</code>.</li>
 </ul>
 <p>Pull requests will also be expected to pass the PR functional tests specified by <code>.github/workflows/build.yml</code>.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="pull-requests">Pull Requests<a href="#pull-requests" class="hash-link" aria-label="Direct link to Pull Requests" title="Direct link to Pull Requests" translate="no">​</a></h3>
