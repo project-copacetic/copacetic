@@ -42,7 +42,7 @@ var finalizeDPKGStatusScript []byte
 
 const (
 	dpkgLibPath        = "/var/lib/dpkg"
-	dpkgStatusPath     = dpkgLibPath + "/status"
+	dpkgStatusPath     = DPKGStatusPath
 	dpkgStatusFolder   = dpkgLibPath + "/status.d"
 	chiselManifestPath = "/var/lib/chisel/manifest.wall"
 	dpkgDownloadPath   = "/copa-dpkg-downloads"

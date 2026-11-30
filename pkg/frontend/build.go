@@ -74,14 +74,7 @@ func copyFrontendResultMetadata(destination, source *gwclient.Result) {
 }
 
 func rejectTargetedNativeChiselState(ctx context.Context, client gwclient.Client, state *llb.State, platform *ocispecs.Platform) error {
-	manifestExists, err := common.StateFileExists(ctx, client, state, platform, pkgmgr.NativeChiselManifestPath)
-	if err != nil {
-		return errors.Wrap(err, "failed to inspect target image for native Chisel metadata")
-	}
-	if manifestExists {
-		return errors.New(pkgmgr.NativeChiselTargetedPatchError)
-	}
-	return nil
+	return common.CheckTargetedNativeChiselForReport(ctx, client, state, platform)
 }
 
 // frontendResultAnnotations combines annotations produced by a successful

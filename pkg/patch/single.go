@@ -38,7 +38,7 @@ const (
 	LINUX       = "linux"
 )
 
-var errNativeChiselTargetedPatch = errors.New(pkgmgr.NativeChiselTargetedPatchError)
+var errNativeChiselTargetedPatch = pkgmgr.ErrNativeChiselTargetedPatch
 
 type buildkitBuildClient interface {
 	Build(context.Context, client.SolveOpt, string, gwclient.BuildFunc, chan *client.SolveStatus) (*client.SolveResponse, error)
@@ -522,30 +522,26 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 }
 
 func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuildClient, image string, platform *ispec.Platform) error {
-	var manifestExists bool
+	var preflightErr error
 	_, err := bkClient.Build(ctx, authenticatedSolveOpt(), copaProduct, func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
 		config, err := buildkit.InitializeBuildkitConfig(ctx, c, image, platform)
 		if err != nil {
 			return nil, err
 		}
 
-		manifestExists, err = common.StateFileExists(
+		preflightErr = common.CheckTargetedNativeChiselForReport(
 			ctx,
 			c,
 			currentSuppliedImageState(config),
 			platform,
-			pkgmgr.NativeChiselManifestPath,
 		)
-		if err != nil {
-			return nil, err
-		}
 		return gwclient.NewResult(), nil
 	}, nil)
 	if err != nil {
 		return fmt.Errorf("inspect target image for native Chisel metadata: %w", err)
 	}
-	if manifestExists {
-		return errNativeChiselTargetedPatch
+	if preflightErr != nil {
+		return preflightErr
 	}
 	return nil
 }

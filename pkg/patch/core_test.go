@@ -41,6 +41,7 @@ const (
 type recordedBaseNativePatchedGateway struct {
 	gwclient.Client
 	inspectedImage string
+	statusExists   bool
 }
 
 func (c *recordedBaseNativePatchedGateway) ResolveImageConfig(
@@ -79,19 +80,26 @@ func (c *recordedBaseNativePatchedGateway) Solve(
 	}
 
 	result := gwclient.NewResult()
-	result.SetRef(&nativeManifestTestReference{exists: c.inspectedImage == testNativeSuppliedImage})
+	result.SetRef(&nativeManifestTestReference{
+		exists:       c.inspectedImage == testNativeSuppliedImage,
+		statusExists: c.statusExists,
+	})
 	return result, nil
 }
 
 type nativeManifestTestReference struct {
 	gwclient.Reference
-	exists bool
+	exists       bool
+	statusExists bool
 }
 
 func (r *nativeManifestTestReference) StatFile(
 	_ context.Context,
 	req gwclient.StatRequest,
 ) (*fsutiltypes.Stat, error) {
+	if req.Path == pkgmgr.DPKGStatusPath && !r.statusExists {
+		return nil, &os.PathError{Op: "stat", Path: req.Path, Err: fs.ErrNotExist}
+	}
 	if r.exists {
 		return &fsutiltypes.Stat{Path: req.Path}, nil
 	}
@@ -548,10 +556,13 @@ func TestPreflightReportForNativeChiselRejectsEveryReportKind(t *testing.T) {
 			ref := new(mocks.MockReference)
 			result := gwclient.NewResult()
 			result.SetRef(ref)
-			client.On("Solve", mock.Anything, mock.Anything).Return(result, nil).Once()
+			client.On("Solve", mock.Anything, mock.Anything).Return(result, nil).Twice()
 			ref.On("StatFile", mock.Anything, mock.MatchedBy(func(req gwclient.StatRequest) bool {
 				return req.Path == pkgmgr.NativeChiselManifestPath
 			})).Return(&fsutiltypes.Stat{Path: pkgmgr.NativeChiselManifestPath}, nil).Once()
+			ref.On("StatFile", mock.Anything, mock.MatchedBy(func(req gwclient.StatRequest) bool {
+				return req.Path == pkgmgr.DPKGStatusPath
+			})).Return((*fsutiltypes.Stat)(nil), fs.ErrNotExist).Once()
 
 			config := &buildkit.Config{ImageState: llb.Scratch()}
 			platform := &types.PatchPlatform{Platform: v1.Platform{OS: "linux", Architecture: "amd64"}}
@@ -562,6 +573,31 @@ func TestPreflightReportForNativeChiselRejectsEveryReportKind(t *testing.T) {
 			ref.AssertExpectations(t)
 		})
 	}
+}
+
+func TestPreflightReportForNativeChiselAllowsBothMarkers(t *testing.T) {
+	client := new(mocks.MockGWClient)
+	ref := new(mocks.MockReference)
+	result := gwclient.NewResult()
+	result.SetRef(ref)
+	client.On("Solve", mock.Anything, mock.Anything).Return(result, nil).Twice()
+	ref.On("StatFile", mock.Anything, mock.MatchedBy(func(req gwclient.StatRequest) bool {
+		return req.Path == pkgmgr.NativeChiselManifestPath
+	})).Return(&fsutiltypes.Stat{Path: pkgmgr.NativeChiselManifestPath}, nil).Once()
+	ref.On("StatFile", mock.Anything, mock.MatchedBy(func(req gwclient.StatRequest) bool {
+		return req.Path == pkgmgr.DPKGStatusPath
+	})).Return(&fsutiltypes.Stat{Path: pkgmgr.DPKGStatusPath}, nil).Once()
+
+	config := &buildkit.Config{ImageState: llb.Scratch()}
+	platform := &types.PatchPlatform{Platform: v1.Platform{OS: "linux", Architecture: "amd64"}}
+	updates := &unversioned.UpdateManifest{
+		Metadata:  unversioned.Metadata{OS: unversioned.OS{Type: utils.OSTypeUbuntu, Version: "24.04"}},
+		OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2.39-0ubuntu8.6"}},
+	}
+
+	require.NoError(t, preflightReportForNativeChisel(t.Context(), client, config, platform, updates))
+	client.AssertExpectations(t)
+	ref.AssertExpectations(t)
 }
 
 func TestPreflightReportForNativeChiselUsesNativeSuppliedPatchedImage(t *testing.T) {
@@ -582,6 +618,25 @@ func TestPreflightReportForNativeChiselUsesNativeSuppliedPatchedImage(t *testing
 	})
 
 	require.EqualError(t, err, pkgmgr.NativeChiselTargetedPatchError)
+	assert.Equal(t, testNativeSuppliedImage, client.inspectedImage)
+}
+
+func TestPreflightReportForNativeChiselWithBothMarkersUsesNativeSuppliedPatchedImage(t *testing.T) {
+	client := &recordedBaseNativePatchedGateway{statusExists: true}
+	platform := &types.PatchPlatform{Platform: v1.Platform{OS: "linux", Architecture: "amd64"}}
+	config, err := buildkit.InitializeBuildkitConfig(
+		t.Context(),
+		client,
+		testNativeSuppliedImage,
+		&platform.Platform,
+	)
+	require.NoError(t, err)
+
+	updates := &unversioned.UpdateManifest{
+		Metadata:  unversioned.Metadata{OS: unversioned.OS{Type: utils.OSTypeUbuntu, Version: "24.04"}},
+		OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2.39-0ubuntu8.6"}},
+	}
+	require.NoError(t, preflightReportForNativeChisel(t.Context(), client, config, platform, updates))
 	assert.Equal(t, testNativeSuppliedImage, client.inspectedImage)
 }
 

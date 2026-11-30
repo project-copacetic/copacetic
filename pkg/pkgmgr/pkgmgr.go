@@ -2,6 +2,7 @@ package pkgmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,7 +33,12 @@ const (
 	ChiselVersionAnnotation        = "sh.copa.chisel.version"
 	NativeChiselTargetedPatchError = "targeted patching of native Chisel manifests is not supported; omit --report to run a comprehensive Chisel update"
 	NativeChiselManifestPath       = "/var/lib/chisel/manifest.wall"
+	DPKGStatusPath                 = "/var/lib/dpkg/status"
 )
+
+// ErrNativeChiselTargetedPatch is returned when a report-driven patch would
+// re-cut a native Chisel manifest whose dpkg status file is absent.
+var ErrNativeChiselTargetedPatch = errors.New(NativeChiselTargetedPatchError)
 
 type PackageManager interface {
 	InstallUpdates(context.Context, *unversioned.UpdateManifest, bool) (*llb.State, []string, error)
