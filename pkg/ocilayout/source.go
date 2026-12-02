@@ -109,15 +109,20 @@ func Open(ctx context.Context, inputPath, outputPath, selector string) (*Source,
 		named, _ = reference.ParseNormalizedNamed(selector)
 	}
 	source := &Source{Path: input, store: newReadOnlyStore(input)}
-	desc, err := source.selectDescriptor(ctx, index.Manifests, selector, named)
+	desc, child, err := source.selectDescriptor(ctx, index.Manifests, selector, named)
 	if err != nil {
 		return nil, err
 	}
 	// Validate every alias of the selected content, including aliases with a
 	// different name or filtered media/artifact type. Selection must not hide
-	// contradictory declarations by choosing the first descriptor.
-	aliases := descriptorsMatching(index.Manifests, func(alias ocispec.Descriptor) bool { return alias.Digest == desc.Digest })
-	compatible, err := requireUniqueSelection(aliases, "digest "+desc.Digest.String(), index.Manifests)
+	// contradictory declarations by choosing the first descriptor. A platform
+	// manifest selected inside an index is aliased by that index's entries.
+	aliasScope := index.Manifests
+	if child != nil {
+		aliasScope = child.entries
+	}
+	aliases := descriptorsMatching(aliasScope, func(alias ocispec.Descriptor) bool { return alias.Digest == desc.Digest })
+	compatible, err := requireUniqueSelection(aliases, "digest "+desc.Digest.String(), aliasScope)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +136,9 @@ func Open(ctx context.Context, inputPath, outputPath, selector string) (*Source,
 	pathSum := sha256.Sum256([]byte(input + "\x00" + desc.Digest.String()))
 	source.StoreID = "copa-oci-" + hex.EncodeToString(pathSum[:8])
 	source.Reference = sourceReference(index.Manifests, desc.Digest)
+	if child != nil {
+		source.Reference = child.reference()
+	}
 	source.Descriptor = desc
 	if err := source.validateReachableImage(ctx, &desc); err != nil {
 		return nil, fmt.Errorf("validate selected OCI image %s: %w", desc.Digest, err)
@@ -363,11 +371,11 @@ func lexicallyWithin(root, target string) bool {
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
-func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Descriptor, rawSelector string, named reference.Named) (ocispec.Descriptor, error) {
+func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Descriptor, rawSelector string, named reference.Named) (ocispec.Descriptor, *indexChild, error) {
 	var candidates []ocispec.Descriptor
 	for _, desc := range descriptors {
 		if err := ctx.Err(); err != nil {
-			return ocispec.Descriptor{}, err
+			return ocispec.Descriptor{}, nil, err
 		}
 		if isArtifactDescriptor(&desc) || (!isImageManifest(desc.MediaType) && !isImageIndex(desc.MediaType)) {
 			continue
@@ -380,7 +388,7 @@ func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Des
 		}
 		err := s.readJSONBlob(ctx, &desc, &body)
 		if contextErr := ctx.Err(); contextErr != nil {
-			return ocispec.Descriptor{}, contextErr
+			return ocispec.Descriptor{}, nil, contextErr
 		}
 		// Only a verified body can establish an artifact. Keep unreadable or
 		// corrupt descriptors as candidates so their validation remains scoped
@@ -402,9 +410,10 @@ func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Des
 			}
 		}
 		if len(images) == 1 {
-			return requireUniqueSelection(candidates, "implicit image", candidates)
+			desc, err := requireUniqueSelection(candidates, "implicit image", candidates)
+			return desc, nil, err
 		}
-		return ocispec.Descriptor{}, fmt.Errorf("OCI layout contains %d top-level images; use --image to select one of: %s", len(images), availableDescriptors(images))
+		return ocispec.Descriptor{}, nil, fmt.Errorf("OCI layout contains %d top-level images; use --image to select one of: %s", len(images), availableDescriptors(images))
 	}
 
 	var selectedDigest digest.Digest
@@ -415,7 +424,18 @@ func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Des
 	}
 	if selectedDigest != "" {
 		matches := descriptorsMatching(descriptors, func(desc ocispec.Descriptor) bool { return desc.Digest == selectedDigest })
-		return requireUniqueSelection(matches, "digest "+selectedDigest.String(), candidates)
+		if len(matches) == 0 {
+			child, err := s.selectIndexChild(ctx, candidates, selectedDigest)
+			if err != nil {
+				return ocispec.Descriptor{}, nil, err
+			}
+			if child != nil {
+				desc, err := requireUniqueSelection(child.entries, "digest "+selectedDigest.String(), child.entries)
+				return desc, child, err
+			}
+		}
+		desc, err := requireUniqueSelection(matches, "digest "+selectedDigest.String(), candidates)
+		return desc, nil, err
 	}
 
 	names := []string{rawSelector}
@@ -445,9 +465,72 @@ func (s *Source) selectDescriptor(ctx context.Context, descriptors []ocispec.Des
 		return err == nil && named != nil && imageRef.Name() == named.Name()
 	})
 	if len(matches) > 0 {
-		return requireUniqueSelection(matches, "selector "+rawSelector, candidates)
+		desc, err := requireUniqueSelection(matches, "selector "+rawSelector, candidates)
+		return desc, nil, err
 	}
-	return ocispec.Descriptor{}, fmt.Errorf("OCI layout selector %q is ambiguous or unavailable; choose one of: %s", rawSelector, availableDescriptors(candidates))
+	return ocispec.Descriptor{}, nil, fmt.Errorf("OCI layout selector %q is ambiguous or unavailable; choose one of: %s", rawSelector, availableDescriptors(candidates))
+}
+
+// indexChild is a platform manifest selected by digest from inside one or more
+// top-level image indexes.
+type indexChild struct {
+	entries []ocispec.Descriptor // index entries listing the selected digest
+	parents []ocispec.Descriptor // top-level descriptors of those indexes
+}
+
+// selectIndexChild finds a platform manifest by digest one level below the
+// top-level image indexes, as a registry resolves a platform digest. Index
+// bodies are digest-verified, and an unreadable index fails the selection
+// instead of hiding a match.
+func (s *Source) selectIndexChild(ctx context.Context, candidates []ocispec.Descriptor, selected digest.Digest) (*indexChild, error) {
+	var child indexChild
+	for _, parent := range candidates {
+		if !isImageIndex(parent.MediaType) {
+			continue
+		}
+		var index ocispec.Index
+		if err := s.readJSONBlob(ctx, &parent, &index); err != nil {
+			return nil, fmt.Errorf("read image index %s: %w", parent.Digest, err)
+		}
+		if index.ArtifactType != "" {
+			continue
+		}
+		listed := false
+		for _, entry := range index.Manifests {
+			if entry.Digest == selected && isImageManifest(entry.MediaType) && !isArtifactDescriptor(&entry) {
+				child.entries = append(child.entries, entry)
+				listed = true
+			}
+		}
+		if listed {
+			child.parents = append(child.parents, parent)
+		}
+	}
+	if len(child.entries) == 0 {
+		return nil, nil
+	}
+	return &child, nil
+}
+
+// reference names the selected platform manifest after the index that lists
+// it, without the index digest. Indexes with different digests give no name.
+func (c *indexChild) reference() reference.Named {
+	for _, parent := range c.parents {
+		if parent.Digest != c.parents[0].Digest {
+			return nil
+		}
+	}
+	named := sourceReference(c.parents, c.parents[0].Digest)
+	if _, digested := named.(reference.Digested); !digested {
+		return named
+	}
+	trimmed := reference.TrimNamed(named)
+	if tagged, ok := named.(reference.Tagged); ok {
+		if withTag, err := reference.WithTag(trimmed, tagged.Tag()); err == nil {
+			return withTag
+		}
+	}
+	return trimmed
 }
 
 // sourceReference derives a portable name from producer metadata, independently

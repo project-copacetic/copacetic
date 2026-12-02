@@ -68,6 +68,8 @@ copa patch --input-oci-layout ./layout --image example.com/acme/app:1.0 --oci-di
 
 The selector can be a full image name (`io.containerd.image.name`), a tag (`org.opencontainers.image.ref.name`), or a digest such as `sha256:...`. It must match exactly one image; otherwise Copa fails and lists the available selectors.
 
+A digest can also name one platform manifest inside a top-level index, as a registry resolves `image@sha256:...` for a single platform. Copa then patches only that platform and writes a single-platform image, named after the index. To keep the other platforms in the output, select the index and use `--platform` instead.
+
 ### Naming the Output
 
 The output name comes from the selected image's `io.containerd.image.name` annotation, using the usual `--tag` and `--tag-suffix` rules. A bare tag such as `1.25.3` or `latest`, which is what `skopeo copy` writes, does not include a repository, so in that case pass a full reference with `--tag`, as in the example above. Naming only labels the output. It never pushes the image or records the local layout path.
