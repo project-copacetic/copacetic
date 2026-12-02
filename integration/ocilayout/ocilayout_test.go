@@ -491,6 +491,25 @@ func TestOCILayoutRoundTrip(t *testing.T) {
 		}
 	})
 
+	t.Run("platform manifest digest inside index", func(t *testing.T) {
+		input := writeLayout(t, images, true, true)
+		before := snapshot(t, input)
+		selected, err := openLayout(t, input).PlatformDescriptor(t.Context(), &ocispec.Platform{OS: linuxOS, Architecture: amd64Arch})
+		require.NoError(t, err)
+		opts := options(input, filepath.Join(t.TempDir(), "output"))
+		opts.Image = selected.Digest.String()
+		require.NoError(t, patch.Patch(t.Context(), opts))
+		assert.Equal(t, before, snapshot(t, input))
+		output := openLayout(t, opts.OCIDir)
+		found, err := output.Platforms(t.Context())
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		assert.Equal(t, amd64Arch, found[0].Architecture)
+		patched, err := output.PlatformDescriptor(t.Context(), &found[0])
+		require.NoError(t, err)
+		assert.NotEqual(t, selected.Digest, patched.Digest)
+	})
+
 	t.Run("reportless output does not produce VEX", func(t *testing.T) {
 		for _, multi := range []bool{false, true} {
 			input := writeLayout(t, images, multi, false)
