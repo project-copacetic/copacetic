@@ -11,7 +11,7 @@
 
 
 <link rel="search" type="application/opensearchdescription+xml" title="Copacetic" href="/copacetic/website/opensearch.xml"><link rel="stylesheet" href="/copacetic/website/assets/css/styles.8b7f29ff.css">
-<script src="/copacetic/website/assets/js/runtime~main.717f7ec4.js" defer="defer"></script>
+<script src="/copacetic/website/assets/js/runtime~main.a2be8a45.js" defer="defer"></script>
 <script src="/copacetic/website/assets/js/main.df1a377e.js" defer="defer"></script>
 </head>
 <body>
@@ -46,6 +46,7 @@
 <p>If the layout contains several images, select one with <code>--image</code>:</p>
 <div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#F8F8F2;--prism-background-color:#282A36"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#F8F8F2;background-color:#282A36"><code class="codeBlockLines_e6Vv"><div class="token-line" style="color:#F8F8F2"><span class="token plain">copa patch --input-oci-layout ./layout --image example.com/acme/app:1.0 --oci-dir ./patched</span><br></div></code></pre></div></div>
 <p>The selector can be a full image name (<code>io.containerd.image.name</code>), a tag (<code>org.opencontainers.image.ref.name</code>), or a digest such as <code>sha256:...</code>. It must match exactly one image; otherwise Copa fails and lists the available selectors.</p>
+<p>A digest can also name one platform manifest inside a top-level index, as a registry resolves <code>image@sha256:...</code> for a single platform. Copa then patches only that platform and writes a single-platform image, named after the index. To keep the other platforms in the output, select the index and use <code>--platform</code> instead.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="naming-the-output">Naming the Output<a href="#naming-the-output" class="hash-link" aria-label="Direct link to Naming the Output" title="Direct link to Naming the Output" translate="no">​</a></h3>
 <p>The output name comes from the selected image&#x27;s <code>io.containerd.image.name</code> annotation, using the usual <code>--tag</code> and <code>--tag-suffix</code> rules. A bare tag such as <code>1.25.3</code> or <code>latest</code>, which is what <code>skopeo copy</code> writes, does not include a repository, so in that case pass a full reference with <code>--tag</code>, as in the example above. Naming only labels the output. It never pushes the image or records the local layout path.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="selecting-platforms">Selecting Platforms<a href="#selecting-platforms" class="hash-link" aria-label="Direct link to Selecting Platforms" title="Direct link to Selecting Platforms" translate="no">​</a></h3>
