@@ -481,9 +481,12 @@ type indexChild struct {
 // selectIndexChild finds a platform manifest by digest one level below the
 // top-level image indexes, as a registry resolves a platform digest. Index
 // bodies are digest-verified, and an unreadable index fails the selection
-// instead of hiding a match.
+// instead of hiding a match. A listing index must have a valid header, and
+// every entry with the selected digest is kept for alias validation, even one
+// that is not itself selectable.
 func (s *Source) selectIndexChild(ctx context.Context, candidates []ocispec.Descriptor, selected digest.Digest) (*indexChild, error) {
 	var child indexChild
+	selectable := false
 	for _, parent := range candidates {
 		if !isImageIndex(parent.MediaType) {
 			continue
@@ -495,18 +498,25 @@ func (s *Source) selectIndexChild(ctx context.Context, candidates []ocispec.Desc
 		if index.ArtifactType != "" {
 			continue
 		}
-		listed := false
-		for _, entry := range index.Manifests {
-			if entry.Digest == selected && isImageManifest(entry.MediaType) && !isArtifactDescriptor(&entry) {
-				child.entries = append(child.entries, entry)
-				listed = true
+		entries := descriptorsMatching(index.Manifests, func(entry ocispec.Descriptor) bool { return entry.Digest == selected })
+		if len(entries) == 0 {
+			continue
+		}
+		if index.MediaType != "" && index.MediaType != parent.MediaType {
+			return nil, fmt.Errorf("image index %s has mediaType %q (expected %q)", parent.Digest, index.MediaType, parent.MediaType)
+		}
+		if index.SchemaVersion != 2 {
+			return nil, fmt.Errorf("image index %s has schemaVersion %d (expected 2)", parent.Digest, index.SchemaVersion)
+		}
+		for i := range entries {
+			if isImageManifest(entries[i].MediaType) && !isArtifactDescriptor(&entries[i]) {
+				selectable = true
 			}
 		}
-		if listed {
-			child.parents = append(child.parents, parent)
-		}
+		child.entries = append(child.entries, entries...)
+		child.parents = append(child.parents, parent)
 	}
-	if len(child.entries) == 0 {
+	if !selectable {
 		return nil, nil
 	}
 	return &child, nil

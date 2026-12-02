@@ -99,6 +99,51 @@ func TestPlatformManifestInsideIndexes(t *testing.T) {
 		require.ErrorContains(t, err, "conflicts with image config platform")
 	})
 
+	t.Run("contradictory alias in the listing index is rejected", func(t *testing.T) {
+		for name, mutate := range map[string]func(*ocispec.Descriptor){
+			"media type":    func(desc *ocispec.Descriptor) { desc.MediaType = ocispec.MediaTypeImageIndex },
+			"artifact type": func(desc *ocispec.Descriptor) { desc.ArtifactType = "application/vnd.example.artifact" },
+		} {
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				arm64 := newImageManifest(t, root, &ocispec.Platform{OS: "linux", Architecture: "arm64"}, nil, nil)
+				alias := arm64
+				mutate(&alias)
+				fixture := newLayoutAt(t, root, []ocispec.Descriptor{newIndexBlob(t, root, nil, arm64, alias)})
+
+				_, err := Open(t.Context(), fixture.path, filepath.Join(t.TempDir(), "output"), arm64.Digest.String())
+				require.ErrorContains(t, err, "2 descriptors matching digest "+arm64.Digest.String())
+			})
+		}
+	})
+
+	t.Run("listing index header must be valid", func(t *testing.T) {
+		for name, test := range map[string]struct {
+			index ocispec.Index
+			err   string
+		}{
+			"schema version": {
+				index: ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 1}, MediaType: ocispec.MediaTypeImageIndex},
+				err:   "schemaVersion 1",
+			},
+			"body media type": {
+				index: ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: dockerMediaTypeIndex},
+				err:   "has mediaType \"" + dockerMediaTypeIndex + "\"",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				arm64 := newImageManifest(t, root, &ocispec.Platform{OS: "linux", Architecture: "arm64"}, nil, nil)
+				test.index.Manifests = []ocispec.Descriptor{arm64}
+				index := writeBlob(t, root, ocispec.MediaTypeImageIndex, marshalJSON(t, test.index))
+				fixture := newLayoutAt(t, root, []ocispec.Descriptor{index})
+
+				_, err := Open(t.Context(), fixture.path, filepath.Join(t.TempDir(), "output"), arm64.Digest.String())
+				require.ErrorContains(t, err, test.err)
+			})
+		}
+	})
+
 	t.Run("unknown digest still lists top-level images", func(t *testing.T) {
 		root := t.TempDir()
 		arm64 := newImageManifest(t, root, &ocispec.Platform{OS: "linux", Architecture: "arm64"}, nil, nil)
