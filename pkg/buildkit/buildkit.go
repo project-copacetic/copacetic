@@ -2671,6 +2671,7 @@ func solvePlatformOCI(
 		if err != nil {
 			return nil, fmt.Errorf("marshal platform state: %w", err)
 		}
+		reusePatchSolveResults(def)
 		result, err := gateway.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB(), Evaluate: true})
 		if err != nil {
 			return nil, fmt.Errorf("solve platform state: %w", err)
@@ -2680,6 +2681,21 @@ func solvePlatformOCI(
 		}
 		return result, nil
 	})
+}
+
+// reusePatchSolveResults lets an export solve reuse what the patch solve built.
+// Package index refreshes are marked IgnoreCache so that each patch reads the
+// current repositories, but an export must write the image that the patch
+// solve built and validated, not run the package manager again: a second run
+// contacts the repositories without the patch solve's session and can install
+// newer packages than were validated. IgnoreCache is vertex metadata, not part
+// of an operation's digest, so clearing it keeps the cache keys and BuildKit
+// reuses the patch solve's records. If they were pruned, the state is rebuilt.
+func reusePatchSolveResults(def *llb.Definition) {
+	for dgst, metadata := range def.Metadata {
+		metadata.IgnoreCache = false
+		def.Metadata[dgst] = metadata
+	}
 }
 
 // buildOCIExportWithClient runs an OCI export solve on the BuildKit client.
