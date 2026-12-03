@@ -433,12 +433,39 @@ func installFrontendUpdates(
 	// Library updates go on top of the OS updates, in the same order as pkg/patch/core.go. The empty
 	// working folder and Go VCS URL are the CLI's defaults; the frontend has no options for them.
 	for _, manager := range langmgr.GetLanguageManagers(config, "", manifest, toolchainPatchLevel, "", image) {
-		newState, _, err := manager.InstallUpdates(ctx, &state, manifest, ignoreErrors)
+		newState, errPkgs, err := manager.InstallUpdates(ctx, &state, manifest, ignoreErrors)
+		if outcomes, _ := langmgr.TargetOutcomesFromManager(manager); len(outcomes) > 0 {
+			var verified, failed, skipped int
+			for _, o := range outcomes {
+				switch o.Status {
+				case unversioned.TargetStatusVerified:
+					verified++
+				case unversioned.TargetStatusFailed:
+					failed++
+				case unversioned.TargetStatusSkipped:
+					skipped++
+				}
+			}
+			bklog.G(ctx).WithField("component", "copa-frontend").
+				WithField("verified", verified).
+				WithField("failed", failed).
+				WithField("skipped", skipped).
+				Info("Recorded language manager target outcomes")
+		}
 		if err != nil {
 			if !ignoreErrors {
 				return llb.State{}, false, errors.Wrap(err, "failed to install library updates")
 			}
-			bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Warn("Failed to install library updates (ignored)")
+			bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").
+				WithField("failedPackages", errPkgs).
+				Warn("Failed to install library updates (ignored); discarding candidate state")
+			// Discard the failed manager's candidate state and continue from the last verified state.
+			continue
+		}
+		if len(errPkgs) > 0 {
+			bklog.G(ctx).WithField("component", "copa-frontend").
+				WithField("failedPackages", errPkgs).
+				Warn("Some library packages could not be verified")
 		}
 		if newState != nil {
 			state = *newState

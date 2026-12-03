@@ -64,4 +64,30 @@ type UpdatePackage struct {
 	Type             string `json:"type"`
 	Class            string `json:"class"`
 	PkgPath          string `json:"pkgPath,omitempty"` // Path to package from Trivy report (e.g., "var/lib/ghost/versions/6.2.0/node_modules/@babel/runtime/package.json")
+	// AdvisoryFixedVersions retains the raw fixed-version expression reported for this
+	// specific advisory before target-version selection, so reporting and VEX attribution
+	// can prove whether an observed installed version actually satisfies this advisory.
+	AdvisoryFixedVersions string `json:"-"`
+}
+
+// TargetOutcomeStatus describes the observed outcome for a single language package target.
+type TargetOutcomeStatus string
+
+const (
+	TargetStatusVerified TargetOutcomeStatus = "verified"
+	TargetStatusFailed   TargetOutcomeStatus = "failed"
+	TargetStatusSkipped  TargetOutcomeStatus = "skipped"
+)
+
+// TargetOutcome records the positively observed result of attempting to patch a single
+// package instance (identified by Type, Name, and PkgPath).
+type TargetOutcome struct {
+	Type             string              `json:"type"`
+	Name             string              `json:"name"`
+	PkgPath          string              `json:"pkgPath,omitempty"`
+	InstalledVersion string              `json:"installedVersion,omitempty"`
+	SelectedVersion  string              `json:"selectedVersion,omitempty"`
+	ObservedVersion  string              `json:"observedVersion,omitempty"`
+	Status           TargetOutcomeStatus `json:"status"`
+	Reason           string              `json:"reason,omitempty"`
 }

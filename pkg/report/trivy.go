@@ -3,6 +3,7 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"sort"
@@ -48,48 +49,82 @@ func isUnpatchableDotnetRuntimePackage(pkgName string) bool {
 	return false
 }
 
-// parseVersion parses a semantic version string and returns major, minor, patch as integers.
-func parseVersion(version string) (major, minor, patch int, err error) {
+// parseVersion parses a semantic/NuGet/PEP440 version string and returns major,
+// minor, patch, optional 4th numeric revision, and optional PEP440 post-release
+// ordinal as integers.
+func parseVersion(version string) (major, minor, patch, revision, postRelease int, err error) {
 	// Remove any prefix like 'v'
 	version = strings.TrimPrefix(version, "v")
+	// Strip build metadata (+...) before splitting numeric parts.
+	if idx := strings.IndexByte(version, '+'); idx != -1 {
+		version = version[:idx]
+	}
 
 	majorPart, rest, hasRest := strings.Cut(version, ".")
 	major, err = strconv.Atoi(majorPart)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, 0, err
 	}
 	if !hasRest {
-		return major, 0, 0, nil
+		return major, 0, 0, 0, 0, nil
 	}
 
 	minorPart, rest, hasRest := strings.Cut(rest, ".")
 	minor, err = strconv.Atoi(minorPart)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, 0, err
 	}
 	if !hasRest {
-		return major, minor, 0, nil
+		return major, minor, 0, 0, 0, nil
 	}
 
 	// Match the previous strings.Split behavior: the patch is the third dot-separated
 	// segment, with any dash suffix ignored (e.g., "16-1ubuntu2.1" -> "16").
-	patchPart, _, _ := strings.Cut(rest, ".")
+	// If there is a 4th dot-separated segment before any '-' (e.g., NuGet 1.2.3.4
+	// or PEP 440 post-release 1.2.3.post1), capture numeric revisions as revision
+	// and postN releases as postRelease so 1.2.3 < 1.2.3.post1 and 1.2.3.1 < 1.2.3.2.
+	patchPart, revRest, hasRev := strings.Cut(rest, ".")
+	hadDashInPatch := strings.Contains(patchPart, "-")
 	patchPart, _, _ = strings.Cut(patchPart, "-")
 	patch, err = strconv.Atoi(patchPart)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, 0, err
+	}
+	if hasRev && !hadDashInPatch {
+		revPart, tailRest, hasTail := strings.Cut(revRest, ".")
+		if hasTail && tailRest != "" {
+			// Trailing segments after a 4th component (e.g., PEP 440 "1.2.3.post1.dev1")
+			// cannot be safely ordered by the 4-component comparator; mark unparseable
+			// so advisory satisfaction requires an exact match instead of over-crediting.
+			return 0, 0, 0, 0, 0, fmt.Errorf("unsupported trailing version segment %q", tailRest)
+		}
+		revPart, _, _ = strings.Cut(revPart, "-")
+		if rev, revErr := strconv.Atoi(revPart); revErr == nil {
+			revision = rev
+		} else if after, ok := strings.CutPrefix(strings.ToLower(revPart), "post"); ok {
+			if post, postErr := strconv.Atoi(after); postErr == nil {
+				postRelease = post + 1 // distinguish .post0 (> 0) from no post-release (0)
+			} else {
+				return 0, 0, 0, 0, 0, fmt.Errorf("unsupported non-numeric 4th version segment %q", revPart)
+			}
+		} else {
+			return 0, 0, 0, 0, 0, fmt.Errorf("unsupported non-numeric 4th version segment %q", revPart)
+		}
 	}
 
-	return major, minor, patch, nil
+	return major, minor, patch, revision, postRelease, nil
 }
 
 type versionCandidate struct {
-	value      string
-	major      int
-	minor      int
-	patch      int
-	comparable bool
-	prefix     versionPartPrefix
+	value       string
+	major       int
+	minor       int
+	patch       int
+	revision    int
+	postRelease int
+	prerelease  string
+	comparable  bool
+	prefix      versionPartPrefix
 }
 
 type versionPartPrefix struct {
@@ -98,14 +133,28 @@ type versionPartPrefix struct {
 	length int
 }
 
+func extractPrerelease(version string) string {
+	v := strings.TrimPrefix(version, "v")
+	if idx := strings.IndexByte(v, '+'); idx != -1 {
+		v = v[:idx]
+	}
+	if idx := strings.IndexByte(v, '-'); idx != -1 {
+		return v[idx+1:]
+	}
+	return ""
+}
+
 func newVersionCandidate(value string) versionCandidate {
-	major, minor, patch, err := parseVersion(value)
+	major, minor, patch, revision, postRelease, err := parseVersion(value)
 	return versionCandidate{
-		value:      value,
-		major:      major,
-		minor:      minor,
-		patch:      patch,
-		comparable: err == nil,
+		value:       value,
+		major:       major,
+		minor:       minor,
+		patch:       patch,
+		revision:    revision,
+		postRelease: postRelease,
+		prerelease:  extractPrerelease(value),
+		comparable:  err == nil,
 	}
 }
 
@@ -136,6 +185,67 @@ func compareVersionCandidates(v1, v2 versionCandidate) int {
 		return 1
 	}
 
+	if v1.revision != v2.revision {
+		if v1.revision < v2.revision {
+			return -1
+		}
+		return 1
+	}
+
+	if v1.postRelease != v2.postRelease {
+		if v1.postRelease < v2.postRelease {
+			return -1
+		}
+		return 1
+	}
+
+	// Under SemVer 2.0.0 §11.4, a prerelease (e.g. 1.2.4-beta.1) has lower
+	// precedence than the corresponding stable release (1.2.4), and numeric
+	// dot-separated identifiers compare numerically (beta.2 < beta.10).
+	if v1.prerelease != v2.prerelease {
+		if v1.prerelease == "" {
+			return 1
+		}
+		if v2.prerelease == "" {
+			return -1
+		}
+		return comparePrerelease(v1.prerelease, v2.prerelease)
+	}
+
+	return 0
+}
+
+func comparePrerelease(a, b string) int {
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	limit := min(len(aParts), len(bParts))
+	for i := 0; i < limit; i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		aNum, aErr := strconv.Atoi(aParts[i])
+		bNum, bErr := strconv.Atoi(bParts[i])
+		switch {
+		case aErr == nil && bErr == nil:
+			if aNum < bNum {
+				return -1
+			}
+			return 1
+		case aErr == nil:
+			// SemVer: numeric identifiers always have lower precedence than non-numeric.
+			return -1
+		case bErr == nil:
+			return 1
+		default:
+			return strings.Compare(aParts[i], bParts[i])
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	if len(aParts) > len(bParts) {
+		return 1
+	}
 	return 0
 }
 
@@ -143,6 +253,212 @@ func setHighestVersionCandidate(highest *versionCandidate, candidate versionCand
 	if highest.value == "" || compareVersionCandidates(candidate, *highest) > 0 {
 		*highest = candidate
 	}
+}
+
+// classifyVersionUpgrade classifies the upgrade from installed to candidate as
+// "patch", "minor", or "major". For 0.x versions (major == 0), SemVer treats any
+// bump to the first non-zero component as breaking ("major"):
+//   - 0.1.2 -> 0.1.3 is "patch"
+//   - 0.1.2 -> 0.2.0 is "major"
+//   - 0.0.12 -> 0.0.13 is "major"
+func classifyVersionUpgrade(installed, candidate versionCandidate) string {
+	if installed.comparable && candidate.comparable && installed.major == 0 {
+		if candidate.major != 0 {
+			return utils.PatchTypeMajor
+		}
+		// 0.0.z -> any change in minor or patch is breaking.
+		if installed.minor == 0 {
+			return utils.PatchTypeMajor
+		}
+		// 0.y.z (y > 0) -> same minor is patch; minor change is breaking (major).
+		if candidate.minor == installed.minor {
+			return utils.PatchTypePatch
+		}
+		return utils.PatchTypeMajor
+	}
+
+	switch {
+	case candidate.prefix.length >= 2 && installed.prefix.length >= 2 &&
+		candidate.prefix.first == installed.prefix.first && candidate.prefix.second == installed.prefix.second:
+		return utils.PatchTypePatch
+	case candidate.prefix.length >= 1 && installed.prefix.length >= 1 && candidate.prefix.first == installed.prefix.first:
+		return utils.PatchTypeMinor
+	default:
+		return utils.PatchTypeMajor
+	}
+}
+
+// SelectOptimalVersionForAdvisories picks the lowest allowed fixed version that
+// satisfies the maximum number of advisories for a single package instance.
+// Within the same maximum coverage, it prefers the least disruptive upgrade
+// (patch < minor < major) and then the lowest version.
+//
+// Each element of advisoryFixedVersions is one advisory's FixedVersion string
+// (which may contain comma-separated branch fixes like "1.2.4, 2.0.1").
+func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVersions []string, libraryPatchLevel string) string {
+	if len(advisoryFixedVersions) == 0 {
+		return ""
+	}
+	if len(advisoryFixedVersions) == 1 {
+		return FindOptimalFixedVersionWithPatchLevel(installedVersion, advisoryFixedVersions, libraryPatchLevel)
+	}
+
+	installed := newVersionCandidate(installedVersion)
+	installed.prefix = parseVersionPartPrefix(installedVersion)
+
+	allowedRank := func(level string) int {
+		switch level {
+		case utils.PatchTypePatch:
+			return 1
+		case utils.PatchTypeMinor:
+			return 2
+		case utils.PatchTypeMajor:
+			return 3
+		default:
+			return 1
+		}
+	}
+	maxRank := allowedRank(libraryPatchLevel)
+
+	// Collect all unique valid candidate versions that are strictly newer than
+	// installedVersion and within libraryPatchLevel.
+	seen := make(map[string]struct{})
+	type rankedCandidate struct {
+		cand versionCandidate
+		rank int
+	}
+	var candidates []rankedCandidate
+	addCand := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		c := newVersionCandidate(v)
+		if compareVersionCandidates(c, installed) <= 0 {
+			return
+		}
+		c.prefix = parseVersionPartPrefix(v)
+		r := allowedRank(classifyVersionUpgrade(installed, c))
+		if r > maxRank {
+			return
+		}
+		seen[v] = struct{}{}
+		candidates = append(candidates, rankedCandidate{cand: c, rank: r})
+	}
+
+	var nonEmptyAdvisories []string
+	for _, adv := range advisoryFixedVersions {
+		if strings.TrimSpace(adv) == "" {
+			continue
+		}
+		nonEmptyAdvisories = append(nonEmptyAdvisories, adv)
+		rest := adv
+		for {
+			part, next, found := strings.Cut(rest, ",")
+			addCand(part)
+			if !found {
+				break
+			}
+			rest = next
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+
+	bestIdx := -1
+	bestCoverage := -1
+	for i, rc := range candidates {
+		coverage := 0
+		for _, adv := range nonEmptyAdvisories {
+			if AdvisorySatisfiedByVersion(adv, rc.cand.value) {
+				coverage++
+			}
+		}
+		if coverage == 0 {
+			continue
+		}
+		if bestIdx == -1 ||
+			coverage > bestCoverage ||
+			(coverage == bestCoverage && rc.rank < candidates[bestIdx].rank) ||
+			(coverage == bestCoverage && rc.rank == candidates[bestIdx].rank && compareVersionCandidates(rc.cand, candidates[bestIdx].cand) < 0) {
+			bestIdx = i
+			bestCoverage = coverage
+		}
+	}
+	if bestIdx == -1 {
+		return ""
+	}
+	return candidates[bestIdx].cand.value
+}
+
+// AdvisorySatisfiedByVersion reports whether selectedVersion satisfies the
+// advisory's reported fixed-version expression (which may be a comma-separated
+// list of branch fixes like "1.2.4, 2.0.1" or "1.22.8, 1.23.2") without
+// over-crediting across release branches.
+//
+// When an advisory lists multiple fixes in the same major line (e.g., "1.22.8, 1.23.2"),
+// each entry applies to its own minor branch: 1.23.1 must NOT be credited just because
+// 1.23.1 >= 1.22.8 when the 1.23 branch fix is 1.23.2. Specifically:
+//   - If any listed candidate matches selectedVersion's (major, minor), selectedVersion
+//     must be >= the highest listed fix on that (major, minor) branch.
+//   - Otherwise, selectedVersion satisfies the advisory only if it is on the same
+//     major line and >= the highest listed fix on that major line (so a newer minor
+//     branch after the last affected minor is satisfied, while an intermediate branch
+//     with its own higher fix is never over-credited).
+func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) bool {
+	selectedVersion = strings.TrimSpace(selectedVersion)
+	if selectedVersion == "" || strings.TrimSpace(advisoryFixedVersions) == "" {
+		return false
+	}
+	selected := newVersionCandidate(selectedVersion)
+	selected.prefix = parseVersionPartPrefix(selectedVersion)
+
+	var (
+		hasSameMinor     bool
+		highestSameMinor versionCandidate
+		hasSameMajor     bool
+		highestSameMajor versionCandidate
+	)
+
+	rest := advisoryFixedVersions
+	for {
+		part, next, found := strings.Cut(rest, ",")
+		part = strings.TrimSpace(part)
+		if part != "" {
+			if part == selectedVersion {
+				return true
+			}
+			cand := newVersionCandidate(part)
+			if cand.comparable && selected.comparable && selected.major == cand.major {
+				if cand.minor == selected.minor {
+					if !hasSameMinor || compareVersionCandidates(cand, highestSameMinor) > 0 {
+						highestSameMinor = cand
+						hasSameMinor = true
+					}
+				}
+				if !hasSameMajor || compareVersionCandidates(cand, highestSameMajor) > 0 {
+					highestSameMajor = cand
+					hasSameMajor = true
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		rest = next
+	}
+
+	if hasSameMinor {
+		return compareVersionCandidates(selected, highestSameMinor) >= 0
+	}
+	if hasSameMajor {
+		return compareVersionCandidates(selected, highestSameMajor) >= 0
+	}
+	return false
 }
 
 func parseVersionPartPrefix(version string) versionPartPrefix {
@@ -217,12 +533,13 @@ func FindOptimalFixedVersionWithPatchLevel(installedVersion string, fixedVersion
 		setHighestVersionCandidate(&highestAny, candidateVersion)
 
 		// Group versions by upgrade type (even for single candidates to respect patch level).
+		// Under SemVer, 0.x.y minor bumps and 0.0.z patch bumps are breaking (major),
+		// because the first non-zero component defines the public API compatibility boundary.
 		candidateVersion.prefix = parseVersionPartPrefix(version)
-		switch {
-		case candidateVersion.prefix.length >= 2 && installed.prefix.length >= 2 &&
-			candidateVersion.prefix.first == installed.prefix.first && candidateVersion.prefix.second == installed.prefix.second:
+		switch classifyVersionUpgrade(installed, candidateVersion) {
+		case utils.PatchTypePatch:
 			setHighestVersionCandidate(&highestPatch, candidateVersion)
-		case candidateVersion.prefix.length >= 1 && installed.prefix.length >= 1 && candidateVersion.prefix.first == installed.prefix.first:
+		case utils.PatchTypeMinor:
 			setHighestVersionCandidate(&highestMinor, candidateVersion)
 		default:
 			setHighestVersionCandidate(&highestMajor, candidateVersion)
@@ -390,14 +707,19 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	// Process Language packages - group by (name, pkgPath) to find optimal fixed version.
 	// Using a composite key ensures the same package at different locations (e.g. system
 	// Python vs a venv) is treated as a separate upgrade target.
+	type langAdvisory struct {
+		vulnID       string
+		fixedVersion string
+	}
 	var langPackageFixedVersions map[string][]string
 	var langPackageInfo map[string]unversioned.UpdatePackage
-	// track all vulnerability IDs per lang package for VEX emission
-	var langPackageVulnIDs map[string]map[string]struct{}
+	// track per-advisory fixed versions per lang package so VEX and summary
+	// attribution only credit advisories actually satisfied by the chosen version.
+	var langPackageAdvisories map[string][]langAdvisory
 	if includeLibrary {
 		langPackageFixedVersions = make(map[string][]string)
 		langPackageInfo = make(map[string]unversioned.UpdatePackage)
-		langPackageVulnIDs = make(map[string]map[string]struct{})
+		langPackageAdvisories = make(map[string][]langAdvisory)
 	}
 
 	for i := range report.Results {
@@ -450,12 +772,12 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 								InstalledVersion: vuln.InstalledVersion,
 								PkgPath:          pkgPath,
 							}
-							langPackageVulnIDs[key] = make(map[string]struct{})
 						}
 						langPackageFixedVersions[key] = append(langPackageFixedVersions[key], vuln.FixedVersion)
-						if vuln.VulnerabilityID != "" {
-							langPackageVulnIDs[key][vuln.VulnerabilityID] = struct{}{}
-						}
+						langPackageAdvisories[key] = append(langPackageAdvisories[key], langAdvisory{
+							vulnID:       vuln.VulnerabilityID,
+							fixedVersion: vuln.FixedVersion,
+						})
 					} else {
 						libSummary.Skipped++
 					}
@@ -477,7 +799,14 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 					}
 					libSummary.Total++
 					if vuln.FixedVersion != "" {
-						key := vuln.PkgName + "\x00" + vuln.PkgPath
+						// Trivy's .NET analyzer puts the *.deps.json path in Result.Target
+						// and leaves vuln.PkgPath empty; fall back to Result.Target so
+						// multi-app images keep distinct per-app targets.
+						pkgPath := vuln.PkgPath
+						if pkgPath == "" {
+							pkgPath = string(r.Target)
+						}
+						key := vuln.PkgName + "\x00" + pkgPath
 						if _, exists := langPackageFixedVersions[key]; !exists {
 							langPackageFixedVersions[key] = nil
 							langPackageInfo[key] = unversioned.UpdatePackage{
@@ -485,14 +814,14 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 								Type:             string(r.Type),
 								Class:            string(r.Class),
 								InstalledVersion: vuln.InstalledVersion,
-								PkgPath:          vuln.PkgPath,
+								PkgPath:          pkgPath,
 							}
-							langPackageVulnIDs[key] = make(map[string]struct{})
 						}
 						langPackageFixedVersions[key] = append(langPackageFixedVersions[key], vuln.FixedVersion)
-						if vuln.VulnerabilityID != "" {
-							langPackageVulnIDs[key][vuln.VulnerabilityID] = struct{}{}
-						}
+						langPackageAdvisories[key] = append(langPackageAdvisories[key], langAdvisory{
+							vulnID:       vuln.VulnerabilityID,
+							fixedVersion: vuln.FixedVersion,
+						})
 					} else {
 						libSummary.Skipped++
 					}
@@ -543,38 +872,48 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				patchLevelToUse = specialPatchLevel
 			}
 
-			optimalVersion := FindOptimalFixedVersionWithPatchLevel(info.InstalledVersion, fixedVersions, patchLevelToUse)
+			optimalVersion := SelectOptimalVersionForAdvisories(info.InstalledVersion, fixedVersionValues, patchLevelToUse)
 
-			// Count CVEs in this package group for the library summary.
-			// If patch-level constraints prevent patching (optimalVersion == ""),
-			// these vulns had a fix but it couldn't be applied — count as skipped.
-			vulnCount := len(langPackageVulnIDs[key])
-			if vulnCount == 0 {
-				// Defensive: langPackageVulnIDs is populated alongside langPackageVulns,
-				// so this key should always have at least one entry. Guard against
-				// unexpected desync to ensure we never silently drop a count.
-				vulnCount = 1
-			}
-			if optimalVersion != "" {
-				libSummary.Patched += vulnCount
-			} else {
-				libSummary.Skipped += vulnCount
-			}
-
-			if idsMap, ok2 := langPackageVulnIDs[key]; ok2 {
-				var ids []string
-				for id := range idsMap {
-					ids = append(ids, id)
+			// Deduplicate advisories by vulnerability ID while keeping each advisory's
+			// own fixed-version evidence so we never credit an advisory whose fix
+			// (e.g., 1.3.0) is not actually satisfied by optimalVersion (e.g., 1.2.4).
+			advisoriesByID := make(map[string]string)
+			var ids []string
+			for _, adv := range langPackageAdvisories[key] {
+				if adv.vulnID == "" {
+					continue
 				}
+				if existing, seen := advisoriesByID[adv.vulnID]; !seen {
+					advisoriesByID[adv.vulnID] = adv.fixedVersion
+					ids = append(ids, adv.vulnID)
+				} else if existing != adv.fixedVersion {
+					advisoriesByID[adv.vulnID] = existing + ", " + adv.fixedVersion
+				}
+			}
+
+			if len(ids) > 0 {
 				sort.Strings(ids)
 				for _, vid := range ids {
+					advFixed := advisoriesByID[vid]
 					clone := info
-					clone.FixedVersion = optimalVersion
 					clone.VulnerabilityID = vid
+					clone.AdvisoryFixedVersions = advFixed
+					if optimalVersion != "" && AdvisorySatisfiedByVersion(advFixed, optimalVersion) {
+						clone.FixedVersion = optimalVersion
+						libSummary.Patched++
+					} else {
+						clone.FixedVersion = ""
+						libSummary.Skipped++
+					}
 					updates.LangUpdates = append(updates.LangUpdates, clone)
 				}
 			} else {
 				info.FixedVersion = optimalVersion
+				if optimalVersion != "" {
+					libSummary.Patched++
+				} else {
+					libSummary.Skipped++
+				}
 				updates.LangUpdates = append(updates.LangUpdates, info)
 			}
 		}

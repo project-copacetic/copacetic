@@ -27,6 +27,26 @@ type LangManager interface {
 	InstallUpdates(context.Context, *llb.State, *unversioned.UpdateManifest, bool) (*llb.State, []string, error)
 }
 
+// TargetOutcomeReporter is optionally implemented by LangManager implementations
+// that record positively observed per-target outcomes (type, name, path, versions,
+// status, and reason). Callers use these outcomes for path-scoped VEX attribution
+// and accurate reporting instead of inferring success from failed package names.
+type TargetOutcomeReporter interface {
+	LastTargetOutcomes() []unversioned.TargetOutcome
+	HandledPackageTypes() []string
+}
+
+// TargetOutcomesFromManager returns the positively observed per-target outcomes
+// and handled package types reported by manager, or nil if the manager does not
+// implement TargetOutcomeReporter.
+func TargetOutcomesFromManager(manager LangManager) ([]unversioned.TargetOutcome, []string) {
+	reporter, ok := manager.(TargetOutcomeReporter)
+	if !ok {
+		return nil, nil
+	}
+	return reporter.LastTargetOutcomes(), reporter.HandledPackageTypes()
+}
+
 // GetLanguageManagers returns a list of language managers that have relevant packages to process.
 // Uses a switch-based approach to determine which managers to include based on package types.
 func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest *unversioned.UpdateManifest, toolchainPatchLevel, goVCSURL, imageRef string) []LangManager {
