@@ -996,7 +996,10 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 
 	// Capture pre-update inventory from the exact target site-packages directory
 	// so we can enforce the before/after package-inventory diff invariant.
-	beforeBytes, _ := pm.readInstalledSitePackagesVersions(ctx, currentState, sitePkgsDir)
+	beforeBytes, beforeErr := pm.readInstalledSitePackagesVersions(ctx, currentState, sitePkgsDir)
+	if beforeErr != nil {
+		return nil, nil, fmt.Errorf("failed to capture pre-update Python inventory in %s: %w", sitePkgsDir, beforeErr)
+	}
 	beforeInv := ParsePipFreezeInventory(beforeBytes)
 
 	// Read back actual installed Name==Version metadata from the target

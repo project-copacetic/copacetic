@@ -41,7 +41,7 @@ var curatedLockstepFamilies = []lockstepFamily{
 	},
 }
 
-func (f lockstepFamily) matches(pkgType, name string) bool {
+func (f *lockstepFamily) matches(pkgType, name string) bool {
 	if f.pkgType != pkgType {
 		return false
 	}
@@ -68,6 +68,20 @@ type LockstepPlanResult struct {
 	AddedSiblings []string
 }
 
+// versionMajorLine extracts the leading major version token (e.g., "7" from
+// "7.1.3" or "v7.1.3-preview.1") so curated lockstep expansion only aligns
+// siblings on the same major version line (preventing unrelated packages under
+// the same prefix like Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9
+// from being pulled to 7.1.3).
+func versionMajorLine(v string) string {
+	v = strings.TrimSpace(strings.TrimPrefix(v, "v"))
+	if v == "" {
+		return ""
+	}
+	major, _, _ := strings.Cut(v, ".")
+	return major
+}
+
 // ExpandLockstepFamilies inspects planned updates against the installed
 // inventory (and optional declared exact-pin edges: pkg -> []exactSibling) to
 // identify lockstep families.
@@ -78,10 +92,10 @@ type LockstepPlanResult struct {
 //     blind prefix matching.
 //   - If two updates in the same family request different target versions,
 //     return an error rather than creating a mixed-version runtime crash.
-//   - If a sibling installed in the environment shares the same version line as
-//     the planned update and is missing from the update list, add it to
-//     ExpandedUpdates at the family's target version so the family moves
-//     together.
+//   - If a sibling installed in the environment shares the same major version
+//     line as the planned update and is missing from the update list (and not
+//     explicitly skipped with FixedVersion == ""), add it to ExpandedUpdates at
+//     the family's target version so the family moves together.
 //   - If a sibling is already at a higher version than the planned target,
 //     refuse with a clear error instead of downgrading it.
 func ExpandLockstepFamilies(
@@ -96,11 +110,15 @@ func ExpandLockstepFamilies(
 	}
 
 	plannedByName := make(map[string]unversioned.UpdatePackage, len(updates))
+	skippedNames := make(map[string]bool)
 	expanded := make(unversioned.LangUpdatePackages, 0, len(updates))
-	for _, u := range updates {
-		expanded = append(expanded, u)
+	for i := range updates {
+		u := &updates[i]
+		expanded = append(expanded, *u)
 		if u.FixedVersion != "" {
-			plannedByName[u.Name] = u
+			plannedByName[u.Name] = *u
+		} else {
+			skippedNames[strings.ToLower(u.Name)] = true
 		}
 	}
 
@@ -108,19 +126,21 @@ func ExpandLockstepFamilies(
 	addedSet := make(map[string]bool)
 
 	// 1. Curated loose-metadata lockstep families.
-	for _, fam := range curatedLockstepFamilies {
+	for i := range curatedLockstepFamilies {
+		fam := &curatedLockstepFamilies[i]
 		if fam.pkgType != pkgType {
 			continue
 		}
 		var familyTarget string
 		var familySource unversioned.UpdatePackage
-		for _, u := range updates {
+		for j := range updates {
+			u := &updates[j]
 			if u.FixedVersion == "" || !fam.matches(pkgType, u.Name) {
 				continue
 			}
 			if familyTarget == "" {
 				familyTarget = u.FixedVersion
-				familySource = u
+				familySource = *u
 			} else if familyTarget != u.FixedVersion {
 				return nil, fmt.Errorf("lockstep family %s has conflicting target versions: %s wants %s, %s wants %s",
 					fam.id, familySource.Name, familyTarget, u.Name, u.FixedVersion)
@@ -129,8 +149,10 @@ func ExpandLockstepFamilies(
 		if familyTarget == "" {
 			continue
 		}
+		targetMajor := versionMajorLine(familyTarget)
 
-		// Find all installed siblings in this family and align them.
+		// Find all installed siblings in this family on the same major version
+		// line and align them.
 		instNames := make([]string, 0, len(installed))
 		for name := range installed {
 			instNames = append(instNames, name)
@@ -144,8 +166,20 @@ func ExpandLockstepFamilies(
 			if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
 				continue
 			}
+			if skippedNames[strings.ToLower(sibName)] {
+				// Respect explicit exclusions / patch-level skips: never re-add
+				// a sibling that was intentionally excluded from patching.
+				continue
+			}
 			sibInstalled := installed[sibName]
 			if sibInstalled == familyTarget {
+				continue
+			}
+			if targetMajor != "" && versionMajorLine(sibInstalled) != targetMajor {
+				// Sibling is on a different major version line (e.g.
+				// Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9 vs
+				// Microsoft.IdentityModel.Tokens 7.1.3): do not pull it across
+				// major versions.
 				continue
 			}
 			if cmp.IsValid != nil && cmp.LessThan != nil &&
@@ -172,13 +206,17 @@ func ExpandLockstepFamilies(
 	}
 
 	// 2. Metadata-declared exact-pin edges (e.g. A declares exact pin to B).
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if u.FixedVersion == "" {
 			continue
 		}
 		siblings := exactEdges[u.Name]
 		for _, sibName := range siblings {
 			if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
+				continue
+			}
+			if skippedNames[strings.ToLower(sibName)] {
 				continue
 			}
 			sibInstalled, ok := installed[sibName]
