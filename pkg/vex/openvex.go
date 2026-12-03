@@ -116,10 +116,16 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 		}
 
 		var componentID string
-		if langType == utils.PythonPackages { // treat python-pkg as coming from PyPI for purl standardization
-			// Standard PyPI purl form: pkg:pypi/<name>@<version>
+		switch langType {
+		case utils.PythonPackages: // treat python-pkg as coming from PyPI for purl standardization
 			componentID = "pkg:pypi/" + u.Name + "@" + purlVersion
-		} else {
+		case utils.NodePackages:
+			componentID = "pkg:npm/" + u.Name + "@" + purlVersion
+		case utils.GoModules, utils.GoBinary:
+			componentID = "pkg:golang/" + u.Name + "@" + purlVersion
+		case utils.DotNetPackages:
+			componentID = "pkg:nuget/" + u.Name + "@" + purlVersion
+		default:
 			componentID = osPackagePrefix + u.Name + "@" + purlVersion + osPackageQualifierSuffix
 		}
 		subComponent := vex.Subcomponent{Component: vex.Component{ID: componentID}}

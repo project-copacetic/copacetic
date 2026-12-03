@@ -8,6 +8,7 @@ import (
 
 	"github.com/Masterminds/semver"
 	"github.com/moby/buildkit/client/llb"
+	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -15,8 +16,32 @@ import (
 )
 
 type dotnetManager struct {
-	config        *buildkit.Config
-	workingFolder string
+	config         *buildkit.Config
+	workingFolder  string
+	targetOutcomes []unversioned.TargetOutcome
+}
+
+func (dnm *dotnetManager) LastTargetOutcomes() []unversioned.TargetOutcome {
+	out := make([]unversioned.TargetOutcome, len(dnm.targetOutcomes))
+	copy(out, dnm.targetOutcomes)
+	return out
+}
+
+func (dnm *dotnetManager) HandledPackageTypes() []string {
+	return []string{utils.DotNetPackages}
+}
+
+func (dnm *dotnetManager) recordOutcome(u unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+	dnm.targetOutcomes = append(dnm.targetOutcomes, unversioned.TargetOutcome{
+		Type:             u.Type,
+		Name:             u.Name,
+		PkgPath:          u.PkgPath,
+		InstalledVersion: u.InstalledVersion,
+		SelectedVersion:  u.FixedVersion,
+		ObservedVersion:  observed,
+		Status:           status,
+		Reason:           reason,
+	})
 }
 
 // validDotnetPackageNamePattern defines the regex pattern for valid NuGet package names.
@@ -175,6 +200,7 @@ func (dnm *dotnetManager) InstallUpdates(
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
+	dnm.targetOutcomes = nil
 	var errPkgsReported []string // Packages that will be reported as problematic
 
 	// Filter for .NET packages only
@@ -234,6 +260,13 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Info("Runtime patching completed - DLL replacement verified")
 
+	for _, o := range dnm.targetOutcomes {
+		if o.Status != unversioned.TargetStatusVerified {
+			errPkgsReported = append(errPkgsReported, o.Name)
+		}
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	if len(errPkgsReported) > 0 {
 		log.Infof(".NET packages reported as problematic: %v", errPkgsReported)
 	} else {
@@ -254,14 +287,50 @@ func (dnm *dotnetManager) upgradePackages(
 		return imageState, []byte{}, nil
 	}
 
-	// Always use runtime patching (DLL replacement) for all .NET images
-	// This approach:
-	// - Works for both SDK and runtime-only images
-	// - Finds deps.json wherever the app is deployed
-	// - Handles custom -o output paths
-	// - Replaces only the vulnerable DLLs
-	// - Updates deps.json metadata via sed
-	return dnm.patchRuntimeImage(ctx, imageState, updates, ignoreErrors)
+	// Always use runtime patching (DLL replacement) for all .NET images.
+	// Partition updates by their reported *.deps.json path (empty PkgPath falls
+	// back to filesystem discovery) so multi-app images patch and verify each
+	// reported application independently rather than only head -1.
+	byDepsPath := make(map[string]unversioned.LangUpdatePackages)
+	var depsPaths []string
+	for _, u := range updates {
+		key := ""
+		if strings.HasSuffix(u.PkgPath, ".deps.json") {
+			key = u.PkgPath
+			if !strings.HasPrefix(key, "/") {
+				key = "/" + key
+			}
+		}
+		if _, seen := byDepsPath[key]; !seen {
+			depsPaths = append(depsPaths, key)
+		}
+		byDepsPath[key] = append(byDepsPath[key], u)
+	}
+
+	workingState := imageState
+	var combinedResults []byte
+	for _, depsPath := range depsPaths {
+		group := byDepsPath[depsPath]
+		nextState, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
+		if err != nil {
+			for _, u := range group {
+				dnm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
+			}
+			if !ignoreErrors {
+				return imageState, nil, err
+			}
+			log.Warnf(".NET patching failed for %q (ignored; keeping prior state): %v", depsPath, err)
+			continue
+		}
+		workingState = nextState
+		combinedResults = append(combinedResults, resBytes...)
+		for _, u := range group {
+			if u.FixedVersion != "" {
+				dnm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+			}
+		}
+	}
+	return workingState, combinedResults, nil
 }
 
 // patchRuntimeImage patches a .NET image by extracting DLLs from NuGet packages.
@@ -289,6 +358,7 @@ func (dnm *dotnetManager) upgradePackages(
 func (dnm *dotnetManager) patchRuntimeImage(
 	ctx context.Context,
 	imageState *llb.State,
+	targetDepsPath string,
 	updates unversioned.LangUpdatePackages,
 	ignoreErrors bool,
 ) (*llb.State, []byte, error) {
@@ -297,32 +367,39 @@ func (dnm *dotnetManager) patchRuntimeImage(
 		log.Debug("ignoreErrors=true: Will attempt to continue if individual package operations fail")
 	}
 
-	// Find deps.json to determine app directory and framework version
-	// Search entire filesystem excluding system directories (SDK tools, NuGet cache, etc.)
-	findDepsCmd := `sh -c '
-		# Search filesystem excluding system directories
-		find / -name "*.deps.json" 2>/dev/null | \
-			grep -v "^/usr/share/" | \
-			grep -v "^/usr/local/share/" | \
-			grep -v "^/root/.nuget" | \
-			grep -v "^/tmp/" | \
-			head -1 > /tmp/deps_file
-		
-		if [ -s /tmp/deps_file ]; then
-			DEPS_FILE=$(cat /tmp/deps_file)
-			echo "Found deps.json: $DEPS_FILE"
-			echo "$DEPS_FILE" > /tmp/deps_file_path
-			dirname "$DEPS_FILE" > /tmp/app_dir
-			FRAMEWORK=$(grep -o "Microsoft.NETCore.App/[0-9.]*" "$DEPS_FILE" | head -1 | cut -d "/" -f2 || echo "8.0")
-			echo "$FRAMEWORK" > /tmp/framework_version
-		else
-			echo "/app" > /tmp/app_dir
-			echo "8.0" > /tmp/framework_version
-		fi
-	'`
+	// Find deps.json to determine app directory and framework version.
+	// When targetDepsPath is provided from the scanner report, target that exact
+	// file rather than picking head -1 across the filesystem.
+	const findDepsScript = `set -eu
+TARGET_DEPS="$1"
+if [ -n "$TARGET_DEPS" ]; then
+	if [ ! -f "$TARGET_DEPS" ]; then
+		echo "ERROR: reported deps.json not found at $TARGET_DEPS" >&2
+		exit 1
+	fi
+	printf '%s\n' "$TARGET_DEPS" > /tmp/deps_file
+else
+	find / -name "*.deps.json" 2>/dev/null | \
+		grep -v "^/usr/share/" | \
+		grep -v "^/usr/local/share/" | \
+		grep -v "^/root/.nuget" | \
+		grep -v "^/tmp/" | \
+		head -1 > /tmp/deps_file
+fi
+if [ -s /tmp/deps_file ]; then
+	DEPS_FILE=$(cat /tmp/deps_file)
+	echo "Found deps.json: $DEPS_FILE"
+	echo "$DEPS_FILE" > /tmp/deps_file_path
+	dirname "$DEPS_FILE" > /tmp/app_dir
+	FRAMEWORK=$(grep -o "Microsoft.NETCore.App/[0-9.]*" "$DEPS_FILE" | head -1 | cut -d "/" -f2 || echo "8.0")
+	echo "$FRAMEWORK" > /tmp/framework_version
+else
+	echo "/app" > /tmp/app_dir
+	echo "8.0" > /tmp/framework_version
+fi`
 
 	discoveryState := imageState.Run(
-		llb.Shlex(findDepsCmd),
+		llb.Args([]string{"sh", "-c", findDepsScript, "copa-dotnet-discover", targetDepsPath}),
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
@@ -401,49 +478,30 @@ cat /patch/patch.csproj'`, patchCsproj)
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
-	// Copy the patched DLLs and native dependencies back to the runtime image
-	// We need to read the app directory from the discovery state
-	copyDLLsScript := `sh -c '
-APP_DIR=$(cat /tmp/app_dir 2>/dev/null || echo "/app")
-DEPS_FILE=$(cat /tmp/deps_file_path 2>/dev/null)
-echo "Copying patched DLLs and native dependencies to $APP_DIR"
+	// Copy ONLY DLLs that belong to the planned updates (derived from the
+	// generated patch.deps.json runtime assets for each planned package ID so
+	// packages whose assembly name differs from their NuGet ID — e.g.,
+	// SSH.NET -> Renci.SshNet.dll — are still copied, while unrelated shared
+	// DLLs in $APP_DIR are never overwritten or downgraded).
+	var plannedPkgNames []string
+	for _, u := range updates {
+		if u.FixedVersion == "" {
+			continue
+		}
+		if err := validateDotnetPackageName(u.Name); err != nil {
+			continue
+		}
+		plannedPkgNames = append(plannedPkgNames, u.Name)
+	}
+	copyDLLsScript := buildDotnetCopyDLLsScript(plannedPkgNames)
 
-# Copy DLL files
-cd /output
-for dll in *.dll; do
-	if [ -f "$dll" ] && [ "$dll" != "patch.dll" ]; then
-		TARGET="$APP_DIR/$dll"
-		if [ -f "$TARGET" ]; then
-			echo "Replacing $dll in $APP_DIR"
-			cp -f "$dll" "$TARGET"
-		else
-			echo "WARN: $dll not found in runtime image, skipping"
-		fi
-	fi
-done
-
-# Copy native dependencies if they exist (runtimes/ folder)
-if [ -d "/output/runtimes" ]; then
-	echo "Copying native dependencies from runtimes/ folder"
-	if [ -d "$APP_DIR/runtimes" ]; then
-		cp -rf /output/runtimes/* "$APP_DIR/runtimes/"
-		echo "Native dependencies copied to $APP_DIR/runtimes/"
-	else
-		cp -rf /output/runtimes "$APP_DIR/"
-		echo "Native dependencies folder created at $APP_DIR/runtimes/"
-	fi
-else
-	echo "No native dependencies found (no runtimes/ folder)"
-fi
-
-# Copy the original deps.json to /tmp for SDK container to update
-if [ -n "$DEPS_FILE" ] && [ -f "$DEPS_FILE" ]; then
-	cp "$DEPS_FILE" /tmp/original.deps.json
-	echo "Copied original deps.json for metadata update"
-fi
-
-echo "DLL patching complete"
-'`
+	// Extract the exact list of runtime DLL basenames for the planned packages
+	// using jq inside the SDK container (which has patch.deps.json and jq).
+	extractAssetsScript := buildDotnetExtractPlannedAssetsScript(plannedPkgNames)
+	publishedWithAssets := publishedDLLs.Run(
+		llb.Args([]string{"sh", "-c", extractAssetsScript}),
+		llb.WithProxy(utils.GetProxy()),
+	).Root()
 
 	// Run all patching operations on the image state
 	// The discovery state has /tmp files we need for the patching process
@@ -451,7 +509,7 @@ echo "DLL patching complete"
 	// to capture only the actual changes (DLLs + deps.json), not temp files
 
 	patchedState := discoveryState.Run(
-		llb.AddMount("/output", publishedDLLs, llb.SourcePath("/output"), llb.Readonly),
+		llb.AddMount("/output", publishedWithAssets, llb.SourcePath("/output"), llb.Readonly),
 		llb.Shlex(copyDLLsScript),
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
@@ -472,16 +530,18 @@ echo "DLL patching complete"
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
-	// Copy the updated deps.json back to the runtime image
-	copyUpdatedDepsScript := `sh -c '
-DEPS_FILE=$(cat /tmp/deps_file_path 2>/dev/null)
-if [ -f "/updated-deps/updated.deps.json" ] && [ -n "$DEPS_FILE" ]; then
-	cp /updated-deps/updated.deps.json "$DEPS_FILE"
-	echo "Updated deps.json with correct metadata"
-else
-	echo "No updated deps.json found or deps file path unknown"
+	// Copy the updated deps.json back to the runtime image. Use set -eu so a
+	// missing staged file or failed cp/write aborts loudly instead of silently
+	// leaving the original manifest in place.
+	copyUpdatedDepsScript := `set -eu
+DEPS_FILE=$(cat /tmp/deps_file_path)
+if [ -z "$DEPS_FILE" ] || [ ! -f "/updated-deps/updated.deps.json" ]; then
+	echo "ERROR: updated.deps.json missing or deps file path unknown" >&2
+	exit 1
 fi
-'`
+cp -f /updated-deps/updated.deps.json "$DEPS_FILE"
+cmp -s /updated-deps/updated.deps.json "$DEPS_FILE"
+echo "Updated and verified deps.json at $DEPS_FILE"`
 	depsUpdatedState := patchedState.Run(
 		llb.AddMount("/updated-deps", sdkWithDepsUpdate, llb.SourcePath("/output"), llb.Readonly),
 		llb.Args([]string{"sh", "-c", copyUpdatedDepsScript}),
@@ -516,7 +576,145 @@ rm -f /tmp/framework_version
 	// Merge the squashed patch into the original image
 	finalState := llb.Merge([]llb.State{*imageState, squashedPatch})
 
+	// Evaluate the final state now so any verification failure (e.g., missing
+	// planned DLL or native-only package) surfaces inside InstallUpdates where
+	// --ignore-errors can discard the failed candidate and preserve prior work.
+	if dnm.config != nil && dnm.config.Client != nil {
+		var marshalOpts []llb.ConstraintsOpt
+		if dnm.config.Platform != nil {
+			marshalOpts = append(marshalOpts, llb.Platform(*dnm.config.Platform))
+		}
+		def, marshalErr := finalState.Marshal(ctx, marshalOpts...)
+		if marshalErr != nil {
+			return nil, nil, fmt.Errorf("failed to marshal patched .NET state: %w", marshalErr)
+		}
+		if _, solveErr := dnm.config.Client.Solve(ctx, gwclient.SolveRequest{
+			Definition: def.ToPB(),
+			Evaluate:   true,
+		}); solveErr != nil {
+			return nil, nil, fmt.Errorf(".NET runtime patch verification failed: %w", solveErr)
+		}
+	}
+
 	return &finalState, []byte("Runtime patching completed"), nil
+}
+
+// buildDotnetExtractPlannedAssetsScript runs in the SDK container to derive the
+// exact runtime DLL and native asset paths belonging to each planned NuGet
+// package from /output/patch.deps.json (handling packages whose DLL name
+// differs from their NuGet ID, such as SSH.NET -> Renci.SshNet.dll).
+// Each line in /output/.copa-planned-dlls is formatted as "<pkgName>\t<dllBasename>".
+// Native assets (under runtimes/) are written to /output/.copa-planned-native-assets.
+func buildDotnetExtractPlannedAssetsScript(plannedPkgNames []string) string {
+	var pkgList strings.Builder
+	for i, name := range plannedPkgNames {
+		if i > 0 {
+			pkgList.WriteByte(' ')
+		}
+		pkgList.WriteString(name)
+	}
+	return fmt.Sprintf(`set -eu
+GEN_TARGET_KEY=$(jq -r '.targets | keys[0]' /output/patch.deps.json)
+: > /output/.copa-planned-dlls
+: > /output/.copa-planned-native-assets
+for pkg in %s; do
+	RESOLVED_KEY=$(jq -r --arg name "$pkg" --arg targetKey "$GEN_TARGET_KEY" '.targets[$targetKey] | keys[] | select(startswith($name + "/"))' /output/patch.deps.json | head -1)
+	if [ -z "$RESOLVED_KEY" ] || [ "$RESOLVED_KEY" = "null" ]; then
+		echo "ERROR: planned package $pkg not found in generated patch.deps.json" >&2
+		exit 1
+	fi
+	PKG_DLL_COUNT=0
+	for asset in $(jq -r --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '.targets[$targetKey][$key].runtime // {} | keys[]' /output/patch.deps.json); do
+		if [ -n "$asset" ]; then
+			printf '%%s\t%%s\n' "$pkg" "$(basename "$asset")" >> /output/.copa-planned-dlls
+			PKG_DLL_COUNT=$((PKG_DLL_COUNT+1))
+		fi
+	done
+	for nat in $(jq -r --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '(.targets[$targetKey][$key].runtimeTargets // {}) | keys[]' /output/patch.deps.json); do
+		if [ -n "$nat" ]; then
+			printf '%%s\n' "$nat" >> /output/.copa-planned-native-assets
+		fi
+	done
+	if [ "$PKG_DLL_COUNT" -eq 0 ]; then
+		echo "ERROR: no runtime DLL assets resolved for planned package $pkg" >&2
+		exit 1
+	fi
+done
+sort -u /output/.copa-planned-dlls -o /output/.copa-planned-dlls
+sort -u /output/.copa-planned-native-assets -o /output/.copa-planned-native-assets`, pkgList.String())
+}
+
+// buildDotnetCopyDLLsScript builds the shell command that copies only the DLLs
+// and native assets resolved for planned packages into $APP_DIR, preventing
+// unrelated shared DLLs or runtimes/ files from being silently overwritten or
+// downgraded, and verifying that EVERY planned package had at least one DLL
+// replaced before deps.json metadata is updated.
+func buildDotnetCopyDLLsScript(plannedPkgNames []string) string {
+	var pkgList strings.Builder
+	for i, name := range plannedPkgNames {
+		if i > 0 {
+			pkgList.WriteByte(' ')
+		}
+		pkgList.WriteString(name)
+	}
+	return fmt.Sprintf(`sh -c '
+set -eu
+APP_DIR=$(cat /tmp/app_dir 2>/dev/null || echo "/app")
+DEPS_FILE=$(cat /tmp/deps_file_path 2>/dev/null)
+echo "Copying planned patched DLLs to $APP_DIR"
+
+if [ ! -s /output/.copa-planned-dlls ]; then
+	echo "ERROR: missing /output/.copa-planned-dlls allowlist" >&2
+	exit 1
+fi
+
+: > /tmp/copa-copied-pkgs
+COPIED=0
+cd /output
+while IFS="$(printf "\t")" read -r pkg dll; do
+	[ -z "$dll" ] && continue
+	if [ -f "$dll" ] && [ "$dll" != "patch.dll" ]; then
+		TARGET="$APP_DIR/$dll"
+		if [ -f "$TARGET" ]; then
+			echo "Replacing planned DLL $dll ($pkg) in $APP_DIR"
+			cp -f "$dll" "$TARGET"
+			printf "%%s\n" "$pkg" >> /tmp/copa-copied-pkgs
+			COPIED=$((COPIED+1))
+		else
+			echo "ERROR: planned DLL $dll ($pkg) is absent from $APP_DIR; refusing partial assembly replacement" >&2
+			exit 1
+		fi
+	fi
+done < /output/.copa-planned-dlls
+
+for pkg in %s; do
+	if ! grep -Fxq "$pkg" /tmp/copa-copied-pkgs; then
+		echo "ERROR: planned package $pkg had no matching DLL replaced in $APP_DIR" >&2
+		exit 1
+	fi
+done
+rm -f /tmp/copa-copied-pkgs
+
+# Copy ONLY allowlisted native dependencies from runtimes/ (never copy the whole runtimes/ tree)
+if [ -s /output/.copa-planned-native-assets ]; then
+	while IFS= read -r nat; do
+		[ -z "$nat" ] && continue
+		if [ -f "/output/$nat" ]; then
+			mkdir -p "$(dirname "$APP_DIR/$nat")"
+			cp -f "/output/$nat" "$APP_DIR/$nat"
+			echo "Copied planned native asset $nat"
+		fi
+	done < /output/.copa-planned-native-assets
+fi
+
+# Copy the original deps.json to /tmp for SDK container to update
+if [ -n "$DEPS_FILE" ] && [ -f "$DEPS_FILE" ]; then
+	cp "$DEPS_FILE" /tmp/original.deps.json
+	echo "Copied original deps.json for metadata update"
+fi
+
+echo "DLL patching complete ($COPIED DLL(s) replaced)"
+'`, pkgList.String())
 }
 
 // buildUpdateDepsJsonScript creates a shell script to update deps.json with patched package versions.
@@ -565,10 +763,15 @@ echo "Updating deps.json metadata in SDK container"
 # Copy original to output as starting point
 cp "$ORIGINAL_DEPS" "$UPDATED_DEPS"
 
-# Get the target framework key from the original deps.json
-ORIG_TARGET_KEY=$(jq -r '.targets | keys[0]' "$UPDATED_DEPS" 2>/dev/null)
+# Get the active target framework key from runtimeTarget.name (falling back to keys[0])
+ORIG_TARGET_KEY=$(jq -r '.runtimeTarget.name // (.targets | keys[0])' "$UPDATED_DEPS" 2>/dev/null)
 # Get the target framework key from the generated deps.json
-GEN_TARGET_KEY=$(jq -r '.targets | keys[0]' /output/patch.deps.json 2>/dev/null)
+GEN_TARGET_KEY=$(jq -r '.runtimeTarget.name // (.targets | keys[0])' /output/patch.deps.json 2>/dev/null)
+
+if [ -z "$ORIG_TARGET_KEY" ] || [ "$ORIG_TARGET_KEY" = "null" ] || [ -z "$GEN_TARGET_KEY" ] || [ "$GEN_TARGET_KEY" = "null" ]; then
+	echo "ERROR: unable to determine target framework key in deps.json" >&2
+	exit 1
+fi
 
 echo "Original target framework: $ORIG_TARGET_KEY"
 echo "Generated target framework: $GEN_TARGET_KEY"
@@ -631,9 +834,34 @@ if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LI
 		(.targets[][].dependencies // {}) |= with_entries(if .key == $name then .value = $ver else . end)
 	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
 
+	# Verify that every dependency declared by the updated package already exists
+	# in the app's active target at an equal or newer version (refuse patches that
+	# introduce a missing transitive dependency or require a higher version than
+	# what is installed in the app).
+	MISSING_DEPS=$(jq -r --arg targetKey "$ORIG_TARGET_KEY" --arg newKey "$RESOLVED_KEY" '
+		def verparts: split("-")[0] | split("+")[0] | split(".") | map(tonumber? // 0);
+		def ver_lt($a; $b):
+			($a | verparts) as $pa | ($b | verparts) as $pb |
+			([($pa | length), ($pb | length)] | max) as $n |
+			(reduce range(0; $n) as $i (0;
+				if . != 0 then .
+				else (($pa[$i] // 0) - ($pb[$i] // 0))
+				end
+			)) < 0;
+		(.targets[$targetKey][$newKey].dependencies // {} | to_entries[]) as $dep |
+		([.targets[$targetKey] | keys[] | select(startswith($dep.key + "/")) | ltrimstr($dep.key + "/")] | .[0]) as $instVer |
+		select($instVer == null or ver_lt($instVer; $dep.value)) |
+		"\($dep.key) (need \($dep.value), have \($instVer // "none"))"
+	' "$UPDATED_DEPS" 2>/dev/null || true)
+	if [ -n "$MISSING_DEPS" ]; then
+		echo "ERROR: updated package $RESOLVED_KEY has unsatisfied runtime dependency(ies) in app: $MISSING_DEPS" >&2
+		exit 1
+	fi
+
 	echo "  Updated %s to $RESOLVED_VERSION with correct metadata (sha512, hashPath, assemblyVersion, fileVersion)"
 else
-	echo "  ERROR: Could not find %s in generated deps.json (Trivy pin was %s)"
+	echo "  ERROR: Could not find %s in generated deps.json (Trivy pin was %s)" >&2
+	exit 1
 fi
 `,
 			packageName, trivyPin, // comment
@@ -658,8 +886,8 @@ echo "Verifying updates in $UPDATED_DEPS:"
 
 	for _, update := range safeUpdates {
 		fmt.Fprintf(&script,
-			"grep -o '\"%s/%s\"' \"$UPDATED_DEPS\" | head -1 && echo \"  %s/%s found\" || echo \"  WARNING: %s/%s not found\"\n",
-			update.Name, update.FixedVersion, update.Name, update.FixedVersion, update.Name, update.FixedVersion)
+			`jq -e --arg targetKey "$ORIG_TARGET_KEY" --arg name "%s" '(.targets[$targetKey] | keys | any(startswith($name + "/")))' "$UPDATED_DEPS" >/dev/null || { echo "ERROR: %s missing from active target $ORIG_TARGET_KEY in $UPDATED_DEPS" >&2; exit 1; }`+"\n",
+			update.Name, update.Name)
 	}
 
 	return script.String()

@@ -29,8 +29,32 @@ const (
 )
 
 type pythonManager struct {
-	config        *buildkit.Config
-	workingFolder string
+	config         *buildkit.Config
+	workingFolder  string
+	targetOutcomes []unversioned.TargetOutcome
+}
+
+func (pm *pythonManager) LastTargetOutcomes() []unversioned.TargetOutcome {
+	out := make([]unversioned.TargetOutcome, len(pm.targetOutcomes))
+	copy(out, pm.targetOutcomes)
+	return out
+}
+
+func (pm *pythonManager) HandledPackageTypes() []string {
+	return []string{utils.PythonPackages}
+}
+
+func (pm *pythonManager) recordOutcome(u unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+	pm.targetOutcomes = append(pm.targetOutcomes, unversioned.TargetOutcome{
+		Type:             u.Type,
+		Name:             u.Name,
+		PkgPath:          u.PkgPath,
+		InstalledVersion: u.InstalledVersion,
+		SelectedVersion:  u.FixedVersion,
+		ObservedVersion:  observed,
+		Status:           status,
+		Reason:           reason,
+	})
 }
 
 // validPythonPackageNamePattern defines the regex pattern for valid Python package names
@@ -240,22 +264,25 @@ func isNestedSitePackage(pkgPath string) bool {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	const sitePackagesSuffix = "/site-packages"
-	idx := strings.Index(p, sitePackagesSuffix)
-	if idx == -1 {
+	rest := ""
+	found := false
+	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+		if idx := strings.Index(p, suffix); idx != -1 {
+			rest = strings.TrimPrefix(p[idx+len(suffix):], "/")
+			found = true
+			break
+		}
+	}
+	if !found || rest == "" {
 		return false
 	}
-	rest := strings.TrimPrefix(p[idx+len(sitePackagesSuffix):], "/")
-	if rest == "" {
-		return false // exactly at site-packages, not nested
-	}
-	// Check the first component after site-packages/.
+	// Check the first component after site-packages/ or dist-packages/.
 	firstComponent := rest
 	if i := strings.Index(rest, "/"); i != -1 {
 		firstComponent = rest[:i]
 	}
-	// A dist-info or egg-info directory directly under site-packages means the
-	// package is at the top level — it is patchable by pip.
+	// A dist-info or egg-info directory directly under site-packages/dist-packages
+	// means the package is at the top level — it is patchable by pip.
 	if strings.HasSuffix(firstComponent, ".dist-info") || strings.HasSuffix(firstComponent, ".egg-info") {
 		return false
 	}
@@ -267,7 +294,7 @@ func isNestedSitePackage(pkgPath string) bool {
 // extractVendorParent returns the name of the package that vendors the package at pkgPath.
 // For example, ".../site-packages/setuptools/_vendor/wheel-0.45.1.dist-info/METADATA"
 // yields "setuptools" — the package whose directory tree contains the vendored copy.
-// Returns "" if pkgPath is not a nested (vendored) site-packages path.
+// Returns "" if pkgPath is not a nested (vendored) site-packages/dist-packages path.
 func extractVendorParent(pkgPath string) string {
 	if !isNestedSitePackage(pkgPath) {
 		return ""
@@ -276,16 +303,36 @@ func extractVendorParent(pkgPath string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	const sitePackagesSuffix = "/site-packages"
-	idx := strings.Index(p, sitePackagesSuffix)
-	if idx == -1 {
+	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+		if idx := strings.Index(p, suffix); idx != -1 {
+			rest := strings.TrimPrefix(p[idx+len(suffix):], "/")
+			if i := strings.Index(rest, "/"); i != -1 {
+				return rest[:i]
+			}
+			return rest
+		}
+	}
+	return ""
+}
+
+// explicitSitePackagesTargetDir returns the package installation directory for
+// any PkgPath that points to or inside a site-packages or Debian dist-packages
+// directory (including bare directory paths), so targeted installs always modify
+// and verify the exact reported directory instead of whichever pip is on PATH.
+func explicitSitePackagesTargetDir(pkgPath string) string {
+	if pkgPath == "" {
 		return ""
 	}
-	rest := strings.TrimPrefix(p[idx+len(sitePackagesSuffix):], "/")
-	if i := strings.Index(rest, "/"); i != -1 {
-		return rest[:i]
+	p := pkgPath
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
 	}
-	return rest
+	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+		if idx := strings.Index(p, suffix); idx != -1 {
+			return p[:idx+len(suffix)]
+		}
+	}
+	return ""
 }
 
 // extractSitePackagesDir returns the site-packages directory that contains pkgPath,
@@ -393,6 +440,8 @@ func (pm *pythonManager) InstallUpdates(
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
+	// Reset per-invocation target outcomes.
+	pm.targetOutcomes = nil
 	var errPkgsReported []string // Packages that will be reported as problematic
 
 	// Filter for Python packages only
@@ -421,16 +470,17 @@ func (pm *pythonManager) InstallUpdates(
 	// Split packages by environment: system Python vs virtual environments.
 	systemPkgs, venvPkgs := groupPackagesByEnv(updatesToAttempt)
 
-	// Further partition system packages: those whose PkgPath explicitly names a
-	// site-packages directory use the targeted tooling strategy (exact --target path),
-	// because a plain "pip install" may resolve to a different location when sys.path
-	// has been customized by the image (e.g. a venv shadows /usr/local/).
-	// Packages with a bare directory PkgPath or no PkgPath use the generic pip path.
+	// Further partition system packages: any package whose PkgPath names a
+	// site-packages directory (either bare ".../site-packages" or a dist-info
+	// subpath) uses the targeted tooling strategy (exact --target path), because
+	// a plain "pip install" may resolve to a different location when PATH or
+	// sys.path points to a venv that shadows /usr/lib or /usr/local/.
+	// Only packages with no site-packages PkgPath use the generic pip path.
 	explicitSiteMap := make(map[string]unversioned.LangUpdatePackages)
 	var explicitSiteDirs []string // sorted for deterministic ordering
 	var genericSystemPkgs unversioned.LangUpdatePackages
 	for _, pkg := range systemPkgs {
-		if dir := extractSitePackagesDir(pkg.PkgPath); dir != "" {
+		if dir := explicitSitePackagesTargetDir(pkg.PkgPath); dir != "" {
 			if _, seen := explicitSiteMap[dir]; !seen {
 				explicitSiteDirs = append(explicitSiteDirs, dir)
 			}
@@ -474,18 +524,22 @@ func (pm *pythonManager) InstallUpdates(
 		updatedState, resultsBytes, upgradeErr := pm.upgradePackagesToSitePackagesDir(ctx, workingState, sitePkgsDir, installSpecs)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade packages at explicit site-packages path %s: %v", sitePkgsDir, upgradeErr)
-			if !ignoreErrors {
-				for _, u := range pkgs {
-					errPkgsReported = append(errPkgsReported, u.Name)
-				}
-				return workingState, errPkgsReported, fmt.Errorf("explicit site-packages upgrade failed for %s: %w", sitePkgsDir, upgradeErr)
-			}
 			for _, u := range pkgs {
+				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
 				errPkgsReported = append(errPkgsReported, u.Name)
 			}
+			if !ignoreErrors {
+				return workingState, errPkgsReported, fmt.Errorf("explicit site-packages upgrade failed for %s: %w", sitePkgsDir, upgradeErr)
+			}
 		} else {
-			workingState = updatedState
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
+			for _, u := range pkgs {
+				if slices.Contains(failedValidationPkgs, u.Name) {
+					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
+				} else {
+					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+				}
+			}
 			for _, pkgName := range failedValidationPkgs {
 				if !slices.Contains(errPkgsReported, pkgName) {
 					errPkgsReported = append(errPkgsReported, pkgName)
@@ -497,6 +551,11 @@ func (pm *pythonManager) InstallUpdates(
 					return workingState, errPkgsReported, fmt.Errorf("explicit site-packages %s validation failed: %w", sitePkgsDir, validationErr)
 				}
 			}
+			// Only adopt updatedState when at least one package in this batch validated,
+			// or validation had no errors; if the entire batch failed validation, keep workingState.
+			if len(failedValidationPkgs) < len(pkgs) {
+				workingState = updatedState
+			}
 		}
 	}
 
@@ -506,19 +565,23 @@ func (pm *pythonManager) InstallUpdates(
 		updatedImageState, resultsBytes, upgradeErr := pm.upgradePackages(ctx, workingState, genericSystemPkgs, ignoreErrors)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade system Python packages: %v.", upgradeErr)
+			for _, u := range genericSystemPkgs {
+				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
+				errPkgsReported = append(errPkgsReported, u.Name)
+			}
 			if !ignoreErrors {
-				for _, u := range genericSystemPkgs {
-					errPkgsReported = append(errPkgsReported, u.Name)
-				}
 				return currentState, errPkgsReported, fmt.Errorf("python package upgrade operation failed: %w", upgradeErr)
 			}
 			log.Warnf("System Python package upgrade failed but errors are ignored.")
-			for _, u := range genericSystemPkgs {
-				errPkgsReported = append(errPkgsReported, u.Name)
-			}
 		} else {
-			workingState = updatedImageState
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, genericSystemPkgs, ignoreErrors)
+			for _, u := range genericSystemPkgs {
+				if slices.Contains(failedValidationPkgs, u.Name) {
+					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
+				} else {
+					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+				}
+			}
 			for _, pkgName := range failedValidationPkgs {
 				if !slices.Contains(errPkgsReported, pkgName) {
 					errPkgsReported = append(errPkgsReported, pkgName)
@@ -529,6 +592,9 @@ func (pm *pythonManager) InstallUpdates(
 				if !ignoreErrors {
 					return workingState, errPkgsReported, fmt.Errorf("python package validation failed: %w", validationErr)
 				}
+			}
+			if len(failedValidationPkgs) < len(genericSystemPkgs) {
+				workingState = updatedImageState
 			}
 		}
 	}
@@ -547,23 +613,27 @@ func (pm *pythonManager) InstallUpdates(
 		updatedImageState, resultsBytes, upgradeErr := pm.upgradeVenvPackages(ctx, workingState, venvRoot, pkgs, ignoreErrors)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade packages in venv %s: %v.", venvRoot, upgradeErr)
+			for _, u := range pkgs {
+				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
+				errPkgsReported = append(errPkgsReported, u.Name)
+			}
 			if !ignoreErrors {
-				for _, u := range pkgs {
-					errPkgsReported = append(errPkgsReported, u.Name)
-				}
 				// Return workingState (not currentState) so any successfully applied
 				// system package upgrades are preserved in the returned image state.
 				return workingState, errPkgsReported, fmt.Errorf("venv %s package upgrade operation failed: %w", venvRoot, upgradeErr)
 			}
 			log.Warnf("Venv %s package upgrade failed but errors are ignored.", venvRoot)
-			for _, u := range pkgs {
-				errPkgsReported = append(errPkgsReported, u.Name)
-			}
 			continue
 		}
-		workingState = updatedImageState
 
 		failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
+		for _, u := range pkgs {
+			if slices.Contains(failedValidationPkgs, u.Name) {
+				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
+			} else {
+				pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+			}
+		}
 		for _, pkgName := range failedValidationPkgs {
 			if !slices.Contains(errPkgsReported, pkgName) {
 				errPkgsReported = append(errPkgsReported, pkgName)
@@ -575,31 +645,23 @@ func (pm *pythonManager) InstallUpdates(
 				return workingState, errPkgsReported, fmt.Errorf("venv %s package validation failed: %w", venvRoot, validationErr)
 			}
 		}
+		if len(failedValidationPkgs) < len(pkgs) {
+			workingState = updatedImageState
+		}
 	}
 
-	// --- Best-effort vendor parent upgrades ---
-	// Packages vendored inside other packages cannot be pip-installed directly.
-	// Upgrading the parent package may include a fixed vendored copy (e.g.
-	// upgrading setuptools can update its bundled wheel in setuptools/_vendor/).
-	vendorParents := collectVendorParentNames(updatesToAttempt)
-	if len(vendorParents) > 0 {
-		var envRoots []string
-		for root := range vendorParents {
-			envRoots = append(envRoots, root)
-		}
-		sort.Strings(envRoots)
-		for _, root := range envRoots {
-			parents := vendorParents[root]
-			envLabel := root
-			if envLabel == "" {
-				envLabel = "system"
-			}
-			log.Infof("Best-effort: upgrading vendor parent(s) %v in %s to patch vendored dependencies", parents, envLabel)
-			upgraded, upgradeErr := pm.upgradeVendorParents(ctx, workingState, root, parents)
-			if upgradeErr != nil {
-				log.Warnf("Vendor parent upgrade failed for %v in %s (best-effort, continuing): %v", parents, envLabel, upgradeErr)
-			} else {
-				workingState = upgraded
+	// Vendored copies embedded inside another package's directory cannot be
+	// independently patched via pip, and running an unbounded `pip install --upgrade`
+	// on the parent package (e.g. setuptools) can jump across major versions
+	// regardless of --library-patch-level. Record them explicitly as skipped
+	// instead of silently performing an unbounded parent upgrade.
+	for _, u := range updatesToAttempt {
+		if isNestedSitePackage(u.PkgPath) {
+			parent := extractVendorParent(u.PkgPath)
+			reason := fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", parent)
+			pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+			if !slices.Contains(errPkgsReported, u.Name) {
+				errPkgsReported = append(errPkgsReported, u.Name)
 			}
 		}
 	}
@@ -821,7 +883,9 @@ func (pm *pythonManager) upgradePackages(
 	return &pipInstalled, resultsBytes, nil
 }
 
-// installPythonPackages installs packages; if ignoreErrors is true, each package is attempted individually.
+// installPythonPackages installs packages with --no-deps to prevent pip from
+// silently floating unrelated dependencies to their latest published versions.
+// If ignoreErrors is true, each package is attempted individually.
 func (pm *pythonManager) installPythonPackages(currentState *llb.State, packageSpecs []string, ignoreErrors bool) llb.State {
 	if len(packageSpecs) == 0 {
 		return *currentState
@@ -830,7 +894,7 @@ func (pm *pythonManager) installPythonPackages(currentState *llb.State, packageS
 		var installCommands []string
 		for _, spec := range packageSpecs {
 			installCommands = append(installCommands,
-				fmt.Sprintf(`pip install --timeout %d '%s' || printf "WARN: pip install failed for %s\n"`,
+				fmt.Sprintf(`pip install --no-deps --timeout %d '%s' || printf "WARN: pip install failed for %s\n"`,
 					defaultPipInstallTimeoutSeconds, spec, spec))
 		}
 		installCmd := fmt.Sprintf(`sh -c '%s'`, strings.Join(installCommands, "; "))
@@ -840,7 +904,7 @@ func (pm *pythonManager) installPythonPackages(currentState *llb.State, packageS
 		).Root()
 	}
 	// Standard single command install (fail-fast)
-	args := []string{"pip", "install", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
+	args := []string{"pip", "install", "--no-deps", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
 	args = append(args, packageSpecs...)
 	return currentState.Run(
 		llb.Args(args),
@@ -874,8 +938,8 @@ func (pm *pythonManager) detectPipAt(ctx context.Context, currentState *llb.Stat
 	return true, nil
 }
 
-// installPythonPackagesWithPip installs packages using a specific pip binary path.
-// This mirrors installPythonPackages but parameterizes the pip executable.
+// installPythonPackagesWithPip installs packages using a specific pip binary path
+// with --no-deps so unrelated dependencies are not silently floated.
 func (pm *pythonManager) installPythonPackagesWithPip(currentState *llb.State, pipPath string, packageSpecs []string, ignoreErrors bool) llb.State {
 	if len(packageSpecs) == 0 {
 		return *currentState
@@ -884,7 +948,7 @@ func (pm *pythonManager) installPythonPackagesWithPip(currentState *llb.State, p
 		// Pass pipPath as $1 and each package spec as subsequent positional args to prevent
 		// shell injection from pipPath being interpolated into the command string.
 		script := fmt.Sprintf(
-			`pip="$1"; shift; for s in "$@"; do "$pip" install --timeout %d "$s" || printf "WARN: pip install failed for %%s\n" "$s"; done`,
+			`pip="$1"; shift; for s in "$@"; do "$pip" install --no-deps --timeout %d "$s" || printf "WARN: pip install failed for %%s\n" "$s"; done`,
 			defaultPipInstallTimeoutSeconds)
 		args := []string{"sh", "-c", script, "copa-install", pipPath}
 		args = append(args, packageSpecs...)
@@ -893,7 +957,7 @@ func (pm *pythonManager) installPythonPackagesWithPip(currentState *llb.State, p
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 	}
-	args := []string{pipPath, "install", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
+	args := []string{pipPath, "install", "--no-deps", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
 	args = append(args, packageSpecs...)
 	return currentState.Run(
 		llb.Args(args),
@@ -931,11 +995,19 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 
 	log.Infof("Using tooling container to target explicit site-packages path %s: %v", sitePkgsDir, installPkgSpecs)
 
-	// Infer Python version from path to select a matching tooling image.
+	// Infer Python version from path (e.g. python3.12). When the path lacks a
+	// minor version (such as Debian's /usr/lib/python3/dist-packages), query the
+	// owning system interpreter (/usr/bin/python3, not PATH which may be shadowed
+	// by a venv). If the minor version still cannot be determined, fail instead of
+	// silently pulling python:3-slim with an incompatible CPython ABI.
 	versionRegex := regexp.MustCompile(`python(\d+\.\d+)`)
-	toolingTag := defaultToolingPythonTag
+	toolingTag := ""
 	if m := versionRegex.FindStringSubmatch(sitePkgsDir); len(m) == 2 {
 		toolingTag = fmt.Sprintf("%s-slim", m[1])
+	} else if detectedVer := pm.detectPythonMinorVersion(ctx, currentState, sitePkgsDir); detectedVer != "" {
+		toolingTag = fmt.Sprintf("%s-slim", detectedVer)
+	} else {
+		return nil, nil, fmt.Errorf("cannot determine Python minor version for %s; refusing to guess CPython ABI with %s", sitePkgsDir, defaultToolingPythonTag)
 	}
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for explicit site-packages path %s", toolingImage, sitePkgsDir)
@@ -960,14 +1032,75 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsDir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
 	)
 
-	// Synthesize pip-freeze-style results for validation.
-	var resultsLines []string
-	for _, spec := range installPkgSpecs {
-		if strings.Contains(spec, "==") {
-			resultsLines = append(resultsLines, spec)
-		}
+	// Read back actual installed Name==Version metadata from the target
+	// site-packages directory in the merged image instead of synthesizing
+	// results from the requested specs.
+	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsDir)
+	if readErr != nil {
+		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsDir, readErr)
 	}
-	return &merged, []byte(strings.Join(resultsLines, "\n")), nil
+	return &merged, resultsBytes, nil
+}
+
+// detectPythonMinorVersion queries the interpreter owning sitePkgsDir (e.g.
+// /usr/bin/python3 for /usr/lib/python3/dist-packages, never PATH which may be
+// shadowed by a venv) for its major.minor version (e.g. "3.11").
+func (pm *pythonManager) detectPythonMinorVersion(ctx context.Context, currentState *llb.State, sitePkgsDir string) string {
+	if pm.config == nil || pm.config.Client == nil {
+		return ""
+	}
+	const verFile = "/copa-python-minor-version"
+	const script = `sp="$1"
+py=""
+case "$sp" in
+  /usr/local/*) [ -x /usr/local/bin/python3 ] && py=/usr/local/bin/python3 ;;
+  /usr/*) [ -x /usr/bin/python3 ] && py=/usr/bin/python3 ;;
+esac
+if [ -n "$py" ]; then
+  "$py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' > ` + verFile + ` 2>/dev/null || true
+fi`
+	checked := currentState.Run(llb.Args([]string{"sh", "-c", script, "copa-py-ver", sitePkgsDir})).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &checked, verFile)
+	if err != nil {
+		return ""
+	}
+	ver := strings.TrimSpace(string(data))
+	if regexp.MustCompile(`^\d+\.\d+$`).MatchString(ver) {
+		return ver
+	}
+	return ""
+}
+
+// readInstalledSitePackagesVersions inspects *.dist-info/METADATA files inside
+// sitePkgsDir in the target BuildKit state and returns pip-freeze-style
+// "Name==Version" lines positively observed on disk.
+func (pm *pythonManager) readInstalledSitePackagesVersions(
+	ctx context.Context,
+	state *llb.State,
+	sitePkgsDir string,
+) ([]byte, error) {
+	if pm.config == nil || pm.config.Client == nil {
+		return nil, fmt.Errorf("buildkit client is nil")
+	}
+	const inspectScript = `set -eu
+sp="$1"
+out="$2"
+: > "$out"
+for meta in "$sp"/*.dist-info/METADATA; do
+  [ -f "$meta" ] || continue
+  name=$(awk -F': ' '/^Name:/{print $2; exit}' "$meta" | tr -d '\r')
+  ver=$(awk -F': ' '/^Version:/{print $2; exit}' "$meta" | tr -d '\r')
+  if [ -n "$name" ] && [ -n "$ver" ]; then
+    printf '%s==%s\n' "$name" "$ver" >> "$out"
+  fi
+done`
+	mkFolders := state.File(llb.Mkdir(resultsPath, 0o744, llb.WithParents(true)))
+	outFile := filepath.Join(resultsPath, resultManifest)
+	resultsWritten := mkFolders.Run(
+		llb.Args([]string{"sh", "-c", inspectScript, "copa-read-dist-info", sitePkgsDir, outFile}),
+	).Root()
+	resultsDiff := llb.Diff(*state, resultsWritten)
+	return buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, outFile)
 }
 
 // upgradeVenvPackages installs package upgrades in a specific virtual environment.
@@ -1010,6 +1143,19 @@ func (pm *pythonManager) upgradeVenvPackages(
 		return currentState, []byte{}, nil
 	}
 
+	// Determine whether the updates name a specific site-packages directory
+	// inside this venv (e.g. /opt/venv/lib/python3.11/site-packages).
+	reportedSiteDir := ""
+	for _, u := range updates {
+		if dir := explicitSitePackagesTargetDir(u.PkgPath); dir != "" {
+			if reportedSiteDir == "" {
+				reportedSiteDir = dir
+			} else if reportedSiteDir != dir {
+				return nil, nil, fmt.Errorf("ambiguous venv site-packages paths in %s: %q vs %q", venvRoot, reportedSiteDir, dir)
+			}
+		}
+	}
+
 	// Locate pip inside the venv.
 	pipPath := ""
 	for _, candidate := range []string{venvRoot + "/bin/pip", venvRoot + "/bin/pip3"} {
@@ -1024,13 +1170,31 @@ func (pm *pythonManager) upgradeVenvPackages(
 	}
 
 	if pipPath == "" {
-		// Fall back: use tooling container, target the venv's site-packages directory.
+		// Fall back: use tooling container. Prefer the exact reported site-packages
+		// directory from the updates when available so a venv containing multiple
+		// lib/python*/site-packages trees never targets the wrong one.
+		if reportedSiteDir != "" {
+			log.Infof("No pip binary found in venv %s; using tooling container targeting reported %s.", venvRoot, reportedSiteDir)
+			return pm.upgradePackagesToSitePackagesDir(ctx, currentState, reportedSiteDir, installPkgSpecs)
+		}
 		log.Infof("No pip binary found in venv %s; falling back to tooling container strategy.", venvRoot)
 		return pm.upgradeVenvPackagesWithTooling(ctx, currentState, venvRoot, installPkgSpecs)
 	}
 
 	log.Infof("[venv %s] Installing packages using %s: %v", venvRoot, pipPath, installPkgSpecs)
 	pipInstalled := pm.installPythonPackagesWithPip(currentState, pipPath, installPkgSpecs, ignoreErrors)
+
+	// When the report named a specific site-packages tree inside the venv,
+	// read back metadata from THAT exact directory rather than trusting
+	// `pip freeze` (which could report a different Python minor tree if the
+	// venv contains multiple lib/python*/site-packages directories).
+	if reportedSiteDir != "" {
+		resultsBytes, err := pm.readInstalledSitePackagesVersions(ctx, &pipInstalled, reportedSiteDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to verify installed packages in %s: %w", reportedSiteDir, err)
+		}
+		return &pipInstalled, resultsBytes, nil
+	}
 
 	// Capture pip freeze for post-patch validation.
 	// pipPath is passed as $1 to prevent shell injection.
@@ -1098,14 +1262,12 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
 	)
 
-	// Synthesize freeze-style results.
-	var resultsLines []string
-	for _, spec := range installPkgSpecs {
-		if strings.Contains(spec, "==") {
-			resultsLines = append(resultsLines, spec)
-		}
+	// Read back actual installed Name==Version metadata from the venv's
+	// site-packages directory in the merged image instead of synthesizing results.
+	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
+	if readErr != nil {
+		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
 	}
-	resultsBytes := []byte(strings.Join(resultsLines, "\n"))
 	return &merged, resultsBytes, nil
 }
 
@@ -1262,15 +1424,11 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
 	)
 
-	// Synthesize resultsBytes (freeze-like) from requested specs (only those with version pins)
-	var resultsLines []string
-	for _, spec := range installPkgSpecs {
-		parts := strings.SplitN(spec, "==", 2)
-		if len(parts) == 2 {
-			resultsLines = append(resultsLines, spec)
-		}
+	// Read back actual installed Name==Version metadata from the detected
+	// site-packages directory in the merged image instead of synthesizing results.
+	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
+	if readErr != nil {
+		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
 	}
-	resultsBytes := []byte(strings.Join(resultsLines, "\n"))
-
 	return &merged, resultsBytes, nil
 }

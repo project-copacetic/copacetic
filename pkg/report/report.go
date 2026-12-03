@@ -59,15 +59,19 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 	return manifest, nil
 }
 
-// applyLibraryPatchLevel picks one fixed version per plugin library package, the way the Trivy parser
+// applyLibraryPatchLevel picks one fixed version per plugin library package instance
+// (keyed by name, type, installed version, and pkgPath), the way the Trivy parser
 // does, from all the candidates its rows list (plugins write one row per vulnerability).
-// With no explicit level, only packages whose rows list several comma-separated candidates are
-// changed, using the default "patch", since such a value can't be installed as is.
+// Each row's raw advisory fixed-version list is preserved in AdvisoryFixedVersions,
+// and a row only receives the selected target version if that version satisfies the
+// row's own advisory. With no explicit level, only packages whose rows list several
+// comma-separated candidates are changed, using the default "patch", since such a
+// value can't be installed as is.
 func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel string) {
-	type pkgKey struct{ name, pkgType, installed string }
+	type pkgKey struct{ name, pkgType, installed, pkgPath string }
 	candidates := map[pkgKey][]string{}
 	for _, u := range updates {
-		k := pkgKey{u.Name, u.Type, u.InstalledVersion}
+		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
 		candidates[k] = append(candidates[k], u.FixedVersion)
 	}
 
@@ -77,7 +81,9 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if u.FixedVersion == "" {
 			continue
 		}
-		fixedVersions := candidates[pkgKey{u.Name, u.Type, u.InstalledVersion}]
+		rawAdvisoryFixed := u.FixedVersion
+		u.AdvisoryFixedVersions = rawAdvisoryFixed
+		fixedVersions := candidates[pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}]
 		level := libraryPatchLevel
 		if level == "" {
 			if !slices.ContainsFunc(fixedVersions, func(v string) bool { return strings.Contains(v, ",") }) {
@@ -88,7 +94,12 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if specialLevel, ok := specialPackagePatchLevels[u.Name]; ok {
 			level = specialLevel
 		}
-		u.FixedVersion = FindOptimalFixedVersionWithPatchLevel(u.InstalledVersion, fixedVersions, level)
+		selected := SelectOptimalVersionForAdvisories(u.InstalledVersion, fixedVersions, level)
+		if selected != "" && AdvisorySatisfiedByVersion(rawAdvisoryFixed, selected) {
+			u.FixedVersion = selected
+		} else {
+			u.FixedVersion = ""
+		}
 	}
 }
 
