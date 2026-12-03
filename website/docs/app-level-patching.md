@@ -649,3 +649,57 @@ These are `DotnetPlatform` NuGet package types that are part of the .NET shared 
 Copa does not perform full dependency resolution. It applies updates based on scanner results. If updating a package causes dependency conflicts, you may need to:
 - Use `--ignore-errors` to continue patching other packages
 - Manually resolve version conflicts in your `.csproj` file
+
+## Safely Rolling Out App-Level Patches (Breaking Changes in Patch Releases)
+
+`--library-patch-level patch` limits how far a version moves, **not** whether the upstream release is behaviorally compatible. Community packages occasionally ship breaking behavioral changes inside patch releases (for example, stricter HTTP/URL/JWT parsing or tighter default payload limits where the security fix *is* the behavior change).
+
+Copa separates two responsibilities:
+1. **Mutation & provenance truth (Copa):** Scope updates to the exact reported package paths, enforce before/after inventory invariants, align lockstep package families, and only emit OpenVEX `fixed` statements for positively verified advisories.
+2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
+
+### Recommended CI Recipe (Candidate Digest + Differential Contract Test)
+
+```bash
+export COPA_EXPERIMENTAL=1
+export BASE_IMAGE="ghcr.io/org/app@sha256:<original-digest>"
+export CANDIDATE_TAG="1.2.3-copa-candidate"
+
+# 1. Inspect the machine-readable patch plan before mutating anything
+copa patch -i "$BASE_IMAGE" -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+
+# 2. Patch to an immutable candidate tag (never overwrite a live production tag in-place)
+copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
+  --pkg-types os,library --library-patch-level patch \
+  --output vex.json --push
+
+CANDIDATE_DIGEST=$(crane digest "ghcr.io/org/app:$CANDIDATE_TAG")
+CANDIDATE_REF="ghcr.io/org/app@$CANDIDATE_DIGEST"
+
+# 3. Rescan the exact candidate digest
+trivy image --vuln-type os,library "$CANDIDATE_REF"
+
+# 4. Run the SAME representative application contract test against original vs. candidate
+#    Assert real request/response behavior (status, headers, serialized body), not only process startup.
+./scripts/run-contract-tests.sh "$BASE_IMAGE" > orig.out
+./scripts/run-contract-tests.sh "$CANDIDATE_REF" > cand.out
+diff -u orig.out cand.out
+
+# 5. Canary and promote THAT EXACT candidate digest (retaining BASE_IMAGE for rollback)
+```
+
+### Handling a Known-Bad Patch Release
+
+If contract tests or canary traffic reveal that a specific community patch release (e.g., `foo@1.2.4`) breaks your workload:
+
+- **Exclude only the offending release** so all other CVE fixes still ship:
+  ```bash
+  copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
+    --pkg-types os,library --exclude-pkg foo@1.2.4
+  ```
+- **Or pin to a newer fixed release** (for example, moving past a yanked release):
+  ```bash
+  copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
+    --pkg-types os,library --pin-pkg requests=2.32.3
+  ```
+- **Never silently report a skipped package as fixed:** Excluded or unpatched packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
