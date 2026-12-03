@@ -121,4 +121,23 @@ func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
 	_, err = ExpandLockstepFamilies(utils.DotNetPackages, updates, newerSibling, nil, dnCmp)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to downgrade sibling")
+
+	// Does NOT pull a sibling on a different major version line (e.g., ADAL 5.2.9 -> 7.1.2).
+	differentMajor := map[string]string{
+		"System.IdentityModel.Tokens.Jwt":                 "7.0.3",
+		"Microsoft.IdentityModel.Tokens":                  "7.0.3",
+		"Microsoft.IdentityModel.Clients.ActiveDirectory": "5.2.9",
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, updates, differentMajor, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+
+	// Respects excluded/skipped siblings (FixedVersion == "") and does not re-add them.
+	withExcluded := unversioned.LangUpdatePackages{
+		{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.0.3", FixedVersion: "7.1.2", Type: utils.DotNetPackages},
+		{Name: "Microsoft.IdentityModel.Logging", InstalledVersion: "7.0.3", FixedVersion: "", Type: utils.DotNetPackages},
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, withExcluded, installed, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
 }

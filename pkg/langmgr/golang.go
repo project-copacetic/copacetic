@@ -308,7 +308,7 @@ func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfi
 func verifyGoModInventoryNoCollateralChanges(beforeGoMod, afterGoMod []byte, planned unversioned.LangUpdatePackages) error {
 	beforeInv, err := ParseGoModInventory(beforeGoMod)
 	if err != nil {
-		return nil
+		return fmt.Errorf("failed to parse pre-update go.mod inventory: %w", err)
 	}
 	afterInv, err := ParseGoModInventory(afterGoMod)
 	if err != nil {
