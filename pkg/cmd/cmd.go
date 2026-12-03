@@ -44,6 +44,9 @@ type patchArgs struct {
 	loader              string
 	pkgTypes            string
 	libraryPatchLevel   string
+	excludePackages     []string
+	pinPackages         []string
+	dryRun              bool
 	toolchainPatchLevel string
 	goVCSURL            string
 	progress            string
@@ -120,6 +123,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				Loader:              ua.loader,
 				PkgTypes:            ua.pkgTypes,
 				LibraryPatchLevel:   ua.libraryPatchLevel,
+				ExcludePackages:     ua.excludePackages,
+				PinPackages:         ua.pinPackages,
+				DryRun:              ua.dryRun,
 				ToolchainPatchLevel: ua.toolchainPatchLevel,
 				GoVCSURL:            ua.goVCSURL,
 				Progress:            progressui.DisplayMode(ua.progress),
@@ -233,6 +239,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 	flags.StringVar(&ua.compression, "compression", patch.DefaultLocalExportCompression,
 		"Layer compression for patched-platform local export (BuildKit values such as 'uncompressed', 'gzip', 'estargz', or 'zstd')")
 	flags.BoolVar(&ua.forceCompression, "force-compression", false, "Re-encode BuildKit-exported patched-platform layers to the selected compression on local export")
+	flags.StringSliceVar(&ua.excludePackages, "exclude-pkg", nil, "Exclude package(s) from patching: 'name' or 'name@version' (e.g. --exclude-pkg foo@1.2.4)")
+	flags.StringSliceVar(&ua.pinPackages, "pin-pkg", nil, "Pin package(s) to an exact target version: 'name=version' (e.g. --pin-pkg requests=2.32.3)")
+	flags.BoolVar(&ua.dryRun, "dry-run", false, "Print the machine-readable JSON patch plan and exit without modifying or exporting the image")
 
 	// Experimental flags - only available when COPA_EXPERIMENTAL=1
 	if os.Getenv("COPA_EXPERIMENTAL") == "1" {
