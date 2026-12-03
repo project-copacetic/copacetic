@@ -138,3 +138,22 @@ func TestApplyPackagePolicy_ExcludesBadReleaseAndPinsSafeVersion(t *testing.T) {
 	assert.Equal(t, "2.32.3", decoded.Entries[1].TargetVersion)
 	assert.Equal(t, "planned", decoded.Entries[1].Status)
 }
+
+func TestEvaluateBehaviorWarnings_CuratedBoundaryAndCWEFallback(t *testing.T) {
+	// Crossing urllib3 1.26.16 -> 1.26.19 must surface both 1.26.17 (Cookie) and 1.26.18 (303 body) notes.
+	warnings := EvaluateBehaviorWarnings(utils.PythonPackages, "urllib3", "1.26.16", "1.26.19", []string{"CWE-200"})
+	require.Len(t, warnings, 2)
+	assert.Equal(t, "documented_library_change", warnings[0].Evidence)
+	assert.Equal(t, "1.26.17", warnings[0].BoundaryVersion)
+	assert.Contains(t, warnings[0].Summary, "Cookie")
+	assert.Equal(t, "1.26.18", warnings[1].BoundaryVersion)
+	assert.Contains(t, warnings[1].Summary, "303")
+
+	// Already past boundary (1.26.18 -> 1.26.19) must not emit 1.26.17/1.26.18 notes,
+	// falling back to CWE-class hint instead.
+	cweWarnings := EvaluateBehaviorWarnings(utils.PythonPackages, "urllib3", "1.26.18", "1.26.19", []string{"CWE-444", "CWE-601"})
+	require.Len(t, cweWarnings, 2)
+	assert.Equal(t, "cwe_class_hint", cweWarnings[0].Evidence)
+	assert.Equal(t, "CWE-444", cweWarnings[0].CWE)
+	assert.Equal(t, "CWE-601", cweWarnings[1].CWE)
+}
