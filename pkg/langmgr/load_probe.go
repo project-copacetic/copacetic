@@ -163,6 +163,12 @@ func (d BuildSettingDrift) String() string {
 
 // DiffGoBuildSettings compares critical `go version -m` build settings between
 // original and rebuilt binary metadata maps, returning any drifts.
+//
+// In addition to exact equality on CriticalGoBuildSettings, it checks
+// DefaultGODEBUG (Go 1.21+): newly added keys in the rebuilt binary are allowed
+// (newer toolchains add keys to preserve old behavior for the unchanged go line),
+// whereas any key that existed in the original binary and is missing or changed
+// in the rebuilt binary is reported as a drift.
 func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrift {
 	var drifts []BuildSettingDrift
 	for _, key := range CriticalGoBuildSettings {
@@ -179,10 +185,100 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 			})
 		}
 	}
+
+	origGodebug := parseGodebugMap(original["DefaultGODEBUG"])
+	if len(origGodebug) > 0 {
+		rebuiltGodebug := parseGodebugMap(rebuilt["DefaultGODEBUG"])
+		for k, origVal := range origGodebug {
+			rebuiltVal, ok := rebuiltGodebug[k]
+			if !ok || rebuiltVal != origVal {
+				drifts = append(drifts, BuildSettingDrift{
+					Key:      "DefaultGODEBUG:" + k,
+					Original: origVal,
+					Rebuilt:  rebuiltVal,
+				})
+			}
+		}
+	}
+
 	sort.Slice(drifts, func(i, j int) bool {
 		return drifts[i].Key < drifts[j].Key
 	})
 	return drifts
+}
+
+func parseGodebugMap(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(p, "=")
+		if ok && strings.TrimSpace(k) != "" {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+// BuildVerifyCmdArgs wraps a user-supplied verification command (e.g. from
+// --verify-cmd) in `sh -c` for differential execution on baseline vs. candidate
+// states with network disabled.
+func BuildVerifyCmdArgs(verifyCmd string) []string {
+	return []string{"sh", "-c", verifyCmd}
+}
+
+// GoBinaryReachabilityResult reports whether vulnerable symbols for a Go
+// advisory appear in a compiled binary's linked symbol table.
+type GoBinaryReachabilityResult struct {
+	BinaryPath       string
+	Module           string
+	VulnerableSyms   []string
+	ReachableSyms    []string
+	Reachable        bool
+	SuggestedVEXNote string
+}
+
+// CheckGoBinarySymbolReachability compares vulnerable symbols (from Go vuln DB
+// ecosystem_specific.imports[].symbols, formatted as "pkg.Symbol") against the
+// linked symbol set extracted from a Go binary (e.g. via `go tool nm`).
+// When vulnerableSyms is empty, Reachable defaults to true (unknown/fail-safe)
+// so we never falsely claim a vulnerability is unreachable.
+func CheckGoBinarySymbolReachability(
+	binaryPath, module string,
+	linkedSymbols map[string]bool,
+	vulnerableSyms []string,
+) GoBinaryReachabilityResult {
+	res := GoBinaryReachabilityResult{
+		BinaryPath:     binaryPath,
+		Module:         module,
+		VulnerableSyms: vulnerableSyms,
+	}
+	if len(vulnerableSyms) == 0 || len(linkedSymbols) == 0 {
+		res.Reachable = true
+		return res
+	}
+	for _, sym := range vulnerableSyms {
+		s := strings.TrimSpace(sym)
+		if s == "" {
+			continue
+		}
+		if linkedSymbols[s] {
+			res.ReachableSyms = append(res.ReachableSyms, s)
+		}
+	}
+	sort.Strings(res.ReachableSyms)
+	if len(res.ReachableSyms) > 0 {
+		res.Reachable = true
+		return res
+	}
+	res.Reachable = false
+	res.SuggestedVEXNote = fmt.Sprintf(
+		"not_affected (vulnerable_code_not_in_execute_path): none of %d vulnerable symbol(s) in %s are linked in %s",
+		len(vulnerableSyms), module, binaryPath,
+	)
+	return res
 }
 
 // FormatGoBuildSettingDrifts formats build-setting drifts into a concise error,

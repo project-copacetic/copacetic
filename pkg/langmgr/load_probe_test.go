@@ -60,4 +60,39 @@ func TestDiffGoBuildSettings(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `CGO_ENABLED: original="0" rebuilt="1"`)
 	assert.Contains(t, err.Error(), `-tags: original="netgo,osusergo" rebuilt=""`)
+
+	// DefaultGODEBUG: newly added keys are allowed, but missing or changed existing keys must fail.
+	origGodebug := map[string]string{
+		"DefaultGODEBUG": "httplaxcontentlength=1,tls10server=1",
+	}
+	rebuiltAdded := map[string]string{
+		"DefaultGODEBUG": "httplaxcontentlength=1,tls10server=1,x509negativeserial=1",
+	}
+	assert.Empty(t, DiffGoBuildSettings(origGodebug, rebuiltAdded))
+
+	rebuiltDropped := map[string]string{
+		"DefaultGODEBUG": "httplaxcontentlength=0,x509negativeserial=1",
+	}
+	godebugDrifts := DiffGoBuildSettings(origGodebug, rebuiltDropped)
+	require.Len(t, godebugDrifts, 2)
+	assert.Equal(t, "DefaultGODEBUG:httplaxcontentlength", godebugDrifts[0].Key)
+	assert.Equal(t, "DefaultGODEBUG:tls10server", godebugDrifts[1].Key)
+}
+
+func TestCheckGoBinarySymbolReachability(t *testing.T) {
+	linked := map[string]bool{
+		"main.main":                     true,
+		"golang.org/x/net/http2.Server": true,
+	}
+	unreach := CheckGoBinarySymbolReachability("/app/server", "golang.org/x/net", linked, []string{
+		"golang.org/x/net/html.Parse",
+	})
+	assert.False(t, unreach.Reachable)
+	assert.Contains(t, unreach.SuggestedVEXNote, "vulnerable_code_not_in_execute_path")
+
+	reach := CheckGoBinarySymbolReachability("/app/server", "golang.org/x/net", linked, []string{
+		"golang.org/x/net/http2.Server",
+	})
+	assert.True(t, reach.Reachable)
+	assert.Equal(t, []string{"golang.org/x/net/http2.Server"}, reach.ReachableSyms)
 }

@@ -64,6 +64,9 @@ type Options struct {
 	// Toolchain patch level (e.g., "patch", "minor", "major"; empty = disabled)
 	ToolchainPatchLevel string
 	GoVCSURL            string
+	// VerifyCmd is an optional shell command run differentially on baseline vs.
+	// candidate image states with network disabled before accepting the patch.
+	VerifyCmd string
 
 	// EOL configuration
 	ExitOnEOL bool
@@ -284,6 +287,35 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		}
 	} else {
 		log.Debug("No language-specific updates found in the manifest.")
+	}
+
+	// Optional differential verification command (--verify-cmd): run on baseline
+	// vs. patched candidate inside throwaway network-disabled BuildKit branches.
+	// Baseline-pass -> candidate-fail rejects the patched image; baseline-fail
+	// is logged as inconclusive so unrelated environment requirements never cause
+	// false failures.
+	if strings.TrimSpace(opts.VerifyCmd) != "" {
+		baselineState := config.ImageState
+		probeRes := langmgr.RunDifferentialLoadProbe(
+			ctx,
+			c,
+			&opts.TargetPlatform.Platform,
+			&baselineState,
+			patchedImageState,
+			"",
+			opts.VerifyCmd,
+			langmgr.BuildVerifyCmdArgs(opts.VerifyCmd),
+		)
+		switch probeRes.Verdict {
+		case langmgr.ProbeRegression:
+			regErr := fmt.Errorf("differential verification command %q regressed after patching (baseline passed, candidate failed): %w", opts.VerifyCmd, probeRes.CandidateErr)
+			trySendError(opts.ErrorChannel, regErr)
+			return nil, regErr
+		case langmgr.ProbeInconclusive:
+			log.Warnf("Differential verification command %q was inconclusive (baseline failed: %v); continuing without blocking", opts.VerifyCmd, probeRes.BaselineErr)
+		case langmgr.ProbePassed:
+			log.Infof("Differential verification command %q passed on both baseline and patched image", opts.VerifyCmd)
+		}
 	}
 
 	// Collect optional package-manager metadata after installation, when values
