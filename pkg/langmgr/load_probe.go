@@ -67,12 +67,13 @@ func EvaluateDifferentialProbe(target string, baselineErr, candidateErr error) L
 
 // BuildPythonLoadProbeArgs constructs a shell-free llb.Args invocation that
 // imports moduleName directly via pythonBin (compatible with distroless images
-// that lack /bin/sh).
+// that lack /bin/sh). Uses -I (isolated mode) so CWD and PYTHON* env vars
+// cannot shadow stdlib or site-packages modules.
 func BuildPythonLoadProbeArgs(pythonBin, moduleName string) []string {
 	if pythonBin == "" {
 		pythonBin = "python3"
 	}
-	return []string{pythonBin, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", moduleName}
+	return []string{pythonBin, "-I", "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", moduleName}
 }
 
 // BuildNodeLoadProbeArgs constructs a shell-free llb.Args invocation that
@@ -136,10 +137,13 @@ func RunDifferentialLoadProbe(
 
 // CriticalGoBuildSettings lists the `go version -m` build settings that must
 // match between the original and rebuilt Go binary to prevent subtle ABI/flag
-// regressions (CGO, build tags, architecture micro-level).
+// regressions (CGO, build tags, buildmode, ldflags, GOEXPERIMENT, architecture micro-level).
 var CriticalGoBuildSettings = []string{
 	"CGO_ENABLED",
 	"-tags",
+	"-buildmode",
+	"-ldflags",
+	"GOEXPERIMENT",
 	"GOAMD64",
 	"GOARM",
 	"GOARM64",
