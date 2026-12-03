@@ -44,7 +44,7 @@ func (pm *pythonManager) HandledPackageTypes() []string {
 	return []string{utils.PythonPackages}
 }
 
-func (pm *pythonManager) recordOutcome(u unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+func (pm *pythonManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
 	pm.targetOutcomes = append(pm.targetOutcomes, unversioned.TargetOutcome{
 		Type:             u.Type,
 		Name:             u.Name,
@@ -524,7 +524,8 @@ func (pm *pythonManager) InstallUpdates(
 		updatedState, resultsBytes, upgradeErr := pm.upgradePackagesToSitePackagesDir(ctx, workingState, sitePkgsDir, installSpecs)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade packages at explicit site-packages path %s: %v", sitePkgsDir, upgradeErr)
-			for _, u := range pkgs {
+			for i := range pkgs {
+				u := &pkgs[i]
 				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
 				errPkgsReported = append(errPkgsReported, u.Name)
 			}
@@ -533,7 +534,8 @@ func (pm *pythonManager) InstallUpdates(
 			}
 		} else {
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-			for _, u := range pkgs {
+			for i := range pkgs {
+				u := &pkgs[i]
 				if slices.Contains(failedValidationPkgs, u.Name) {
 					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
 				} else {
@@ -565,7 +567,8 @@ func (pm *pythonManager) InstallUpdates(
 		updatedImageState, resultsBytes, upgradeErr := pm.upgradePackages(ctx, workingState, genericSystemPkgs, ignoreErrors)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade system Python packages: %v.", upgradeErr)
-			for _, u := range genericSystemPkgs {
+			for i := range genericSystemPkgs {
+				u := &genericSystemPkgs[i]
 				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
 				errPkgsReported = append(errPkgsReported, u.Name)
 			}
@@ -575,7 +578,8 @@ func (pm *pythonManager) InstallUpdates(
 			log.Warnf("System Python package upgrade failed but errors are ignored.")
 		} else {
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, genericSystemPkgs, ignoreErrors)
-			for _, u := range genericSystemPkgs {
+			for i := range genericSystemPkgs {
+				u := &genericSystemPkgs[i]
 				if slices.Contains(failedValidationPkgs, u.Name) {
 					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
 				} else {
@@ -613,7 +617,8 @@ func (pm *pythonManager) InstallUpdates(
 		updatedImageState, resultsBytes, upgradeErr := pm.upgradeVenvPackages(ctx, workingState, venvRoot, pkgs, ignoreErrors)
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade packages in venv %s: %v.", venvRoot, upgradeErr)
-			for _, u := range pkgs {
+			for i := range pkgs {
+				u := &pkgs[i]
 				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, upgradeErr.Error())
 				errPkgsReported = append(errPkgsReported, u.Name)
 			}
@@ -627,7 +632,8 @@ func (pm *pythonManager) InstallUpdates(
 		}
 
 		failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-		for _, u := range pkgs {
+		for i := range pkgs {
+			u := &pkgs[i]
 			if slices.Contains(failedValidationPkgs, u.Name) {
 				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
 			} else {
@@ -655,7 +661,8 @@ func (pm *pythonManager) InstallUpdates(
 	// on the parent package (e.g. setuptools) can jump across major versions
 	// regardless of --library-patch-level. Record them explicitly as skipped
 	// instead of silently performing an unbounded parent upgrade.
-	for _, u := range updatesToAttempt {
+	for i := range updatesToAttempt {
+		u := &updatesToAttempt[i]
 		if isNestedSitePackage(u.PkgPath) {
 			parent := extractVendorParent(u.PkgPath)
 			reason := fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", parent)
@@ -1269,63 +1276,6 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
 	}
 	return &merged, resultsBytes, nil
-}
-
-// upgradeVendorParents upgrades the listed parent packages in the given environment.
-// When venvRoot is empty the system pip is used; otherwise the venv's pip binary is located first.
-// This is a best-effort step: if the upgraded parent ships a fixed vendored copy of a vulnerable
-// package (e.g. upgrading setuptools may pull in a patched bundled wheel), the vulnerability is
-// resolved. If not, it remains and was already warned about by groupPackagesByEnv.
-//
-// pip is used for the upgrade because it is universally present wherever Copa runs Python patches.
-func (pm *pythonManager) upgradeVendorParents(
-	ctx context.Context,
-	currentState *llb.State,
-	venvRoot string,
-	parents []string,
-) (*llb.State, error) {
-	for _, parent := range parents {
-		if err := validatePythonPackageName(parent); err != nil {
-			return nil, fmt.Errorf("invalid vendor parent package name %q: %w", parent, err)
-		}
-	}
-
-	if venvRoot == "" {
-		args := []string{"pip", "install", "--upgrade", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
-		args = append(args, parents...)
-		upgraded := currentState.Run(
-			llb.Args(args),
-			llb.WithProxy(utils.GetProxy()),
-		).Root()
-		return &upgraded, nil
-	}
-
-	if err := validateVenvRoot(venvRoot); err != nil {
-		return nil, fmt.Errorf("invalid venv root for vendor parent upgrade: %w", err)
-	}
-
-	pipPath := ""
-	for _, candidate := range []string{venvRoot + "/bin/pip", venvRoot + "/bin/pip3"} {
-		exists, err := pm.detectPipAt(ctx, currentState, candidate)
-		if err != nil {
-			log.Warnf("Error checking for pip at %s during vendor parent upgrade: %v", candidate, err)
-		}
-		if exists {
-			pipPath = candidate
-			break
-		}
-	}
-	if pipPath == "" {
-		return nil, fmt.Errorf("no pip binary found in venv %s for vendor parent upgrade", venvRoot)
-	}
-
-	args := []string{pipPath, "install", "--upgrade", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
-	args = append(args, parents...)
-	upgraded := currentState.Run(
-		llb.Args(args),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-	return &upgraded, nil
 }
 
 // upgradePackagesWithTooling performs Python package upgrades using an external tooling container when pip is absent in target image.

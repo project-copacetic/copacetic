@@ -31,7 +31,7 @@ func (dnm *dotnetManager) HandledPackageTypes() []string {
 	return []string{utils.DotNetPackages}
 }
 
-func (dnm *dotnetManager) recordOutcome(u unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+func (dnm *dotnetManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
 	dnm.targetOutcomes = append(dnm.targetOutcomes, unversioned.TargetOutcome{
 		Type:             u.Type,
 		Name:             u.Name,
@@ -205,9 +205,10 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	// Filter for .NET packages only
 	var dotnetUpdates unversioned.LangUpdatePackages
-	for _, pkg := range manifest.LangUpdates {
+	for i := range manifest.LangUpdates {
+		pkg := &manifest.LangUpdates[i]
 		if pkg.Type == "dotnet-core" {
-			dotnetUpdates = append(dotnetUpdates, pkg)
+			dotnetUpdates = append(dotnetUpdates, *pkg)
 		}
 	}
 
@@ -222,8 +223,8 @@ func (dnm *dotnetManager) InstallUpdates(
 	updatesToAttempt, err := GetUniqueLatestUpdates(dotnetUpdates, dotnetComparer, ignoreErrors)
 	if err != nil {
 		// Collect error packages when GetUniqueLatestUpdates fails
-		for _, u := range dotnetUpdates {
-			errPkgsReported = append(errPkgsReported, u.Name)
+		for i := range dotnetUpdates {
+			errPkgsReported = append(errPkgsReported, dotnetUpdates[i].Name)
 		}
 		return imageState, errPkgsReported, fmt.Errorf("failed to determine unique latest .NET updates: %w", err)
 	}
@@ -239,14 +240,14 @@ func (dnm *dotnetManager) InstallUpdates(
 	if upgradeErr != nil {
 		log.Errorf("Failed to upgrade .NET packages: %v. Cannot proceed to validation.", upgradeErr)
 		if !ignoreErrors {
-			for _, u := range updatesToAttempt {
-				errPkgsReported = append(errPkgsReported, u.Name)
+			for i := range updatesToAttempt {
+				errPkgsReported = append(errPkgsReported, updatesToAttempt[i].Name)
 			}
 			return imageState, errPkgsReported, fmt.Errorf(".NET package upgrade operation failed: %w", upgradeErr)
 		}
 		log.Warnf(".NET package upgrade operation failed but errors are ignored. Original image state will be used.")
-		for _, u := range updatesToAttempt {
-			errPkgsReported = append(errPkgsReported, u.Name)
+		for i := range updatesToAttempt {
+			errPkgsReported = append(errPkgsReported, updatesToAttempt[i].Name)
 		}
 		return imageState, errPkgsReported, nil
 	}
@@ -260,9 +261,9 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Info("Runtime patching completed - DLL replacement verified")
 
-	for _, o := range dnm.targetOutcomes {
-		if o.Status != unversioned.TargetStatusVerified {
-			errPkgsReported = append(errPkgsReported, o.Name)
+	for i := range dnm.targetOutcomes {
+		if dnm.targetOutcomes[i].Status != unversioned.TargetStatusVerified {
+			errPkgsReported = append(errPkgsReported, dnm.targetOutcomes[i].Name)
 		}
 	}
 	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
@@ -293,7 +294,8 @@ func (dnm *dotnetManager) upgradePackages(
 	// reported application independently rather than only head -1.
 	byDepsPath := make(map[string]unversioned.LangUpdatePackages)
 	var depsPaths []string
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		key := ""
 		if strings.HasSuffix(u.PkgPath, ".deps.json") {
 			key = u.PkgPath
@@ -304,7 +306,7 @@ func (dnm *dotnetManager) upgradePackages(
 		if _, seen := byDepsPath[key]; !seen {
 			depsPaths = append(depsPaths, key)
 		}
-		byDepsPath[key] = append(byDepsPath[key], u)
+		byDepsPath[key] = append(byDepsPath[key], *u)
 	}
 
 	workingState := imageState
@@ -313,8 +315,8 @@ func (dnm *dotnetManager) upgradePackages(
 		group := byDepsPath[depsPath]
 		nextState, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
 		if err != nil {
-			for _, u := range group {
-				dnm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
+			for i := range group {
+				dnm.recordOutcome(&group[i], "", unversioned.TargetStatusFailed, err.Error())
 			}
 			if !ignoreErrors {
 				return imageState, nil, err
@@ -324,9 +326,9 @@ func (dnm *dotnetManager) upgradePackages(
 		}
 		workingState = nextState
 		combinedResults = append(combinedResults, resBytes...)
-		for _, u := range group {
-			if u.FixedVersion != "" {
-				dnm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+		for i := range group {
+			if group[i].FixedVersion != "" {
+				dnm.recordOutcome(&group[i], group[i].FixedVersion, unversioned.TargetStatusVerified, "")
 			}
 		}
 	}
@@ -434,7 +436,8 @@ fi`
 	// Create minimal project file for patching - build it as a single complete file
 	// Validate and escape all package names and versions before constructing XML
 	var packageRefs strings.Builder
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if u.FixedVersion != "" {
 			// Validate package name and version to prevent XML injection
 			if err := validateDotnetPackageName(u.Name); err != nil {
@@ -484,7 +487,8 @@ cat /patch/patch.csproj'`, patchCsproj)
 	// SSH.NET -> Renci.SshNet.dll — are still copied, while unrelated shared
 	// DLLs in $APP_DIR are never overwritten or downgraded).
 	var plannedPkgNames []string
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if u.FixedVersion == "" {
 			continue
 		}
@@ -519,7 +523,8 @@ cat /patch/patch.csproj'`, patchCsproj)
 	updateDepsJsonScript := dnm.buildUpdateDepsJsonScript(updates)
 	log.Debugf("deps.json update script length: %d characters", len(updateDepsJsonScript))
 	log.Debugf("Number of updates to apply to deps.json: %d", len(updates))
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		log.Debugf("Update for deps.json: %s %s -> %s", u.Name, u.InstalledVersion, u.FixedVersion)
 	}
 
@@ -614,11 +619,13 @@ func buildDotnetExtractPlannedAssetsScript(plannedPkgNames []string) string {
 		pkgList.WriteString(name)
 	}
 	return fmt.Sprintf(`set -eu
-GEN_TARGET_KEY=$(jq -r '.targets | keys[0]' /output/patch.deps.json)
+GEN_TARGET_KEY=$(jq -r '.runtimeTarget.name // (.targets | keys[0])' /output/patch.deps.json)
 : > /output/.copa-planned-dlls
 : > /output/.copa-planned-native-assets
 for pkg in %s; do
-	RESOLVED_KEY=$(jq -r --arg name "$pkg" --arg targetKey "$GEN_TARGET_KEY" '.targets[$targetKey] | keys[] | select(startswith($name + "/"))' /output/patch.deps.json | head -1)
+	RESOLVED_KEY=$(jq -r --arg name "$pkg" --arg targetKey "$GEN_TARGET_KEY" \
+		'.targets[$targetKey] | keys[] | select(ascii_downcase | startswith(($name | ascii_downcase) + "/"))' \
+		/output/patch.deps.json | head -1)
 	if [ -z "$RESOLVED_KEY" ] || [ "$RESOLVED_KEY" = "null" ]; then
 		echo "ERROR: planned package $pkg not found in generated patch.deps.json" >&2
 		exit 1
@@ -695,14 +702,13 @@ for pkg in %s; do
 done
 rm -f /tmp/copa-copied-pkgs
 
-# Copy ONLY allowlisted native dependencies from runtimes/ (never copy the whole runtimes/ tree)
+# Copy ONLY allowlisted native dependencies from runtimes/ that already exist in the app
 if [ -s /output/.copa-planned-native-assets ]; then
 	while IFS= read -r nat; do
 		[ -z "$nat" ] && continue
-		if [ -f "/output/$nat" ]; then
-			mkdir -p "$(dirname "$APP_DIR/$nat")"
+		if [ -f "/output/$nat" ] && [ -f "$APP_DIR/$nat" ]; then
 			cp -f "/output/$nat" "$APP_DIR/$nat"
-			echo "Copied planned native asset $nat"
+			echo "Replaced planned native asset $nat"
 		fi
 	done < /output/.copa-planned-native-assets
 fi
@@ -726,7 +732,8 @@ func (dnm *dotnetManager) buildUpdateDepsJsonScript(updates unversioned.LangUpda
 	}
 
 	safeUpdates := make(unversioned.LangUpdatePackages, 0, len(updates))
-	for _, update := range updates {
+	for i := range updates {
+		update := &updates[i]
 		if update.InstalledVersion == "" || update.FixedVersion == "" {
 			continue
 		}
@@ -742,7 +749,7 @@ func (dnm *dotnetManager) buildUpdateDepsJsonScript(updates unversioned.LangUpda
 			log.Warnf("Skipping deps.json update for package %q due to invalid fixed version %q: %v", update.Name, update.FixedVersion, err)
 			continue
 		}
-		safeUpdates = append(safeUpdates, update)
+		safeUpdates = append(safeUpdates, *update)
 	}
 	if len(safeUpdates) == 0 {
 		return `echo "No valid updates to apply to deps.json"`
@@ -778,7 +785,8 @@ echo "Generated target framework: $GEN_TARGET_KEY"
 `)
 
 	// Build jq commands to merge package entries from generated deps.json
-	for _, update := range safeUpdates {
+	for i := range safeUpdates {
+		update := &safeUpdates[i]
 		packageName := update.Name
 		oldVersion := update.InstalledVersion
 		trivyPin := update.FixedVersion
@@ -834,30 +842,7 @@ if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LI
 		(.targets[][].dependencies // {}) |= with_entries(if .key == $name then .value = $ver else . end)
 	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
 
-	# Verify that every dependency declared by the updated package already exists
-	# in the app's active target at an equal or newer version (refuse patches that
-	# introduce a missing transitive dependency or require a higher version than
-	# what is installed in the app).
-	MISSING_DEPS=$(jq -r --arg targetKey "$ORIG_TARGET_KEY" --arg newKey "$RESOLVED_KEY" '
-		def verparts: split("-")[0] | split("+")[0] | split(".") | map(tonumber? // 0);
-		def ver_lt($a; $b):
-			($a | verparts) as $pa | ($b | verparts) as $pb |
-			([($pa | length), ($pb | length)] | max) as $n |
-			(reduce range(0; $n) as $i (0;
-				if . != 0 then .
-				else (($pa[$i] // 0) - ($pb[$i] // 0))
-				end
-			)) < 0;
-		(.targets[$targetKey][$newKey].dependencies // {} | to_entries[]) as $dep |
-		([.targets[$targetKey] | keys[] | select(startswith($dep.key + "/")) | ltrimstr($dep.key + "/")] | .[0]) as $instVer |
-		select($instVer == null or ver_lt($instVer; $dep.value)) |
-		"\($dep.key) (need \($dep.value), have \($instVer // "none"))"
-	' "$UPDATED_DEPS" 2>/dev/null || true)
-	if [ -n "$MISSING_DEPS" ]; then
-		echo "ERROR: updated package $RESOLVED_KEY has unsatisfied runtime dependency(ies) in app: $MISSING_DEPS" >&2
-		exit 1
-	fi
-
+	printf '%%s\n' "$RESOLVED_KEY" >> /tmp/copa-resolved-keys
 	echo "  Updated %s to $RESOLVED_VERSION with correct metadata (sha512, hashPath, assemblyVersion, fileVersion)"
 else
 	echo "  ERROR: Could not find %s in generated deps.json (Trivy pin was %s)" >&2
@@ -877,16 +862,50 @@ fi
 		)
 	}
 
+	// Verify dependency version satisfaction ONCE after ALL packages in the
+	// batch (including lockstep siblings) have been merged into $UPDATED_DEPS.
 	script.WriteString(`
 echo "deps.json update complete"
+
+# Verify that every dependency declared by all updated packages exists in the
+# active target at an equal or newer version (checked after all merges so
+# lockstep siblings updated in the same batch satisfy each other).
+if [ -s /tmp/copa-resolved-keys ]; then
+	while IFS= read -r RESOLVED_KEY; do
+		[ -z "$RESOLVED_KEY" ] && continue
+		MISSING_DEPS=$(jq -r --arg targetKey "$ORIG_TARGET_KEY" --arg newKey "$RESOLVED_KEY" '
+			def verparts: split("-")[0] | split("+")[0] | split(".") | map(tonumber? // 0);
+			def ver_lt($a; $b):
+				($a | verparts) as $pa | ($b | verparts) as $pb |
+				([($pa | length), ($pb | length)] | max) as $n |
+				(reduce range(0; $n) as $i (0;
+					if . != 0 then .
+					else (($pa[$i] // 0) - ($pb[$i] // 0))
+					end
+				)) < 0;
+			(.targets[$targetKey][$newKey].dependencies // {} | to_entries[]) as $dep |
+			([.targets[$targetKey] | keys[] | select(ascii_downcase | startswith(($dep.key | ascii_downcase) + "/")) | split("/")[1]] | .[0]) as $instVer |
+			select($instVer == null or ver_lt($instVer; $dep.value)) |
+			"\($dep.key) (need \($dep.value), have \($instVer // "none"))"
+		' "$UPDATED_DEPS" 2>/dev/null || true)
+		if [ -n "$MISSING_DEPS" ]; then
+			echo "ERROR: updated package $RESOLVED_KEY has unsatisfied runtime dependency(ies) in app: $MISSING_DEPS" >&2
+			exit 1
+		fi
+	done < /tmp/copa-resolved-keys
+	rm -f /tmp/copa-resolved-keys
+fi
 
 # Verify the update
 echo "Verifying updates in $UPDATED_DEPS:"
 `)
 
-	for _, update := range safeUpdates {
+	for i := range safeUpdates {
+		update := &safeUpdates[i]
 		fmt.Fprintf(&script,
-			`jq -e --arg targetKey "$ORIG_TARGET_KEY" --arg name "%s" '(.targets[$targetKey] | keys | any(startswith($name + "/")))' "$UPDATED_DEPS" >/dev/null || { echo "ERROR: %s missing from active target $ORIG_TARGET_KEY in $UPDATED_DEPS" >&2; exit 1; }`+"\n",
+			`jq -e --arg targetKey "$ORIG_TARGET_KEY" --arg name "%s" `+
+				`'(.targets[$targetKey] | keys | any(ascii_downcase | startswith(($name | ascii_downcase) + "/")))' `+
+				`"$UPDATED_DEPS" >/dev/null || { echo "ERROR: %s missing from active target $ORIG_TARGET_KEY" >&2; exit 1; }`+"\n",
 			update.Name, update.Name)
 	}
 

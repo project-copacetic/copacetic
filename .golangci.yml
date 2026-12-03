@@ -21,6 +21,9 @@ linters:
     gocritic:
       enabled-tags:
         - performance
+      settings:
+        rangeValCopy:
+          sizeThreshold: 256
     gosec:
       excludes:
         - G702  # Command injection via taint (false positives in CLI/infra code)

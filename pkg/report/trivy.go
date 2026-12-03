@@ -158,7 +158,7 @@ func newVersionCandidate(value string) versionCandidate {
 	}
 }
 
-func compareVersionCandidates(v1, v2 versionCandidate) int {
+func compareVersionCandidates(v1, v2 *versionCandidate) int {
 	// If parsing fails, fall back to string comparison.
 	if !v1.comparable || !v2.comparable {
 		return strings.Compare(v1.value, v2.value)
@@ -249,9 +249,9 @@ func comparePrerelease(a, b string) int {
 	return 0
 }
 
-func setHighestVersionCandidate(highest *versionCandidate, candidate versionCandidate) {
-	if highest.value == "" || compareVersionCandidates(candidate, *highest) > 0 {
-		*highest = candidate
+func setHighestVersionCandidate(highest, candidate *versionCandidate) {
+	if highest.value == "" || compareVersionCandidates(candidate, highest) > 0 {
+		*highest = *candidate
 	}
 }
 
@@ -261,7 +261,7 @@ func setHighestVersionCandidate(highest *versionCandidate, candidate versionCand
 //   - 0.1.2 -> 0.1.3 is "patch"
 //   - 0.1.2 -> 0.2.0 is "major"
 //   - 0.0.12 -> 0.0.13 is "major"
-func classifyVersionUpgrade(installed, candidate versionCandidate) string {
+func classifyVersionUpgrade(installed, candidate *versionCandidate) string {
 	if installed.comparable && candidate.comparable && installed.major == 0 {
 		if candidate.major != 0 {
 			return utils.PatchTypeMajor
@@ -337,11 +337,11 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 			return
 		}
 		c := newVersionCandidate(v)
-		if compareVersionCandidates(c, installed) <= 0 {
+		if compareVersionCandidates(&c, &installed) <= 0 {
 			return
 		}
 		c.prefix = parseVersionPartPrefix(v)
-		r := allowedRank(classifyVersionUpgrade(installed, c))
+		r := allowedRank(classifyVersionUpgrade(&installed, &c))
 		if r > maxRank {
 			return
 		}
@@ -371,7 +371,8 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 
 	bestIdx := -1
 	bestCoverage := -1
-	for i, rc := range candidates {
+	for i := range candidates {
+		rc := &candidates[i]
 		coverage := 0
 		for _, adv := range nonEmptyAdvisories {
 			if AdvisorySatisfiedByVersion(adv, rc.cand.value) {
@@ -384,7 +385,7 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		if bestIdx == -1 ||
 			coverage > bestCoverage ||
 			(coverage == bestCoverage && rc.rank < candidates[bestIdx].rank) ||
-			(coverage == bestCoverage && rc.rank == candidates[bestIdx].rank && compareVersionCandidates(rc.cand, candidates[bestIdx].cand) < 0) {
+			(coverage == bestCoverage && rc.rank == candidates[bestIdx].rank && compareVersionCandidates(&rc.cand, &candidates[bestIdx].cand) < 0) {
 			bestIdx = i
 			bestCoverage = coverage
 		}
@@ -435,12 +436,12 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 			cand := newVersionCandidate(part)
 			if cand.comparable && selected.comparable && selected.major == cand.major {
 				if cand.minor == selected.minor {
-					if !hasSameMinor || compareVersionCandidates(cand, highestSameMinor) > 0 {
+					if !hasSameMinor || compareVersionCandidates(&cand, &highestSameMinor) > 0 {
 						highestSameMinor = cand
 						hasSameMinor = true
 					}
 				}
-				if !hasSameMajor || compareVersionCandidates(cand, highestSameMajor) > 0 {
+				if !hasSameMajor || compareVersionCandidates(&cand, &highestSameMajor) > 0 {
 					highestSameMajor = cand
 					hasSameMajor = true
 				}
@@ -453,10 +454,10 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 	}
 
 	if hasSameMinor {
-		return compareVersionCandidates(selected, highestSameMinor) >= 0
+		return compareVersionCandidates(&selected, &highestSameMinor) >= 0
 	}
 	if hasSameMajor {
-		return compareVersionCandidates(selected, highestSameMajor) >= 0
+		return compareVersionCandidates(&selected, &highestSameMajor) >= 0
 	}
 	return false
 }
@@ -526,23 +527,23 @@ func FindOptimalFixedVersionWithPatchLevel(installedVersion string, fixedVersion
 		candidateVersion := newVersionCandidate(version)
 
 		// Filter out versions that are not higher than installed version.
-		if compareVersionCandidates(candidateVersion, installed) <= 0 {
+		if compareVersionCandidates(&candidateVersion, &installed) <= 0 {
 			return
 		}
 
-		setHighestVersionCandidate(&highestAny, candidateVersion)
+		setHighestVersionCandidate(&highestAny, &candidateVersion)
 
 		// Group versions by upgrade type (even for single candidates to respect patch level).
 		// Under SemVer, 0.x.y minor bumps and 0.0.z patch bumps are breaking (major),
 		// because the first non-zero component defines the public API compatibility boundary.
 		candidateVersion.prefix = parseVersionPartPrefix(version)
-		switch classifyVersionUpgrade(installed, candidateVersion) {
+		switch classifyVersionUpgrade(&installed, &candidateVersion) {
 		case utils.PatchTypePatch:
-			setHighestVersionCandidate(&highestPatch, candidateVersion)
+			setHighestVersionCandidate(&highestPatch, &candidateVersion)
 		case utils.PatchTypeMinor:
-			setHighestVersionCandidate(&highestMinor, candidateVersion)
+			setHighestVersionCandidate(&highestMinor, &candidateVersion)
 		default:
-			setHighestVersionCandidate(&highestMajor, candidateVersion)
+			setHighestVersionCandidate(&highestMajor, &candidateVersion)
 		}
 	}
 
