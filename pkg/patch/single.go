@@ -509,6 +509,15 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 		if !shouldIncludeLibraryUpdates(pkgTypesList) {
 			updates.LangUpdates = []unversioned.UpdatePackage{}
 		}
+		policy, policyErr := ParsePackagePolicy(opts.ExcludePackages, opts.PinPackages)
+		if policyErr != nil {
+			return nil, policyErr
+		}
+		if notes := ApplyPackagePolicy(updates, policy); len(notes) > 0 {
+			for _, note := range notes {
+				log.Infof("Package policy: %s", note)
+			}
+		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
 	}
 	return updates, nil

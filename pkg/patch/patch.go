@@ -369,6 +369,14 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		return err
 	}
 	displaySingleArchPlan(opts, &patchPlatform)
+	if opts.DryRun {
+		prepared, prepErr := preparePatchUpdates(opts, &patchPlatform, parsedUpdates)
+		if prepErr != nil {
+			return prepErr
+		}
+		plan := BuildPatchPlan(opts.Image, patchPlatform.OS+"/"+patchPlatform.Architecture, prepared, nil)
+		return WritePatchPlan(os.Stdout, plan)
+	}
 	result, err := patchSingleArchImageWithUpdates(ctx, opts, patchPlatform, false, nil, parsedUpdates)
 	if result != nil {
 		logPatchSummary(result.Summary)
