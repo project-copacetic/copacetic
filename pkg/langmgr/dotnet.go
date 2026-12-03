@@ -438,6 +438,27 @@ fi`
 		frameworkVersion = "8.0"
 	}
 
+	// Read the original deps.json (when discovered) to expand curated lockstep
+	// families (e.g. Microsoft.IdentityModel.*) so sibling packages move in
+	// lockstep instead of causing runtime IDX10500 version-mismatch crashes.
+	if depsPathBytes, pathErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/deps_file_path"); pathErr == nil {
+		if origDepsPath := strings.TrimSpace(string(depsPathBytes)); origDepsPath != "" {
+			if origDepsBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, imageState, origDepsPath); readErr == nil {
+				if installedInv, parseErr := ParseDotnetDepsInventory(origDepsBytes); parseErr == nil {
+					dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, nil, dnCmp)
+					if lockErr != nil {
+						return nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
+					}
+					if len(lockstepPlan.AddedSiblings) > 0 {
+						log.Infof("Expanding .NET lockstep family siblings to maintain runtime alignment: %v", lockstepPlan.AddedSiblings)
+						updates = lockstepPlan.ExpandedUpdates
+					}
+				}
+			}
+		}
+	}
+
 	// Use the detected framework version to select the appropriate SDK image
 	sdkImage := fmt.Sprintf("mcr.microsoft.com/dotnet/sdk:%s", frameworkVersion)
 	log.Infof("Using SDK image: %s (detected framework: %s)", sdkImage, frameworkVersion)

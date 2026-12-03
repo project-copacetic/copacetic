@@ -994,12 +994,30 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsDir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
 	)
 
+	// Capture pre-update inventory from the exact target site-packages directory
+	// so we can enforce the before/after package-inventory diff invariant.
+	beforeBytes, _ := pm.readInstalledSitePackagesVersions(ctx, currentState, sitePkgsDir)
+	beforeInv := ParsePipFreezeInventory(beforeBytes)
+
 	// Read back actual installed Name==Version metadata from the target
 	// site-packages directory in the merged image instead of synthesizing
 	// results from the requested specs.
 	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsDir)
 	if readErr != nil {
 		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsDir, readErr)
+	}
+	if len(beforeInv) > 0 {
+		allowed := make(map[string]bool, len(installPkgSpecs))
+		for _, spec := range installPkgSpecs {
+			if name, _, ok := strings.Cut(spec, "=="); ok {
+				allowed[name] = true
+			}
+		}
+		afterInv := ParsePipFreezeInventory(resultsBytes)
+		pyCmp := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
+		if invErr := FormatInventoryViolations("python", DiffPackageInventory(beforeInv, afterInv, allowed, pyCmp, normalizePythonPackageName)); invErr != nil {
+			return nil, nil, invErr
+		}
 	}
 	return &merged, resultsBytes, nil
 }
