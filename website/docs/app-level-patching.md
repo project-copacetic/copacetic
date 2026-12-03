@@ -655,7 +655,7 @@ Copa does not perform full dependency resolution. It applies updates based on sc
 `--library-patch-level patch` limits how far a version moves, **not** whether the upstream release is behaviorally compatible. Community packages occasionally ship breaking behavioral changes inside patch releases (for example, stricter HTTP/URL/JWT parsing or tighter default payload limits where the security fix *is* the behavior change).
 
 Copa separates two responsibilities:
-1. **Mutation & provenance truth (Copa):** Scope updates to the exact reported package paths, enforce before/after inventory invariants, align lockstep package families, and only emit OpenVEX `fixed` statements for positively verified advisories.
+1. **Mutation & provenance truth (Copa):** Scope updates to the exact reported package paths, enforce before/after inventory checks (Python site-packages and Go `go.mod`) and lockstep family alignment (.NET `Microsoft.IdentityModel.*` on the same major line), verify rebuilt Go binary build settings, and only emit OpenVEX `fixed` statements for positively verified advisories.
 2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
 
 ### Recommended CI Recipe (Candidate Digest + Differential Contract Test)
@@ -677,7 +677,7 @@ CANDIDATE_DIGEST=$(crane digest "ghcr.io/org/app:$CANDIDATE_TAG")
 CANDIDATE_REF="ghcr.io/org/app@$CANDIDATE_DIGEST"
 
 # 3. Rescan the exact candidate digest
-trivy image --vuln-type os,library "$CANDIDATE_REF"
+trivy image --pkg-types os,library "$CANDIDATE_REF"
 
 # 4. Run the SAME representative application contract test against original vs. candidate
 #    Assert real request/response behavior (status, headers, serialized body), not only process startup.
