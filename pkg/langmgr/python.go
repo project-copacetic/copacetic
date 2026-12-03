@@ -424,6 +424,7 @@ func (pm *pythonManager) InstallUpdates(
 		log.Warn("No Python update packages were specified to apply.")
 		return currentState, []string{}, nil
 	}
+	ResolveHealthyTargetVersions(ctx, utils.PythonPackages, updatesToAttempt, NewRegistryChecker())
 	log.Debugf("Attempting to update latest unique pips: %v", updatesToAttempt)
 
 	// Split packages by environment: system Python vs virtual environments.
