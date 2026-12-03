@@ -233,6 +233,7 @@ func (dnm *dotnetManager) InstallUpdates(
 		log.Warn("No .NET update packages were specified to apply.")
 		return imageState, []string{}, nil
 	}
+	ResolveHealthyTargetVersions(ctx, utils.DotNetPackages, updatesToAttempt, NewRegistryChecker())
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
 	// Perform the upgrade.

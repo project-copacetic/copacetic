@@ -360,6 +360,7 @@ func (nm *nodejsManager) InstallUpdates(
 		log.Warn("No Node.js update packages were specified to apply.")
 		return currentState, []string{}, nil
 	}
+	ResolveHealthyTargetVersions(ctx, utils.NodePackages, updatesToAttempt, NewRegistryChecker())
 	log.Debugf("Attempting to update latest unique npm packages: %v", updatesToAttempt)
 
 	// Perform the upgrade
