@@ -231,14 +231,15 @@ func ApplyPackagePolicy(manifest *unversioned.UpdateManifest, policy *PackagePol
 // PatchPlanEntry describes a single planned package target for --dry-run output
 // and machine-readable batch-failure attribution.
 type PatchPlanEntry struct {
-	Class            string   `json:"class"`
-	Type             string   `json:"type"`
-	Name             string   `json:"name"`
-	PkgPath          string   `json:"pkgPath,omitempty"`
-	InstalledVersion string   `json:"installedVersion"`
-	TargetVersion    string   `json:"targetVersion,omitempty"`
-	Status           string   `json:"status"` // "planned" or "skipped"
-	Advisories       []string `json:"advisories,omitempty"`
+	Class            string            `json:"class"`
+	Type             string            `json:"type"`
+	Name             string            `json:"name"`
+	PkgPath          string            `json:"pkgPath,omitempty"`
+	InstalledVersion string            `json:"installedVersion"`
+	TargetVersion    string            `json:"targetVersion,omitempty"`
+	Status           string            `json:"status"` // "planned" or "skipped"
+	Advisories       []string          `json:"advisories,omitempty"`
+	BehaviorWarnings []BehaviorWarning `json:"behaviorWarnings,omitempty"`
 }
 
 // PatchPlan is the machine-readable JSON emitted by --dry-run.
@@ -274,6 +275,7 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 		class, pkgType, name, pkgPath, target string
 	}
 	byKey := make(map[planKey]*PatchPlanEntry)
+	cwesByKey := make(map[planKey][]string)
 	addRows := func(class string, rows []unversioned.UpdatePackage) {
 		for i := range rows {
 			u := &rows[i]
@@ -306,15 +308,21 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 			if u.VulnerabilityID != "" {
 				entry.Advisories = append(entry.Advisories, u.VulnerabilityID)
 			}
+			if len(u.CweIDs) > 0 {
+				cwesByKey[k] = append(cwesByKey[k], u.CweIDs...)
+			}
 		}
 	}
 
 	addRows("os-pkgs", manifest.OSUpdates)
 	addRows(utils.LangPackages, manifest.LangUpdates)
 
-	for _, e := range byKey {
+	for k, e := range byKey {
 		sort.Strings(e.Advisories)
 		e.Advisories = utils.DeduplicateStringSlice(e.Advisories)
+		if e.Status == "planned" && e.Class == utils.LangPackages {
+			e.BehaviorWarnings = EvaluateBehaviorWarnings(e.Type, e.Name, e.InstalledVersion, e.TargetVersion, cwesByKey[k])
+		}
 		plan.Entries = append(plan.Entries, *e)
 	}
 	sort.Slice(plan.Entries, func(i, j int) bool {

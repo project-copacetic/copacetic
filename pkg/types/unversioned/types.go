@@ -68,6 +68,10 @@ type UpdatePackage struct {
 	// specific advisory before target-version selection, so reporting and VEX attribution
 	// can prove whether an observed installed version actually satisfies this advisory.
 	AdvisoryFixedVersions string `json:"-"`
+	// CweIDs retains CWE identifiers from the scanner report (when provided) so
+	// dry-run plans can surface CWE-class behavioral change hints (e.g., CWE-444
+	// stricter HTTP parsing, CWE-601 redirect/header stripping).
+	CweIDs []string `json:"-"`
 }
 
 // TargetOutcomeStatus describes the observed outcome for a single language package target.
