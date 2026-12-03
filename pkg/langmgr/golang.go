@@ -1387,10 +1387,30 @@ func (gm *golangManager) attemptBinaryRebuild(
 			continue
 		}
 
+		// Check critical Go build settings on the rebuilt binary against the
+		// original binary's embedded buildinfo to catch CGO/tags/buildmode/arch
+		// drift before accepting the rebuilt binary.
+		if len(binaryInfo.BuildSettings) > 0 {
+			rebuiltBins, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, &newState, gm.config.Platform)
+			if detectErr == nil {
+				for _, rb := range rebuiltBins {
+					if rb != nil && rb.Path == binaryPath && len(rb.BuildSettings) > 0 {
+						if driftErr := FormatGoBuildSettingDrifts(binaryPath, DiffGoBuildSettings(binaryInfo.BuildSettings, rb.BuildSettings)); driftErr != nil {
+							log.Warnf("Rebuilt binary %s failed build-settings parity check (skipping): %v", binaryPath, driftErr)
+							rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: driftErr.Error()})
+							goto nextBinary
+						}
+						break
+					}
+				}
+			}
+		}
+
 		// Verified — update state for next iteration
 		state = &newState
 		totalRebuilt++
 		log.Debugf("Prepared rebuild for binary: %s", binaryPath)
+	nextBinary:
 	}
 
 	// Check if we rebuilt anything

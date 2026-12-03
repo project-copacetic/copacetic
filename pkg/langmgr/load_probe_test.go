@@ -25,8 +25,9 @@ func TestEvaluateDifferentialProbe(t *testing.T) {
 func TestBuildLoadProbeArgs_NoShell(t *testing.T) {
 	pyArgs := BuildPythonLoadProbeArgs("", "multipart")
 	assert.Equal(t, "python3", pyArgs[0])
-	assert.Equal(t, "-c", pyArgs[1])
-	assert.Equal(t, "multipart", pyArgs[3])
+	assert.Equal(t, "-I", pyArgs[1])
+	assert.Equal(t, "-c", pyArgs[2])
+	assert.Equal(t, "multipart", pyArgs[4])
 
 	nodeArgs := BuildNodeLoadProbeArgs("", "minimatch")
 	assert.Equal(t, "node", nodeArgs[0])
