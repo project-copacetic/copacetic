@@ -1257,15 +1257,17 @@ func populateValidatedManifest(
 	}
 	candidates := make([]candidateRow, 0, len(updates.LangUpdates))
 
-	for _, u := range updates.LangUpdates {
+	for i := range updates.LangUpdates {
+		u := &updates.LangUpdates[i]
 		aggKey := vexAggKey{u.Type, u.Name, u.InstalledVersion, u.VulnerabilityID}
 		rowOK := false
-		outUpdate := u
+		outUpdate := *u
 
-		if u.FixedVersion == "" {
+		switch {
+		case u.FixedVersion == "":
 			// Advisory was not satisfied by the selected version (e.g. patch-level cap).
 			rowOK = false
-		} else if reportedTypes[u.Type] {
+		case reportedTypes[u.Type]:
 			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath}]
 			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
 				observed := outcome.ObservedVersion
@@ -1279,10 +1281,10 @@ func populateValidatedManifest(
 					}
 				}
 			}
-		} else if supportedLangTypes[u.Type] {
+		case supportedLangTypes[u.Type]:
 			_, bad := errored[u.Name]
 			rowOK = !bad
-		} else {
+		default:
 			// Unsupported language type: no manager ran, so never claim fixed.
 			rowOK = false
 		}
@@ -1297,7 +1299,8 @@ func populateValidatedManifest(
 		})
 	}
 
-	for _, c := range candidates {
+	for i := range candidates {
+		c := &candidates[i]
 		if !c.ok {
 			continue
 		}

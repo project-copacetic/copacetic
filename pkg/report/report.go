@@ -70,7 +70,8 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel string) {
 	type pkgKey struct{ name, pkgType, installed, pkgPath string }
 	candidates := map[pkgKey][]string{}
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
 		candidates[k] = append(candidates[k], u.FixedVersion)
 	}

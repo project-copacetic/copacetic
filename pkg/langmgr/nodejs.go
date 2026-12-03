@@ -46,7 +46,7 @@ func (nm *nodejsManager) HandledPackageTypes() []string {
 	return []string{utils.NodePackages}
 }
 
-func (nm *nodejsManager) recordOutcome(u unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+func (nm *nodejsManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
 	nm.targetOutcomes = append(nm.targetOutcomes, unversioned.TargetOutcome{
 		Type:             u.Type,
 		Name:             u.Name,
@@ -82,41 +82,6 @@ func getNpmTarballURL(name, version string) string {
 		encodedName = strings.Replace(name, "/", "%2F", 1)
 	}
 	return fmt.Sprintf("https://registry.npmjs.org/%s/-/%s-%s.tgz", encodedName, getPackageBaseName(name), version)
-}
-
-// nodeDownloadScript returns a shell snippet that uses Node.js to download a URL to a file.
-// This is used instead of wget/curl which may not be available in all images.
-// Uses the same '\”...'\” quoting pattern as the rest of the codebase for single quotes
-// inside sh -c '...' commands. Returns non-zero exit code on download failure.
-func nodeDownloadScript(url, destFile string) string {
-	return fmt.Sprintf(
-		`node -e "var h=require('\''https'\''),f=require('\''fs'\'');`+
-			`function dl(u){h.get(u,function(r){`+
-			`if(r.statusCode>300&&r.statusCode<400){dl(r.headers.location)}`+
-			`else if(r.statusCode!==200){console.error('\''HTTP '\''+r.statusCode+'\'' for '\''+u);process.exit(1)}`+
-			`else{r.pipe(f.createWriteStream('\''%s'\'')).on('\''finish'\'',function(){process.exit(0)})}`+
-			`}).on('\''error'\'',function(e){console.error(e);process.exit(1)})}`+
-			`dl('\''%s'\'')"`,
-		destFile, url,
-	)
-}
-
-// safeTarExtractScript returns a shell snippet that validates and extracts an npm tarball safely.
-// It rejects absolute paths, path traversal entries, and symlink/hardlink members before extraction.
-func safeTarExtractScript(tarballFile, targetDir string) string {
-	return fmt.Sprintf(
-		`tar -tzf %s | while IFS= read -r entry; do `+
-			`entry="${entry#./}"; `+
-			`[ -z "$entry" ] && continue; `+
-			`case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac; `+
-			`done && `+
-			`if tar -tzvf %s | awk '\''substr($1,1,1) ~ /[lh]/ { exit 1 }'\''; then :; else echo "ERROR: tarball contains symlink/hardlink entries" >&2; exit 1; fi && `+
-			`tar xzf %s --no-same-owner --no-same-permissions --strip-components=1 -C %s`,
-		tarballFile,
-		tarballFile,
-		tarballFile,
-		targetDir,
-	)
 }
 
 // validateNodePackageName validates that a package name is safe for use in shell commands.
@@ -440,7 +405,8 @@ func (nm *nodejsManager) upgradePackages(
 	// Validate and filter all package names and versions first so rejected
 	// updates are never passed to downstream commands or tooling containers.
 	validUpdates := make(unversioned.LangUpdatePackages, 0, len(updates))
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if err := validateNodePackageName(u.Name); err != nil {
 			log.Errorf("Invalid package name %s: %v", u.Name, err)
 			nm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
@@ -460,7 +426,7 @@ func (nm *nodejsManager) upgradePackages(
 				continue
 			}
 		}
-		validUpdates = append(validUpdates, u)
+		validUpdates = append(validUpdates, *u)
 	}
 	updates = validUpdates
 	if len(updates) == 0 {
@@ -512,12 +478,14 @@ func (nm *nodejsManager) upgradePackages(
 	updatedState := *currentState
 
 	appPaths := extractAppPathsFromUpdates(userAppUpdates)
-	if len(appPaths) > 0 {
+	switch {
+	case len(appPaths) > 0:
 		log.Infof("Detected Node.js application paths from vulnerability report: %v", appPaths)
 		for _, appPath := range appPaths {
 			if _, err := getDirectDependencies(ctx, nm.config.Client, &updatedState, appPath); err != nil {
 				log.Warnf("Path %s does not appear to be a valid Node.js project (missing package.json?), skipping.", appPath)
-				for _, u := range userAppUpdates {
+				for i := range userAppUpdates {
+					u := &userAppUpdates[i]
 					if pkgDir := nodePackageDirFromPkgPath(u.PkgPath); pkgDir != "" && strings.HasPrefix(pkgDir, appPath+"/") {
 						nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("invalid Node.js project at %s", appPath))
 					}
@@ -535,12 +503,12 @@ func (nm *nodejsManager) upgradePackages(
 			}
 			updatedState = nextState
 		}
-	} else if len(userAppUpdates) > 0 {
+	case len(userAppUpdates) > 0:
 		log.Warn("No Node.js application paths could be derived from user app updates; marking targets as skipped.")
-		for _, u := range userAppUpdates {
-			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "no owning Node.js application path found")
+		for i := range userAppUpdates {
+			nm.recordOutcome(&userAppUpdates[i], "", unversioned.TargetStatusSkipped, "no owning Node.js application path found")
 		}
-	} else {
+	default:
 		log.Debug("No user application vulnerabilities found to patch.")
 	}
 
@@ -599,9 +567,7 @@ func nodePackageDirFromPkgPath(pkgPath string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	if strings.HasSuffix(p, "/package.json") {
-		p = strings.TrimSuffix(p, "/package.json")
-	}
+	p = strings.TrimSuffix(p, "/package.json")
 	cleaned := filepath.Clean(p)
 	// Verify containment AFTER cleaning so "../" traversal cannot escape node_modules.
 	if !strings.Contains(cleaned, "/node_modules/") || strings.HasSuffix(cleaned, "/node_modules") {
@@ -745,7 +711,11 @@ if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
 fi
 
 FOUND=0
-for dir in "node_modules/$PKG_NAME" $(find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null); do
+DIRS_FILE=$(mktemp /tmp/copa-node-dirs.XXXXXX)
+printf '%s\n' "node_modules/$PKG_NAME" > "$DIRS_FILE"
+find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null >> "$DIRS_FILE" || true
+while IFS= read -r dir; do
+  [ -z "$dir" ] && continue
   if [ -f "$dir/package.json" ]; then
     ACTUAL_NAME=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.name||""))}catch(e){}' "$dir/package.json")
     if [ "$ACTUAL_NAME" != "$PKG_NAME" ]; then
@@ -770,12 +740,19 @@ for dir in "node_modules/$PKG_NAME" $(find node_modules -type d -path "*/node_mo
     fi
     if [ ! -f "$dir/package.json" ]; then
       echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2
+      rm -f "$DIRS_FILE" "$TARBALL_FILE"
+      exit 1
+    fi
+    NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$dir/package.json")
+    if [ "$NEW_VER" != "$FIXED_VER" ]; then
+      echo "ERROR: post-extract version mismatch in $dir: found $NEW_VER, expected $FIXED_VER" >&2
+      rm -f "$DIRS_FILE" "$TARBALL_FILE"
       exit 1
     fi
     FOUND=$((FOUND+1))
   fi
-done
-rm -f "$TARBALL_FILE"
+done < "$DIRS_FILE"
+rm -f "$DIRS_FILE" "$TARBALL_FILE"
 if [ "$FOUND" -eq 0 ]; then
   echo "ERROR: $PKG_NAME not found in node_modules with expected version" >&2
   exit 1
@@ -876,7 +853,8 @@ func (nm *nodejsManager) installNodePackages(
 	// Use direct tarball replacement instead of npm install to avoid
 	// re-resolving the dependency tree and introducing new vulnerabilities.
 	log.Infof("Processing direct dependency updates for %s...", workDir)
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if u.FixedVersion == "" {
 			continue
 		}
@@ -933,7 +911,7 @@ func (nm *nodejsManager) installNodePackages(
 			state = candidate
 			nm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 		} else {
-			transitiveUpdates = append(transitiveUpdates, u)
+			transitiveUpdates = append(transitiveUpdates, *u)
 		}
 	}
 
@@ -943,7 +921,8 @@ func (nm *nodejsManager) installNodePackages(
 	if len(transitiveUpdates) > 0 {
 		log.Infof("Processing %d transitive dependency update(s) without explicit PkgPath for %s...", len(transitiveUpdates), workDir)
 
-		for _, u := range transitiveUpdates {
+		for i := range transitiveUpdates {
+			u := &transitiveUpdates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
@@ -1111,7 +1090,8 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 
 		var appUpdates unversioned.LangUpdatePackages
 		var pkgSpecs []string
-		for _, u := range updates {
+		for i := range updates {
+			u := &updates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
@@ -1128,7 +1108,7 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 					continue
 				}
 			}
-			appUpdates = append(appUpdates, u)
+			appUpdates = append(appUpdates, *u)
 			pkgSpecs = append(pkgSpecs, fmt.Sprintf("%s@%s", u.Name, u.FixedVersion))
 		}
 
@@ -1175,8 +1155,8 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 			)
 		}
 		if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
-			for _, u := range appUpdates {
-				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, evalErr.Error())
+			for i := range appUpdates {
+				nm.recordOutcome(&appUpdates[i], "", unversioned.TargetStatusFailed, evalErr.Error())
 			}
 			if !ignoreErrors {
 				return currentState, fmt.Errorf("tooling Node.js upgrade failed in %s: %w", pkgPath, evalErr)
@@ -1190,7 +1170,8 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 		// --ignore-errors is set).
 		verifiedCount := 0
 		var verifyErr error
-		for _, u := range appUpdates {
+		for i := range appUpdates {
+			u := &appUpdates[i]
 			pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
 			if pkgDir == "" {
 				pkgDir = filepath.Join(pkgPath, "node_modules", u.Name)
@@ -1254,7 +1235,8 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 		// Replace vulnerable packages within npm's node_modules using strict
 		// evaluation and positive per-target outcomes so silent download/missing
 		// failures never produce fixed VEX claims.
-		for _, u := range npmUpdates {
+		for i := range npmUpdates {
+			u := &npmUpdates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
@@ -1298,8 +1280,8 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 	globalPkgPaths, err := nm.detectGlobalNodeModules(ctx, &state)
 	if err != nil || len(globalPkgPaths) == 0 {
 		log.Debug("No global Node.js packages detected, skipping global patching")
-		for _, u := range updates {
-			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "no global node_modules packages detected")
+		for i := range updates {
+			nm.recordOutcome(&updates[i], "", unversioned.TargetStatusSkipped, "no global node_modules packages detected")
 		}
 		return &state, nil
 	}
@@ -1317,8 +1299,8 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 	}
 	if len(filteredGlobalPkgPaths) == 0 {
 		log.Debug("No user-installed global packages to patch.")
-		for _, u := range updates {
-			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "no user-installed global packages detected")
+		for i := range updates {
+			nm.recordOutcome(&updates[i], "", unversioned.TargetStatusSkipped, "no user-installed global packages detected")
 		}
 		return &state, nil
 	}
@@ -1342,7 +1324,8 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 	for _, pkgPath := range filteredGlobalPkgPaths {
 		pkgName := filepath.Base(pkgPath)
 		var scopedGlobalUpdates unversioned.LangUpdatePackages
-		for _, u := range uniqueUpdates {
+		for i := range uniqueUpdates {
+			u := &uniqueUpdates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
@@ -1359,7 +1342,7 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 					continue
 				}
 			}
-			scopedGlobalUpdates = append(scopedGlobalUpdates, u)
+			scopedGlobalUpdates = append(scopedGlobalUpdates, *u)
 		}
 		if len(scopedGlobalUpdates) == 0 {
 			continue

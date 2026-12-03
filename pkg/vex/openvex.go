@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/openvex/go-vex/pkg/vex"
@@ -89,7 +90,7 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 	// helper closure to add a single update (OS or language) to the VEX doc.
 	// Subcomponent de-duplication is per product so the same package can be
 	// listed once under each platform image that fixed the vulnerability.
-	addUpdate := func(imageProduct vex.Product, osPackagePrefix, osPackageQualifierSuffix string, u unversioned.UpdatePackage) {
+	addUpdate := func(imageProduct vex.Product, osPackagePrefix, osPackageQualifierSuffix string, u *unversioned.UpdatePackage) {
 		// skip entries without vulnerability IDs; VEX statements represent fixed vulns
 		if u.VulnerabilityID == "" {
 			log.Debugf("skipping update %s: empty vulnerability id for VEX", u.Name)
@@ -120,7 +121,11 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 		case utils.PythonPackages: // treat python-pkg as coming from PyPI for purl standardization
 			componentID = "pkg:pypi/" + u.Name + "@" + purlVersion
 		case utils.NodePackages:
-			componentID = "pkg:npm/" + u.Name + "@" + purlVersion
+			npmName := u.Name
+			if strings.HasPrefix(npmName, "@") {
+				npmName = "%40" + npmName[1:]
+			}
+			componentID = "pkg:npm/" + npmName + "@" + purlVersion
 		case utils.GoModules, utils.GoBinary:
 			componentID = "pkg:golang/" + u.Name + "@" + purlVersion
 		case utils.DotNetPackages:
@@ -187,11 +192,11 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 		pt := utils.CanonicalPkgManagerType(image.PkgType) // base OS package manager type (apk, deb, rpm)
 		osPackagePrefix := "pkg:" + pt + "/" + image.Updates.Metadata.OS.Type + "/"
 		osPackageQualifierSuffix := osPackageQualifiers(image.Updates)
-		for _, u := range image.Updates.OSUpdates {
-			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, u)
+		for i := range image.Updates.OSUpdates {
+			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, &image.Updates.OSUpdates[i])
 		}
-		for _, u := range image.Updates.LangUpdates {
-			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, u)
+		for i := range image.Updates.LangUpdates {
+			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, &image.Updates.LangUpdates[i])
 		}
 	}
 
