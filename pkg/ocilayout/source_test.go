@@ -914,7 +914,7 @@ func TestCandidateClassificationPropagatesCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	source.store = &cancelingContentStore{Store: source.store, target: fixture.manifests[0].Digest, onOpen: 1, cancel: cancel}
-	_, err = source.selectDescriptor(ctx, fixture.manifests, "", nil)
+	_, _, err = source.selectDescriptor(ctx, fixture.manifests, "", nil)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -1018,7 +1018,7 @@ func TestFilteredCandidateClassificationObservesCancellation(t *testing.T) {
 	} {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := (&Source{}).selectDescriptor(ctx, []ocispec.Descriptor{desc}, "", nil)
+		_, _, err := (&Source{}).selectDescriptor(ctx, []ocispec.Descriptor{desc}, "", nil)
 		require.ErrorIs(t, err, context.Canceled, "filtered candidates must still observe cancellation")
 	}
 }

@@ -10,7 +10,7 @@ A great way to get started is to join our bi-weekly community meeting. The meeti
 
 ## Slack
 
-To discuss issues with Copa, features, or development, you can join the [`#copacetic`](https://cloud-native.slack.com/archives/C071UU5QDKJ) channel on the [CNCF Slack](https://communityinviter.com/apps/cloud-native/cncf).
+To discuss issues with Copa, features, or development, you can join the [`#copacetic`](https://cloud-native.slack.com/archives/C071UU5QDKJ) channel on the [CNCF Slack](https://slack.cncf.io/).
 
 ## Contributor Ladder
 
@@ -46,7 +46,7 @@ Copacetic is written in Go, so any IDE that supports Go may be used. If you have
 - [Vim](https://github.com/fatih/vim-go)
 - [Zed](https://zed.dev/docs/languages/go)
 
-After choosing your IDE, we should install [gofumpt](https://github.com/mvdan/gofumpt). It's a stricter formatter than `gofmt` which Copacetic requires to pass all tests. Once installed, you may optionally set it up to run in your IDE of choice by following the instructions about halfway down the page.
+Run `make setup` to install the pinned versions of [gofumpt](https://github.com/mvdan/gofumpt) and golangci-lint used by the project. These tools are installed with `go install` to `GOBIN`, or to `$(go env GOPATH)/bin` when `GOBIN` is unset; that directory must be on your `PATH`. Editor integration is optional and described in the [gofumpt README](https://github.com/mvdan/gofumpt#installation). Run `make format` to format the code.
 
 ### Docker Setup
 
@@ -58,7 +58,7 @@ Once you can successfully `make` the project, any code contributions should also
 
 - Pass unit tests via `make test`.
 - Lint cleanly via `make lint`.
-- Be formatted with `gofumpt`.
+- Be formatted with `gofumpt` via `make format`.
 
 Pull requests will also be expected to pass the PR functional tests specified by `.github/workflows/build.yml`.
 
