@@ -4,101 +4,27 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/Masterminds/semver/v3"
-	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
-// BehaviorWarning surfaces evidence-backed behavioral change risks for a
-// planned package transition in --dry-run plans and logs. Warnings are
-// strictly informational by default and never auto-apply compatibility flags.
+// BehaviorWarning surfaces evidence-backed behavioral change context for a
+// planned package transition derived purely from scanner advisory metadata
+// (advisory titles/URLs and standard CWE classes) — with no hardcoded
+// per-package lists.
 type BehaviorWarning struct {
-	Evidence          string `json:"evidence"` // "documented_library_change" or "cwe_class_hint"
-	BoundaryVersion   string `json:"boundaryVersion,omitempty"`
+	Evidence          string `json:"evidence"` // "advisory_summary" or "cwe_class_hint"
+	AdvisoryID        string `json:"advisoryId,omitempty"`
 	CWE               string `json:"cwe,omitempty"`
 	Summary           string `json:"summary"`
 	RolloutHint       string `json:"rolloutHint,omitempty"`
 	UpstreamReference string `json:"upstreamReference,omitempty"`
 }
 
-type curatedBehaviorNote struct {
-	pkgType           string
-	pkgName           string
-	boundaryVersion   string // crossing installed < boundary <= target triggers warning
-	summary           string
-	rolloutHint       string
-	upstreamReference string
-}
-
-// curatedBehaviorNotes holds reviewed upstream behavioral changes shipped in
-// patch or minor security releases. Matching checks the full version transition
-// (installed < boundary <= target), so jumping 1.26.16 -> 1.26.19 flags 1.26.17
-// even when another CVE prompted the upgrade.
-var curatedBehaviorNotes = []curatedBehaviorNote{
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "urllib3",
-		boundaryVersion:   "1.26.17",
-		summary:           "Cross-origin redirects now strip the Cookie header by default (CVE-2023-43804).",
-		rolloutHint:       "Watch 401/403 authentication failures on routes that follow cross-host HTTP redirects.",
-		upstreamReference: "https://github.com/advisories/GHSA-v845-jxx5-vc9f",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "urllib3",
-		boundaryVersion:   "1.26.18",
-		summary:           "HTTP 303 redirects now strip request body and Content-* headers (CVE-2023-45803).",
-		rolloutHint:       "Watch 400/422 errors on POST/PUT workflows that receive 303 redirects.",
-		upstreamReference: "https://github.com/advisories/GHSA-g4mx-q9vg-27p4",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "urllib3",
-		boundaryVersion:   "2.0.6",
-		summary:           "Cross-origin redirects now strip the Cookie header by default (CVE-2023-43804).",
-		rolloutHint:       "Watch 401/403 authentication failures on routes that follow cross-host HTTP redirects.",
-		upstreamReference: "https://github.com/advisories/GHSA-v845-jxx5-vc9f",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "urllib3",
-		boundaryVersion:   "2.0.7",
-		summary:           "HTTP 303 redirects now strip request body and Content-* headers (CVE-2023-45803).",
-		rolloutHint:       "Watch 400/422 errors on POST/PUT workflows that receive 303 redirects.",
-		upstreamReference: "https://github.com/advisories/GHSA-g4mx-q9vg-27p4",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "requests",
-		boundaryVersion:   "2.32.0",
-		summary:           "Session.verify=False no longer persists across custom HTTPAdapter setups and URL/cert validation tightened (CVE-2024-35195).",
-		rolloutHint:       "Watch TLS handshake and custom adapter errors on outbound HTTPS calls.",
-		upstreamReference: "https://github.com/advisories/GHSA-9wx4-h78v-vm56",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "pyyaml",
-		boundaryVersion:   "5.4",
-		summary:           "yaml.load() requires an explicit Loader argument; FullLoader restricts arbitrary object construction.",
-		rolloutHint:       "Watch startup/config-parsing TypeError or ConstructorError exceptions.",
-		upstreamReference: "https://github.com/advisories/GHSA-8q59-q68h-6hv4",
-	},
-	{
-		pkgType:           utils.PythonPackages,
-		pkgName:           "python-multipart",
-		boundaryVersion:   "0.0.13",
-		summary:           "Top-level `multipart` import path was deprecated/removed in favor of `python_multipart`.",
-		rolloutHint:       "Watch ImportError / ModuleNotFoundError during application startup.",
-		upstreamReference: "https://github.com/Kludex/python-multipart/releases/tag/0.0.13",
-	},
-	{
-		pkgType:           utils.DotNetPackages,
-		pkgName:           "System.IdentityModel.Tokens.Jwt",
-		boundaryVersion:   "7.1.2",
-		summary:           "Stricter JWT/JWE token length and nesting limits enforced during token validation (CVE-2024-21319).",
-		rolloutHint:       "Watch IDX10500/SecurityTokenException auth failures on large or nested JWT/JWE tokens.",
-		upstreamReference: "https://github.com/advisories/GHSA-59j7-ghrg-fj52",
-	},
+// AdvisoryContext carries scanner-provided metadata for a single advisory row.
+type AdvisoryContext struct {
+	ID         string
+	Title      string
+	PrimaryURL string
+	CweIDs     []string
 }
 
 type cweBehaviorHint struct {
@@ -106,6 +32,8 @@ type cweBehaviorHint struct {
 	rolloutHint string
 }
 
+// Standard CWE categories whose security fixes commonly tighten runtime
+// behavior (applicable to arbitrary packages across all ecosystems).
 var cweClassHints = map[string]cweBehaviorHint{
 	"CWE-400": {
 		summary:     "Security fix may enforce tighter input size, nesting, or resource limits.",
@@ -141,82 +69,69 @@ var cweClassHints = map[string]cweBehaviorHint{
 	},
 }
 
-// EvaluateBehaviorWarnings inspects a planned version transition
-// (installed -> target) and its advisory CWEs, returning:
-//  1. Curated version-boundary warnings when installed < boundary <= target.
-//  2. CWE-class behavioral hints when no curated note matched (so operators
-//     still know what class of runtime behavior may tighten).
-func EvaluateBehaviorWarnings(pkgType, pkgName, installed, target string, cweIDs []string) []BehaviorWarning {
-	if target == "" || installed == "" || installed == target {
+// EvaluateBehaviorWarnings derives behavioral-change warnings for an arbitrary
+// package transition (installed -> target) solely from its scanner advisories
+// (Title/PrimaryURL and CWE IDs).
+func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryContext) []BehaviorWarning {
+	if target == "" || installed == "" || installed == target || len(advisories) == 0 {
 		return nil
 	}
+
 	var warnings []BehaviorWarning
-
-	normName := normalizePolicyPackageName(pkgType, pkgName)
-	for _, note := range curatedBehaviorNotes {
-		if note.pkgType != pkgType {
-			continue
-		}
-		if normalizePolicyPackageName(pkgType, note.pkgName) != normName {
-			continue
-		}
-		if crossesVersionBoundary(installed, target, note.boundaryVersion) {
-			warnings = append(warnings, BehaviorWarning{
-				Evidence:          "documented_library_change",
-				BoundaryVersion:   note.boundaryVersion,
-				Summary:           note.summary,
-				RolloutHint:       note.rolloutHint,
-				UpstreamReference: note.upstreamReference,
-			})
-		}
-	}
-
-	if len(warnings) > 0 {
-		return warnings
-	}
-
-	// Fallback: deduplicated CWE-class behavioral hints.
+	seenTitle := make(map[string]bool)
 	seenCWE := make(map[string]bool)
-	sortedCWEs := make([]string, 0, len(cweIDs))
-	for _, raw := range cweIDs {
-		c := strings.ToUpper(strings.TrimSpace(raw))
-		if c != "" && !seenCWE[c] {
-			seenCWE[c] = true
-			sortedCWEs = append(sortedCWEs, c)
-		}
-	}
-	sort.Strings(sortedCWEs)
-	for _, cwe := range sortedCWEs {
-		if hint, ok := cweClassHints[cwe]; ok {
+	var allCWEs []string
+
+	// Sort advisories deterministically by ID.
+	sortedAdv := make([]AdvisoryContext, len(advisories))
+	copy(sortedAdv, advisories)
+	sort.Slice(sortedAdv, func(i, j int) bool {
+		return sortedAdv[i].ID < sortedAdv[j].ID
+	})
+
+	for _, adv := range sortedAdv {
+		title := strings.TrimSpace(adv.Title)
+		if title != "" && !seenTitle[title] {
+			seenTitle[title] = true
+			// Attach the first matching CWE's rollout hint if this advisory carries one.
+			var rolloutHint string
+			for _, rawCWE := range adv.CweIDs {
+				if hint, ok := cweClassHints[strings.ToUpper(strings.TrimSpace(rawCWE))]; ok {
+					rolloutHint = hint.rolloutHint
+					break
+				}
+			}
 			warnings = append(warnings, BehaviorWarning{
-				Evidence:    "cwe_class_hint",
-				CWE:         cwe,
-				Summary:     fmt.Sprintf("%s: %s", cwe, hint.summary),
-				RolloutHint: hint.rolloutHint,
+				Evidence:          "advisory_summary",
+				AdvisoryID:        adv.ID,
+				Summary:           title,
+				RolloutHint:       rolloutHint,
+				UpstreamReference: strings.TrimSpace(adv.PrimaryURL),
 			})
 		}
+		for _, rawCWE := range adv.CweIDs {
+			c := strings.ToUpper(strings.TrimSpace(rawCWE))
+			if c != "" && !seenCWE[c] {
+				seenCWE[c] = true
+				allCWEs = append(allCWEs, c)
+			}
+		}
 	}
-	return warnings
-}
 
-// crossesVersionBoundary returns true when installed < boundary <= target on
-// the same major version line (so e.g. 1.26.16 -> 1.26.19 crosses 1.26.17 but
-// does not spuriously match 2.0.6).
-func crossesVersionBoundary(installed, target, boundary string) bool {
-	iv, err := semver.NewVersion(strings.TrimPrefix(installed, "v"))
-	if err != nil {
-		return false
+	// If no advisory carried a Title, emit CWE-class hints directly.
+	if len(warnings) == 0 {
+		sort.Strings(allCWEs)
+		for _, cwe := range allCWEs {
+			if hint, ok := cweClassHints[cwe]; ok {
+				warnings = append(warnings, BehaviorWarning{
+					Evidence:    "cwe_class_hint",
+					CWE:         cwe,
+					Summary:     fmt.Sprintf("%s: %s", cwe, hint.summary),
+					RolloutHint: hint.rolloutHint,
+				})
+			}
+		}
 	}
-	tv, err := semver.NewVersion(strings.TrimPrefix(target, "v"))
-	if err != nil {
-		return false
-	}
-	bv, err := semver.NewVersion(strings.TrimPrefix(boundary, "v"))
-	if err != nil {
-		return false
-	}
-	if iv.Major() != bv.Major() && tv.Major() != bv.Major() {
-		return false
-	}
-	return iv.LessThan(bv) && !tv.LessThan(bv)
+
+	return warnings
 }
