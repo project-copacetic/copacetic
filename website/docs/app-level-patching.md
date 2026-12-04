@@ -660,7 +660,6 @@ Copa separates two responsibilities:
    - Check upstream registry release health (PyPI yanked, npm deprecated, NuGet unlisted/deprecated) and advance past yanked minimum patches on the same line when a healthy follow-up exists.
    - Verify rebuilt Go binaries for critical build settings and `DefaultGODEBUG` parity.
    - Surface version-boundary `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` JSON plans.
-   - Support an opt-in differential `--verify-cmd` gate run inside BuildKit with `--network=none` on baseline vs. candidate before exporting.
    - Only emit OpenVEX `fixed` statements for positively verified advisories.
 2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
 
@@ -674,10 +673,9 @@ export CANDIDATE_TAG="1.2.3-copa-candidate"
 # 1. Inspect the machine-readable patch plan (including behaviorWarnings) before mutating anything
 copa patch -i "$BASE_IMAGE" -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
 
-# 2. Patch to an immutable candidate tag (optionally with an in-BuildKit --verify-cmd smoke check)
+# 2. Patch to an immutable candidate tag (never overwrite a live production tag in-place)
 copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
   --pkg-types os,library --library-patch-level patch \
-  --verify-cmd "/opt/venv/bin/python -c 'import myapp'" \
   --output vex.json --push
 
 CANDIDATE_DIGEST=$(crane digest "ghcr.io/org/app:$CANDIDATE_TAG")
@@ -697,16 +695,7 @@ diff -u orig.out cand.out
 
 ### Handling a Known-Bad Patch Release
 
-If contract tests or canary traffic reveal that a specific community patch release (e.g., `foo@1.2.4`) breaks your workload:
+If contract tests or canary traffic reveal that a specific community patch release breaks your workload:
 
-- **Exclude only the offending release** so all other CVE fixes still ship:
-  ```bash
-  copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
-    --pkg-types os,library --exclude-pkg foo@1.2.4
-  ```
-- **Or pin to a newer fixed release** (for example, moving past a yanked release):
-  ```bash
-  copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
-    --pkg-types os,library --pin-pkg requests=2.32.3
-  ```
-- **Never silently report a skipped package as fixed:** Excluded or unpatched packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
+- **Keep the original base digest in production** (never overwrite live tags in-place) and filter the offending CVE out of the scanner report (for example, via `.trivyignore`) before patching if you want the remaining fixes to ship.
+- **Never silently report a skipped package as fixed:** Unpatched or skipped packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
