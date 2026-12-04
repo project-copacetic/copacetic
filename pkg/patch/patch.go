@@ -223,13 +223,6 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		return err
 	}
 
-	// Validate package policy flags early in every mode.
-	if _, err := ParsePackagePolicy(opts.ExcludePackages, opts.PinPackages); err != nil {
-		return err
-	}
-	if !reportProvided && (len(opts.ExcludePackages) > 0 || len(opts.PinPackages) > 0) {
-		return fmt.Errorf("--exclude-pkg and --pin-pkg require a vulnerability report (--report)")
-	}
 	if opts.DryRun && !reportProvided {
 		return fmt.Errorf("--dry-run requires a vulnerability report (--report) to build a patch plan")
 	}
@@ -404,11 +397,11 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 }
 
 func dryRunSingleReport(opts *types.Options, patchPlatform *types.PatchPlatform, parsedUpdates *unversioned.UpdateManifest) error {
-	prepared, notes, prepErr := preparePatchUpdatesWithNotes(opts, patchPlatform, parsedUpdates)
+	prepared, prepErr := preparePatchUpdates(opts, patchPlatform, parsedUpdates)
 	if prepErr != nil {
 		return prepErr
 	}
-	plan := BuildPatchPlan(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared, notes)
+	plan := BuildPatchPlan(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared)
 	return WritePatchPlan(os.Stdout, plan)
 }
 
@@ -425,11 +418,11 @@ func dryRunReportDir(opts *types.Options, reportDir string) error {
 		p := reportPlatforms[i]
 		pOpts := *opts
 		pOpts.Report = p.ReportFile
-		prepared, notes, prepErr := preparePatchUpdatesWithNotes(&pOpts, &p, nil)
+		prepared, prepErr := preparePatchUpdates(&pOpts, &p, nil)
 		if prepErr != nil {
 			return prepErr
 		}
-		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(p.Platform), prepared, notes))
+		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(p.Platform), prepared))
 	}
 	return WritePatchPlans(os.Stdout, plans)
 }

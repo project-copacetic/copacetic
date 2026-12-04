@@ -482,27 +482,26 @@ func patchSingleArchImageWithSourceAndUpdates(
 	return result, nil
 }
 
-// preparePatchUpdatesWithNotes parses, filters, and applies package policy once,
-// returning both the filtered manifest and any policy notes taken.
-func preparePatchUpdatesWithNotes(opts *types.Options, targetPlatform *types.PatchPlatform, updates *unversioned.UpdateManifest) (*unversioned.UpdateManifest, []string, error) {
+// Parse and filter once before deciding whether a platform can export. Callers
+// can pass the same manifest into its worker so preflight and patching agree.
+func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatform, updates *unversioned.UpdateManifest) (*unversioned.UpdateManifest, error) {
 	if opts.Report == "" {
-		return updates, nil, nil
+		return updates, nil
 	}
 	if updates == nil {
 		var err error
 		updates, err = report.TryParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	if err := validateReportPlatform(updates, targetPlatform); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	pkgTypesList, err := parsePkgTypes(opts.PkgTypes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid package types: %w", err)
+		return nil, fmt.Errorf("invalid package types: %w", err)
 	}
-	var policyNotes []string
 	if updates != nil {
 		if !shouldIncludeOSUpdates(pkgTypesList) {
 			updates.OSUpdates = []unversioned.UpdatePackage{}
@@ -510,26 +509,9 @@ func preparePatchUpdatesWithNotes(opts *types.Options, targetPlatform *types.Pat
 		if !shouldIncludeLibraryUpdates(pkgTypesList) {
 			updates.LangUpdates = []unversioned.UpdatePackage{}
 		}
-		policy, policyErr := ParsePackagePolicy(opts.ExcludePackages, opts.PinPackages)
-		if policyErr != nil {
-			return nil, nil, policyErr
-		}
-		if notes := ApplyPackagePolicy(updates, policy); len(notes) > 0 {
-			policyNotes = notes
-			for _, note := range notes {
-				log.Infof("Package policy: %s", note)
-			}
-		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
 	}
-	return updates, policyNotes, nil
-}
-
-// Parse and filter once before deciding whether a platform can export. Callers
-// can pass the same manifest into its worker so preflight and patching agree.
-func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatform, updates *unversioned.UpdateManifest) (*unversioned.UpdateManifest, error) {
-	prepared, _, err := preparePatchUpdatesWithNotes(opts, targetPlatform, updates)
-	return prepared, err
+	return updates, nil
 }
 
 type sourceLookupError struct{ error }
