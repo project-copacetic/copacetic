@@ -745,6 +745,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 		vulnID       string
 		fixedVersion string
 		cweIDs       []string
+		title        string
+		primaryURL   string
 	}
 	var langPackageFixedVersions map[string][]string
 	var langPackageInfo map[string]unversioned.UpdatePackage
@@ -813,6 +815,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 							vulnID:       vuln.VulnerabilityID,
 							fixedVersion: vuln.FixedVersion,
 							cweIDs:       vuln.CweIDs,
+							title:        vuln.Title,
+							primaryURL:   vuln.PrimaryURL,
 						})
 					} else {
 						libSummary.Skipped++
@@ -858,6 +862,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 							vulnID:       vuln.VulnerabilityID,
 							fixedVersion: vuln.FixedVersion,
 							cweIDs:       vuln.CweIDs,
+							title:        vuln.Title,
+							primaryURL:   vuln.PrimaryURL,
 						})
 					} else {
 						libSummary.Skipped++
@@ -914,6 +920,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 			// while preserving each advisory's fixed-version evidence for attribution.
 			advisoriesByID := make(map[string]string)
 			cwesByID := make(map[string][]string)
+			titleByID := make(map[string]string)
+			urlByID := make(map[string]string)
 			var ids []string
 			var unidAdvisories []string
 			for _, adv := range langPackageAdvisories[key] {
@@ -931,6 +939,12 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				}
 				if len(adv.cweIDs) > 0 {
 					cwesByID[adv.vulnID] = append(cwesByID[adv.vulnID], adv.cweIDs...)
+				}
+				if adv.title != "" && titleByID[adv.vulnID] == "" {
+					titleByID[adv.vulnID] = adv.title
+				}
+				if adv.primaryURL != "" && urlByID[adv.vulnID] == "" {
+					urlByID[adv.vulnID] = adv.primaryURL
 				}
 			}
 
@@ -955,6 +969,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 					clone.VulnerabilityID = vid
 					clone.AdvisoryFixedVersions = advFixed
 					clone.CweIDs = cwesByID[vid]
+					clone.AdvisoryTitle = titleByID[vid]
+					clone.AdvisoryURL = urlByID[vid]
 					if optimalVersion != "" && AdvisorySatisfiedByVersion(advFixed, optimalVersion) {
 						clone.FixedVersion = optimalVersion
 						libSummary.Patched++

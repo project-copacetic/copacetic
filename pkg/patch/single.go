@@ -510,6 +510,9 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 			updates.LangUpdates = []unversioned.UpdatePackage{}
 		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
+		if !opts.DryRun && targetPlatform != nil {
+			DisplayBehaviorWarnings(opts.Image, buildkit.FormatPlatform(targetPlatform.Platform), updates)
+		}
 	}
 	return updates, nil
 }

@@ -2,27 +2,15 @@ package patch
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
-	"regexp"
+	"os"
 	"sort"
-	"strings"
 
+	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 )
-
-var pep503NormRe = regexp.MustCompile(`[-_.]+`)
-
-func normalizePolicyPackageName(pkgType, name string) string {
-	switch pkgType {
-	case utils.PythonPackages:
-		return strings.ToLower(pep503NormRe.ReplaceAllString(name, "-"))
-	case utils.DotNetPackages:
-		return strings.ToLower(name)
-	default:
-		return name
-	}
-}
 
 // PatchPlanEntry describes a single planned package target for --dry-run output
 // and machine-readable batch-failure attribution.
@@ -38,7 +26,8 @@ type PatchPlanEntry struct {
 	BehaviorWarnings []BehaviorWarning `json:"behaviorWarnings,omitempty"`
 }
 
-// PatchPlan is the machine-readable JSON emitted by --dry-run.
+// PatchPlan is the machine-readable JSON emitted by --dry-run (or rendered via
+// pkg/tui when stdout is an interactive terminal).
 type PatchPlan struct {
 	Image    string           `json:"image,omitempty"`
 	Platform string           `json:"platform,omitempty"`
@@ -69,7 +58,7 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 		class, pkgType, name, pkgPath, target string
 	}
 	byKey := make(map[planKey]*PatchPlanEntry)
-	cwesByKey := make(map[planKey][]string)
+	advCtxByKey := make(map[planKey][]AdvisoryContext)
 	addRows := func(class string, rows []unversioned.UpdatePackage) {
 		for i := range rows {
 			u := &rows[i]
@@ -102,8 +91,13 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 			if u.VulnerabilityID != "" {
 				entry.Advisories = append(entry.Advisories, u.VulnerabilityID)
 			}
-			if len(u.CweIDs) > 0 {
-				cwesByKey[k] = append(cwesByKey[k], u.CweIDs...)
+			if u.AdvisoryTitle != "" || len(u.CweIDs) > 0 {
+				advCtxByKey[k] = append(advCtxByKey[k], AdvisoryContext{
+					ID:         u.VulnerabilityID,
+					Title:      u.AdvisoryTitle,
+					PrimaryURL: u.AdvisoryURL,
+					CweIDs:     u.CweIDs,
+				})
 			}
 		}
 	}
@@ -115,7 +109,7 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 		sort.Strings(e.Advisories)
 		e.Advisories = utils.DeduplicateStringSlice(e.Advisories)
 		if e.Status == "planned" && e.Class == utils.LangPackages {
-			e.BehaviorWarnings = EvaluateBehaviorWarnings(e.Type, e.Name, e.InstalledVersion, e.TargetVersion, cwesByKey[k])
+			e.BehaviorWarnings = EvaluateBehaviorWarnings(e.InstalledVersion, e.TargetVersion, advCtxByKey[k])
 		}
 		plan.Entries = append(plan.Entries, *e)
 	}
@@ -138,16 +132,88 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 	return plan
 }
 
-// WritePatchPlan writes plan as formatted JSON to w.
+func toTUIDryRunEntries(entries []PatchPlanEntry) []tui.DryRunEntry {
+	out := make([]tui.DryRunEntry, 0, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		warnings := make([]tui.DryRunWarning, 0, len(e.BehaviorWarnings))
+		for _, w := range e.BehaviorWarnings {
+			label := w.AdvisoryID
+			if label == "" {
+				label = w.CWE
+			}
+			warnings = append(warnings, tui.DryRunWarning{
+				Label:       label,
+				Summary:     w.Summary,
+				RolloutHint: w.RolloutHint,
+				Reference:   w.UpstreamReference,
+			})
+		}
+		out = append(out, tui.DryRunEntry{
+			Class:            e.Class,
+			Type:             e.Type,
+			Name:             e.Name,
+			PkgPath:          e.PkgPath,
+			InstalledVersion: e.InstalledVersion,
+			TargetVersion:    e.TargetVersion,
+			Status:           e.Status,
+			AdvisoryCount:    len(e.Advisories),
+			Warnings:         warnings,
+		})
+	}
+	return out
+}
+
+// WritePatchPlan writes plan as styled TUI text when writing to an interactive
+// terminal, or formatted JSON when piped/redirected for scripts and CI.
 func WritePatchPlan(w io.Writer, plan *PatchPlan) error {
+	if w == os.Stdout && tui.IsStdoutTerminal() {
+		_, err := fmt.Fprint(w, tui.RenderDryRunPlan(tui.DryRunPlanView{
+			Image:    plan.Image,
+			Platform: plan.Platform,
+			Entries:  toTUIDryRunEntries(plan.Entries),
+		}))
+		return err
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(plan)
 }
 
-// WritePatchPlans writes a list of per-platform patch plans as formatted JSON to w.
+// WritePatchPlans writes a list of per-platform patch plans as styled TUI text
+// on an interactive terminal, or formatted JSON when piped/redirected.
 func WritePatchPlans(w io.Writer, plans []*PatchPlan) error {
+	if w == os.Stdout && tui.IsStdoutTerminal() {
+		for i, plan := range plans {
+			if i > 0 {
+				if _, err := fmt.Fprintln(w); err != nil {
+					return err
+				}
+			}
+			if _, err := fmt.Fprint(w, tui.RenderDryRunPlan(tui.DryRunPlanView{
+				Image:    plan.Image,
+				Platform: plan.Platform,
+				Entries:  toTUIDryRunEntries(plan.Entries),
+			})); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(plans)
+}
+
+// DisplayBehaviorWarnings prints a compact behavior-notes block to stderr
+// during normal (non-dry-run) patching whenever planned library updates carry
+// advisory or CWE behavioral notes.
+func DisplayBehaviorWarnings(image, platform string, manifest *unversioned.UpdateManifest) {
+	if manifest == nil || len(manifest.LangUpdates) == 0 {
+		return
+	}
+	plan := BuildPatchPlan(image, platform, manifest)
+	if rendered := tui.RenderBehaviorWarningsBlock(toTUIDryRunEntries(plan.Entries)); rendered != "" {
+		fmt.Fprint(os.Stderr, rendered)
+	}
 }
