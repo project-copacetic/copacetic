@@ -238,6 +238,13 @@ func CheckNodeDependencyConstraints(
 	return violations
 }
 
+// DefaultMinPatchBakeAge is the minimum age a newer same-major.minor patch
+// release must reach before Copa automatically advances past a healthy
+// first-patched version onto it. This lets the ecosystem shake out day-0
+// regressions while still moving past older un-yanked buggy hotfixes (e.g.,
+// axios 1.7.4 -> 1.7.x).
+const DefaultMinPatchBakeAge = 7 * 24 * time.Hour
+
 // ReleaseStatus reports whether a candidate package version has been yanked,
 // retracted, or deprecated upstream, along with a safer same-line replacement
 // when one is available in registry metadata.
@@ -248,23 +255,44 @@ type ReleaseStatus struct {
 }
 
 // RegistryChecker queries upstream package registries for yanked/retracted/deprecated
-// status. Base URLs can be overridden in tests.
+// status and same-line patch health. Base URLs, bake age, and clock can be
+// overridden in tests.
 type RegistryChecker struct {
-	Client       *http.Client
-	PyPIBaseURL  string
-	NpmBaseURL   string
-	NuGetBaseURL string
+	Client          *http.Client
+	PyPIBaseURL     string
+	NpmBaseURL      string
+	NuGetBaseURL    string
+	MinPatchBakeAge time.Duration
+	Now             func() time.Time
 }
 
 // NewRegistryChecker returns a RegistryChecker with conservative timeouts and
 // official public registry endpoints.
 func NewRegistryChecker() *RegistryChecker {
 	return &RegistryChecker{
-		Client:       &http.Client{Timeout: 8 * time.Second},
-		PyPIBaseURL:  "https://pypi.org",
-		NpmBaseURL:   "https://registry.npmjs.org",
-		NuGetBaseURL: "https://api.nuget.org",
+		Client:          &http.Client{Timeout: 8 * time.Second},
+		PyPIBaseURL:     "https://pypi.org",
+		NpmBaseURL:      "https://registry.npmjs.org",
+		NuGetBaseURL:    "https://api.nuget.org",
+		MinPatchBakeAge: DefaultMinPatchBakeAge,
 	}
+}
+
+func (rc *RegistryChecker) now() time.Time {
+	if rc != nil && rc.Now != nil {
+		return rc.Now()
+	}
+	return time.Now().UTC()
+}
+
+func (rc *RegistryChecker) isBaked(publishedAt time.Time) bool {
+	if rc == nil || rc.MinPatchBakeAge <= 0 {
+		return true
+	}
+	if publishedAt.IsZero() {
+		return true
+	}
+	return rc.now().Sub(publishedAt) >= rc.MinPatchBakeAge
 }
 
 // CheckReleaseStatus checks whether (pkgType, name, version) is yanked,
@@ -314,8 +342,9 @@ func (rc *RegistryChecker) checkPyPI(ctx context.Context, name, version string) 
 	u := fmt.Sprintf("%s/pypi/%s/json", strings.TrimRight(rc.PyPIBaseURL, "/"), url.PathEscape(name))
 	var payload struct {
 		Releases map[string][]struct {
-			Yanked       bool   `json:"yanked"`
-			YankedReason string `json:"yanked_reason"`
+			Yanked            bool   `json:"yanked"`
+			YankedReason      string `json:"yanked_reason"`
+			UploadTimeISO8601 string `json:"upload_time_iso_8601"`
 		} `json:"releases"`
 	}
 	if err := rc.fetchJSON(ctx, u, &payload); err != nil {
@@ -336,14 +365,8 @@ func (rc *RegistryChecker) checkPyPI(ctx context.Context, name, version string) 
 			reason = f.YankedReason
 		}
 	}
-	if !allYanked {
-		return &ReleaseStatus{}, nil
-	}
-	if reason == "" {
-		reason = "release was yanked on PyPI"
-	}
-	// Look for the lowest non-yanked patch release on the same major.minor line.
-	suggested := findNextHealthyPatch(version, func(cand string) bool {
+
+	isHealthy := func(cand string) bool {
 		cFiles := payload.Releases[cand]
 		if len(cFiles) == 0 {
 			return false
@@ -354,12 +377,51 @@ func (rc *RegistryChecker) checkPyPI(ctx context.Context, name, version string) 
 			}
 		}
 		return false
-	}, payload.Releases, isValidPythonVersion, isLessThanPythonVersion)
-	return &ReleaseStatus{
-		YankedOrDeprecated: true,
-		Reason:             reason,
-		SuggestedVersion:   suggested,
-	}, nil
+	}
+	publishedAt := func(cand string) time.Time {
+		var earliest time.Time
+		for _, f := range payload.Releases[cand] {
+			if f.Yanked || f.UploadTimeISO8601 == "" {
+				continue
+			}
+			ts, err := time.Parse(time.RFC3339Nano, f.UploadTimeISO8601)
+			if err != nil {
+				continue
+			}
+			if earliest.IsZero() || ts.Before(earliest) {
+				earliest = ts
+			}
+		}
+		return earliest
+	}
+
+	if allYanked {
+		if reason == "" {
+			reason = "release was yanked on PyPI"
+		}
+		// Prefer the latest baked healthy patch on the same major.minor line;
+		// if none is baked yet, fall back to the lowest healthy same-line patch
+		// so we still escape the yanked release.
+		suggested := findLatestBakedHealthyPatch(rc, version, isHealthy, publishedAt, payload.Releases, isValidPythonVersion, isLessThanPythonVersion)
+		if suggested == "" {
+			suggested = findNextHealthyPatch(version, isHealthy, payload.Releases, isValidPythonVersion, isLessThanPythonVersion)
+		}
+		return &ReleaseStatus{
+			YankedOrDeprecated: true,
+			Reason:             reason,
+			SuggestedVersion:   suggested,
+		}, nil
+	}
+
+	// Even when the first-patched version is not yanked, prefer the latest baked
+	// non-yanked patch on the same major.minor line so we skip un-yanked buggy
+	// hotfixes once follow-up bugfix patches have settled.
+	if baked := findLatestBakedHealthyPatch(rc, version, isHealthy, publishedAt, payload.Releases, isValidPythonVersion, isLessThanPythonVersion); baked != "" {
+		return &ReleaseStatus{
+			SuggestedVersion: baked,
+		}, nil
+	}
+	return &ReleaseStatus{}, nil
 }
 
 func (rc *RegistryChecker) checkNpm(ctx context.Context, name, version string) (*ReleaseStatus, error) {
@@ -369,6 +431,7 @@ func (rc *RegistryChecker) checkNpm(ctx context.Context, name, version string) (
 		Versions map[string]struct {
 			Deprecated any `json:"deprecated"`
 		} `json:"versions"`
+		Time map[string]string `json:"time"`
 	}
 	if err := rc.fetchJSON(ctx, u, &payload); err != nil {
 		return nil, err
@@ -377,19 +440,41 @@ func (rc *RegistryChecker) checkNpm(ctx context.Context, name, version string) (
 	if !ok {
 		return &ReleaseStatus{}, nil
 	}
-	reason, isDep := npmDeprecatedReason(vInfo.Deprecated)
-	if !isDep {
-		return &ReleaseStatus{}, nil
-	}
-	suggested := findNextHealthyPatch(version, func(cand string) bool {
+	isHealthy := func(cand string) bool {
 		_, dep := npmDeprecatedReason(payload.Versions[cand].Deprecated)
 		return !dep
-	}, payload.Versions, isValidNodeVersion, isLessThanNodeVersion)
-	return &ReleaseStatus{
-		YankedOrDeprecated: true,
-		Reason:             reason,
-		SuggestedVersion:   suggested,
-	}, nil
+	}
+	publishedAt := func(cand string) time.Time {
+		raw := payload.Time[cand]
+		if raw == "" {
+			return time.Time{}
+		}
+		ts, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return time.Time{}
+		}
+		return ts
+	}
+
+	reason, isDep := npmDeprecatedReason(vInfo.Deprecated)
+	if isDep {
+		suggested := findLatestBakedHealthyPatch(rc, version, isHealthy, publishedAt, payload.Versions, isValidNodeVersion, isLessThanNodeVersion)
+		if suggested == "" {
+			suggested = findNextHealthyPatch(version, isHealthy, payload.Versions, isValidNodeVersion, isLessThanNodeVersion)
+		}
+		return &ReleaseStatus{
+			YankedOrDeprecated: true,
+			Reason:             reason,
+			SuggestedVersion:   suggested,
+		}, nil
+	}
+
+	if baked := findLatestBakedHealthyPatch(rc, version, isHealthy, publishedAt, payload.Versions, isValidNodeVersion, isLessThanNodeVersion); baked != "" {
+		return &ReleaseStatus{
+			SuggestedVersion: baked,
+		}, nil
+	}
+	return &ReleaseStatus{}, nil
 }
 
 func npmDeprecatedReason(v any) (string, bool) {
@@ -444,6 +529,58 @@ func (rc *RegistryChecker) checkNuGet(ctx context.Context, name, version string)
 	return &ReleaseStatus{}, nil
 }
 
+func isSameMajorMinorPatchCandidate(current, cand string) bool {
+	if cand == current {
+		return false
+	}
+	curTrim := strings.TrimPrefix(current, "v")
+	curParts := strings.Split(curTrim, ".")
+	if len(curParts) < 2 {
+		return false
+	}
+	// Avoid advancing 0.0.z releases automatically: in 0.0.z, every patch increment
+	// can carry breaking changes.
+	if curParts[0] == "0" && curParts[1] == "0" {
+		return false
+	}
+	curMajorMinor := curParts[0] + "." + curParts[1] + "."
+	if !strings.HasPrefix(strings.TrimPrefix(cand, "v"), curMajorMinor) {
+		return false
+	}
+	// Skip prereleases when picking a healthy replacement.
+	if strings.ContainsAny(cand, "-+") || strings.Contains(cand, "a") || strings.Contains(cand, "b") || strings.Contains(cand, "rc") || strings.Contains(cand, "dev") {
+		return false
+	}
+	return true
+}
+
+func findLatestBakedHealthyPatch[V any](
+	rc *RegistryChecker,
+	current string,
+	isHealthy func(string) bool,
+	publishedAt func(string) time.Time,
+	allVersions map[string]V,
+	isValid func(string) bool,
+	isLess func(string, string) bool,
+) string {
+	var best string
+	for cand := range allVersions {
+		if !isSameMajorMinorPatchCandidate(current, cand) {
+			continue
+		}
+		if !isValid(cand) || !isLess(current, cand) || !isHealthy(cand) {
+			continue
+		}
+		if !rc.isBaked(publishedAt(cand)) {
+			continue
+		}
+		if best == "" || isLess(best, cand) {
+			best = cand
+		}
+	}
+	return best
+}
+
 func findNextHealthyPatch[V any](
 	current string,
 	isHealthy func(string) bool,
@@ -451,18 +588,9 @@ func findNextHealthyPatch[V any](
 	isValid func(string) bool,
 	isLess func(string, string) bool,
 ) string {
-	curParts := strings.Split(strings.TrimPrefix(current, "v"), ".")
-	if len(curParts) < 2 {
-		return ""
-	}
-	curMajorMinor := curParts[0] + "." + curParts[1] + "."
 	var best string
 	for cand := range allVersions {
-		if cand == current || !strings.HasPrefix(strings.TrimPrefix(cand, "v"), curMajorMinor) {
-			continue
-		}
-		// Skip prereleases when picking a healthy replacement.
-		if strings.ContainsAny(cand, "-+") || strings.Contains(cand, "a") || strings.Contains(cand, "b") || strings.Contains(cand, "rc") || strings.Contains(cand, "dev") {
+		if !isSameMajorMinorPatchCandidate(current, cand) {
 			continue
 		}
 		if !isValid(cand) || !isLess(current, cand) || !isHealthy(cand) {
@@ -476,11 +604,13 @@ func findNextHealthyPatch[V any](
 }
 
 // ResolveHealthyTargetVersions checks each planned update against upstream
-// registry metadata (PyPI yanked, npm deprecated, NuGet unlisted/deprecated).
-// If a target version is yanked/deprecated and a newer non-yanked patch exists
-// on the same major.minor line, it advances u.FixedVersion to that patch and
-// records a human-readable note. Registry/network errors are logged at debug
-// level and do not fail offline builds.
+// registry metadata (PyPI yanked, npm deprecated, NuGet unlisted/deprecated)
+// and same-major.minor patch maturity. It advances u.FixedVersion when:
+//   - the target is yanked/deprecated and a healthier same-line patch exists, or
+//   - a newer, baked (age >= MinPatchBakeAge), non-yanked patch exists on the
+//     same major.minor line (skipping un-yanked buggy hotfixes like axios 1.7.4).
+//
+// Registry/network errors are logged at debug level and do not fail offline builds.
 func ResolveHealthyTargetVersions(
 	ctx context.Context,
 	pkgType string,
@@ -511,20 +641,30 @@ func ResolveHealthyTargetVersions(
 			}
 			cache[k] = status
 		}
-		if status == nil || !status.YankedOrDeprecated {
+		if status == nil {
 			continue
 		}
-		if status.SuggestedVersion != "" {
-			note := fmt.Sprintf("target %s@%s is yanked/deprecated (%s); advancing to same-line patch %s",
-				u.Name, u.FixedVersion, status.Reason, status.SuggestedVersion)
-			log.Warn(note)
+		if status.YankedOrDeprecated {
+			if status.SuggestedVersion != "" {
+				note := fmt.Sprintf("target %s@%s is yanked/deprecated (%s); advancing to same-line patch %s",
+					u.Name, u.FixedVersion, status.Reason, status.SuggestedVersion)
+				log.Warn(note)
+				notes = append(notes, note)
+				u.FixedVersion = status.SuggestedVersion
+			} else {
+				note := fmt.Sprintf("target %s@%s is yanked/deprecated (%s) with no newer same-line patch available",
+					u.Name, u.FixedVersion, status.Reason)
+				log.Warn(note)
+				notes = append(notes, note)
+			}
+			continue
+		}
+		if status.SuggestedVersion != "" && status.SuggestedVersion != u.FixedVersion {
+			note := fmt.Sprintf("advancing %s@%s to latest baked same-line patch %s",
+				u.Name, u.FixedVersion, status.SuggestedVersion)
+			log.Infof("%s", note)
 			notes = append(notes, note)
 			u.FixedVersion = status.SuggestedVersion
-		} else {
-			note := fmt.Sprintf("target %s@%s is yanked/deprecated (%s) with no newer same-line patch available",
-				u.Name, u.FixedVersion, status.Reason)
-			log.Warn(note)
-			notes = append(notes, note)
 		}
 	}
 	return notes
