@@ -116,19 +116,25 @@ type UpdateManifest struct {
 
 type UpdatePackage struct {
     // Package name
-    Name             string `json:"name"`
+    Name             string   `json:"name"`
     // Installed version
-    InstalledVersion string `json:"installedVersion"`
+    InstalledVersion string   `json:"installedVersion"`
     // Fixed version
-    FixedVersion     string `json:"fixedVersion"`
+    FixedVersion     string   `json:"fixedVersion"`
     // Vulnerability ID
-    VulnerabilityID  string `json:"vulnerabilityID"`
+    VulnerabilityID  string   `json:"vulnerabilityID"`
     // Package type (python-pkg)
-    Type             string `json:"type"`
+    Type             string   `json:"type"`
     // Package class (os-pkgs, lang-pkgs)
-    Class            string `json:"class"`
+    Class            string   `json:"class"`
     // Optional path to the package in the image, same as Trivy's PkgPath ("app/node_modules/lodash/package.json")
-    PkgPath          string `json:"pkgPath,omitempty"`
+    PkgPath          string   `json:"pkgPath,omitempty"`
+    // Optional short advisory title (used to surface behavioral change notes in --dry-run and patch logs)
+    Title            string   `json:"title,omitempty"`
+    // Optional link to the upstream advisory (e.g. NVD, GHSA, or scanner advisory URL)
+    PrimaryURL       string   `json:"primaryURL,omitempty"`
+    // Optional CWE identifiers associated with the vulnerability (e.g. ["CWE-200"])
+    CweIDs           []string `json:"cweIDs,omitempty"`
 }
 
 type Config struct {
@@ -209,10 +215,16 @@ From the above, we can see that the plugin must return a JSON object via standar
           "vulnerabilityID": "CVE-2021-23337",
           "type": "node-pkg",
           "class": "lang-pkgs",
-          "pkgPath": "app/node_modules/lodash/package.json"
+          "pkgPath": "app/node_modules/lodash/package.json",
+          "title": "lodash: command injection via template",
+          "primaryURL": "https://avd.aquasec.com/nvd/cve-2021-23337",
+          "cweIDs": ["CWE-77"]
       }
   ]
 }
 ```
 
-`pkgPath` is optional, so existing plugins keep working. Set it for language packages whose location in the image matters. Node.js patching uses it to find the application directory, and Go binary patching uses it when binaries can't be detected in the image (for example, distroless images).
+`pkgPath`, `title`, `primaryURL`, and `cweIDs` are all optional, so existing plugins keep working.
+
+- Set `pkgPath` for language packages whose location in the image matters. Node.js patching uses it to find the application directory, and Go binary patching uses it when binaries can't be detected in the image (for example, distroless images).
+- Set `title`, `primaryURL`, and `cweIDs` when your scanner provides advisory metadata so `copa patch --dry-run` and patch logs can surface behavioral change notes (for example, cookie/header stripping or stricter input validation) for arbitrary packages.
