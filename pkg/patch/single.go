@@ -420,7 +420,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, opts.VerifyCmd, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -1057,7 +1057,6 @@ func executePatchBuild(
 	exitOnEOL bool,
 	toolchainPatchLevel string,
 	goVCSURL string,
-	verifyCmd string,
 	chiselRelease string,
 	sourceImageName string,
 	baseImageLocator string,
@@ -1113,7 +1112,6 @@ func executePatchBuild(
 			ExitOnEOL:            exitOnEOL,
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
-			VerifyCmd:            verifyCmd,
 			ChiselRelease:        chiselRelease,
 			OCISource:            source,
 		}

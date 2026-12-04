@@ -53,7 +53,6 @@ type Options struct {
 	PkgTypes          string
 	LibraryPatchLevel string // empty when --library-patch-level isn't set
 	DryRun            bool
-	VerifyCmd         string
 
 	// Toolchain patch level (e.g., Go stdlib upgrade)
 	ToolchainPatchLevel string
