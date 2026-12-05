@@ -256,27 +256,8 @@ func setHighestVersionCandidate(highest, candidate *versionCandidate) {
 }
 
 // classifyVersionUpgrade classifies the upgrade from installed to candidate as
-// "patch", "minor", or "major". For 0.x versions (major == 0), SemVer treats any
-// bump to the first non-zero component as breaking ("major"):
-//   - 0.1.2 -> 0.1.3 is "patch"
-//   - 0.1.2 -> 0.2.0 is "major"
-//   - 0.0.12 -> 0.0.13 is "major"
+// "patch", "minor", or "major" based on major/minor version components.
 func classifyVersionUpgrade(installed, candidate *versionCandidate) string {
-	if installed.comparable && candidate.comparable && installed.major == 0 {
-		if candidate.major != 0 {
-			return utils.PatchTypeMajor
-		}
-		// 0.0.z -> any change in minor or patch is breaking.
-		if installed.minor == 0 {
-			return utils.PatchTypeMajor
-		}
-		// 0.y.z (y > 0) -> same minor is patch; minor change is breaking (major).
-		if candidate.minor == installed.minor {
-			return utils.PatchTypePatch
-		}
-		return utils.PatchTypeMajor
-	}
-
 	switch {
 	case candidate.prefix.length >= 2 && installed.prefix.length >= 2 &&
 		candidate.prefix.first == installed.prefix.first && candidate.prefix.second == installed.prefix.second:
@@ -534,8 +515,6 @@ func FindOptimalFixedVersionWithPatchLevel(installedVersion string, fixedVersion
 		setHighestVersionCandidate(&highestAny, &candidateVersion)
 
 		// Group versions by upgrade type (even for single candidates to respect patch level).
-		// Under SemVer, 0.x.y minor bumps and 0.0.z patch bumps are breaking (major),
-		// because the first non-zero component defines the public API compatibility boundary.
 		candidateVersion.prefix = parseVersionPartPrefix(version)
 		switch classifyVersionUpgrade(&installed, &candidateVersion) {
 		case utils.PatchTypePatch:

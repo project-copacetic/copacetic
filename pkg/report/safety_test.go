@@ -19,32 +19,25 @@ func TestZeroMajorClassification(t *testing.T) {
 		want      string
 	}{
 		{
-			name:      "0.0.z bump is breaking (blocked at patch)",
+			name:      "0.0.z bump is patch (allowed at patch)",
 			installed: "0.0.12",
 			fixed:     []string{"0.0.13"},
+			level:     utils.PatchTypePatch,
+			want:      "0.0.13",
+		},
+		{
+			name:      "0.x minor bump is minor (blocked at patch, allowed at minor)",
+			installed: "0.21.1",
+			fixed:     []string{"0.28.0"},
 			level:     utils.PatchTypePatch,
 			want:      "",
 		},
 		{
-			name:      "0.0.z bump is breaking (blocked at minor)",
-			installed: "0.0.12",
-			fixed:     []string{"0.0.13"},
-			level:     utils.PatchTypeMinor,
-			want:      "",
-		},
-		{
-			name:      "0.0.z bump allowed at major",
-			installed: "0.0.12",
-			fixed:     []string{"0.0.13"},
-			level:     utils.PatchTypeMajor,
-			want:      "0.0.13",
-		},
-		{
-			name:      "0.x minor bump is breaking (blocked at minor)",
+			name:      "0.x minor bump allowed at minor (e.g., golang.org/x/*, starlette)",
 			installed: "0.21.1",
 			fixed:     []string{"0.28.0"},
 			level:     utils.PatchTypeMinor,
-			want:      "",
+			want:      "0.28.0",
 		},
 		{
 			name:      "0.x patch bump stays allowed at patch",
@@ -52,6 +45,13 @@ func TestZeroMajorClassification(t *testing.T) {
 			fixed:     []string{"0.21.2"},
 			level:     utils.PatchTypePatch,
 			want:      "0.21.2",
+		},
+		{
+			name:      "0.x to 1.0.0 is major (blocked at minor)",
+			installed: "0.21.1",
+			fixed:     []string{"1.0.0"},
+			level:     utils.PatchTypeMinor,
+			want:      "",
 		},
 	}
 
