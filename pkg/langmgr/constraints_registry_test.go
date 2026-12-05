@@ -177,6 +177,14 @@ func TestRegistryChecker_LatestBakedSameMinorPatch(t *testing.T) {
 					"0.0.2": [{"yanked": false, "upload_time_iso_8601": "2024-07-10T00:00:00Z"}]
 				}
 			}`))
+		case "/notime":
+			// Missing npm publish timestamps must NOT be treated as baked.
+			_, _ = w.Write([]byte(`{
+				"versions": {
+					"2.1.0": {},
+					"2.1.1": {}
+				}
+			}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -193,11 +201,14 @@ func TestRegistryChecker_LatestBakedSameMinorPatch(t *testing.T) {
 	}
 
 	// npm: axios 1.7.4 advances to baked 1.7.5 (skips day-2 fresh 1.7.6 and minor 1.8.0).
+	// Missing publish timestamps must NOT be treated as baked.
 	nodeUpdates := unversioned.LangUpdatePackages{
 		{Name: "axios", InstalledVersion: "1.7.3", FixedVersion: "1.7.4"},
+		{Name: "notime", InstalledVersion: "2.0.9", FixedVersion: "2.1.0"},
 	}
 	notes := ResolveHealthyTargetVersions(context.Background(), utils.NodePackages, nodeUpdates, rc)
 	assert.Equal(t, "1.7.5", nodeUpdates[0].FixedVersion)
+	assert.Equal(t, "2.1.0", nodeUpdates[1].FixedVersion, "unknown publish timestamp must not be treated as baked")
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "latest baked same-line patch 1.7.5")
 

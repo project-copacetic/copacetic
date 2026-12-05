@@ -305,12 +305,21 @@ func (dnm *dotnetManager) upgradePackages(
 	// Partition updates by their reported *.deps.json path (empty PkgPath falls
 	// back to filesystem discovery) so multi-app images patch and verify each
 	// reported application independently rather than only head -1.
+	// A non-empty PkgPath that is NOT a *.deps.json (for example, a single-file
+	// or Native AOT executable) must NOT fall back to discovering another app's
+	// manifest; record it as skipped instead.
 	byDepsPath := make(map[string]unversioned.LangUpdatePackages)
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
 		key := ""
-		if strings.HasSuffix(u.PkgPath, ".deps.json") {
+		if u.PkgPath != "" {
+			if !strings.HasSuffix(u.PkgPath, ".deps.json") {
+				reason := fmt.Sprintf("reported .NET PkgPath %q is not a *.deps.json manifest (embedded/single-file/AOT artifacts cannot be patched in place; rebuild owner from source)", u.PkgPath)
+				log.Warnf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
+				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+				continue
+			}
 			key = u.PkgPath
 			if !strings.HasPrefix(key, "/") {
 				key = "/" + key
