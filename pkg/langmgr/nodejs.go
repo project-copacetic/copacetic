@@ -641,14 +641,28 @@ if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
   exit 1
 fi
 
+# Guard against silently wiping package-owned compiled native addons (*.node).
+# Exclude nested node_modules so companion packages are not confused with this
+# package's own native bindings.
+STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
+tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
+OLD_NATIVE=$(find "$PKG_DIR" -path "$PKG_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$PKG_DIR/||" | sort)
+if [ -n "$OLD_NATIVE" ]; then
+  NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
+  if [ -z "$NEW_NATIVE" ]; then
+    echo "ERROR: refusing tarball replacement for $PKG_NAME at $PKG_DIR: installed native addon(s) would be removed without a replacement binary in the tarball" >&2
+    rm -rf "$STAGE_DIR" "$TARBALL_FILE"
+    exit 1
+  fi
+fi
+
 NESTED_BACKUP=""
 if [ -d "$PKG_DIR/node_modules" ]; then
   NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
   mv "$PKG_DIR/node_modules" "$NESTED_BACKUP/node_modules"
 fi
 
-rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR"
-tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$PKG_DIR"
+rm -rf "$PKG_DIR" && mv "$STAGE_DIR" "$PKG_DIR"
 rm -f "$TARBALL_FILE"
 
 if [ -n "$NESTED_BACKUP" ]; then
@@ -728,13 +742,23 @@ while IFS= read -r dir; do
         continue
       fi
     fi
+    STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
+    tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
+    OLD_NATIVE=$(find "$dir" -path "$dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$dir/||" | sort)
+    if [ -n "$OLD_NATIVE" ]; then
+      NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
+      if [ -z "$NEW_NATIVE" ]; then
+        echo "ERROR: refusing tarball replacement for $PKG_NAME in $dir: installed native addon(s) would be removed without a replacement binary in the tarball" >&2
+        rm -rf "$STAGE_DIR" "$DIRS_FILE" "$TARBALL_FILE"
+        exit 1
+      fi
+    fi
     NESTED_BACKUP=""
     if [ -d "$dir/node_modules" ]; then
       NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
       mv "$dir/node_modules" "$NESTED_BACKUP/node_modules"
     fi
-    rm -rf "$dir" && mkdir -p "$dir"
-    tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$dir"
+    rm -rf "$dir" && mv "$STAGE_DIR" "$dir"
     if [ -n "$NESTED_BACKUP" ]; then
       mv "$NESTED_BACKUP/node_modules" "$dir/node_modules"
       rmdir "$NESTED_BACKUP"
