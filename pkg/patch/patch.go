@@ -223,6 +223,10 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		return err
 	}
 
+	if opts.DryRun && !reportProvided {
+		return fmt.Errorf("--dry-run requires a vulnerability report (--report) to build a patch plan")
+	}
+
 	// Handle empty report path - check if image is manifest list or single platform
 	if reportPath == "" {
 		// Discover platforms from the image reference to determine if it's multi-platform
@@ -330,6 +334,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if len(targetPlatforms) > 0 {
 			log.Info("Platform flag ignored when report directory is provided")
 		}
+		if opts.DryRun {
+			return dryRunReportDir(opts, reportPath)
+		}
 		// For report directory, we pass nil as discoveredPlatforms - the function will discover them internally
 		return patchMultiPlatformImage(ctx, opts, nil)
 	}
@@ -352,6 +359,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if err != nil {
 			return err
 		}
+		if opts.DryRun {
+			return dryRunSingleReport(opts, &patchPlatform, parsedUpdates)
+		}
 		if len(discoveredPlatforms) > 1 {
 			platforms, prepareErr := platformsForSingleReport(discoveredPlatforms, &patchPlatform, reportPath)
 			if prepareErr != nil {
@@ -364,6 +374,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if err != nil {
 			return err
 		}
+	}
+	if opts.DryRun {
+		return dryRunSingleReport(opts, &patchPlatform, parsedUpdates)
 	}
 	if err := rejectPatchedOCITargets(ctx, opts.OCISource, []types.PatchPlatform{patchPlatform}); err != nil {
 		return err
@@ -381,6 +394,37 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		err = exportSinglePlatformOCI(ctx, opts, result, &patchPlatform)
 	}
 	return err
+}
+
+func dryRunSingleReport(opts *types.Options, patchPlatform *types.PatchPlatform, parsedUpdates *unversioned.UpdateManifest) error {
+	prepared, prepErr := preparePatchUpdates(opts, patchPlatform, parsedUpdates)
+	if prepErr != nil {
+		return prepErr
+	}
+	plan := BuildPatchPlan(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared)
+	return WritePatchPlan(os.Stdout, plan)
+}
+
+func dryRunReportDir(opts *types.Options, reportDir string) error {
+	reportPlatforms, err := buildkit.DiscoverPlatformsFromReportStrict(reportDir, opts.Scanner)
+	if err != nil {
+		return err
+	}
+	if len(reportPlatforms) == 0 {
+		return fmt.Errorf("no vulnerability reports found in directory %s", reportDir)
+	}
+	plans := make([]*PatchPlan, 0, len(reportPlatforms))
+	for i := range reportPlatforms {
+		p := reportPlatforms[i]
+		pOpts := *opts
+		pOpts.Report = p.ReportFile
+		prepared, prepErr := preparePatchUpdates(&pOpts, &p, nil)
+		if prepErr != nil {
+			return prepErr
+		}
+		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(p.Platform), prepared))
+	}
+	return WritePatchPlans(os.Stdout, plans)
 }
 
 func discoverPlatformsForOptions(ctx context.Context, opts *types.Options) ([]types.PatchPlatform, error) {

@@ -231,6 +231,196 @@ func renderErrorPlain(info ErrorInfo) string {
 	return b.String()
 }
 
+// DryRunWarning is a single behavioral warning displayed under a planned update.
+type DryRunWarning struct {
+	Label       string // e.g., CVE-2023-43804 or CWE-444
+	Summary     string
+	RolloutHint string
+	Reference   string
+}
+
+// DryRunEntry represents a single planned or skipped package row in a dry-run plan.
+type DryRunEntry struct {
+	Class            string
+	Type             string
+	Name             string
+	PkgPath          string
+	InstalledVersion string
+	TargetVersion    string
+	Status           string // "planned" or "skipped"
+	AdvisoryCount    int
+	Warnings         []DryRunWarning
+}
+
+// DryRunPlanView is the view model rendered by RenderDryRunPlan.
+type DryRunPlanView struct {
+	Image    string
+	Platform string
+	Entries  []DryRunEntry
+}
+
+// IsStdoutTerminal reports whether stdout is an interactive terminal (not piped/redirected).
+func IsStdoutTerminal() bool {
+	return term.IsTerminal(int(os.Stdout.Fd())) //nolint:gosec // G115: fd always fits in int
+}
+
+// RenderDryRunPlan renders a human-friendly dry-run patch plan with colors on TTY
+// and clean plain text otherwise.
+func RenderDryRunPlan(plan DryRunPlanView) string {
+	styled := isTerminal()
+	var b strings.Builder
+
+	header := fmt.Sprintf("Dry-Run Patch Plan (%s)", plan.Platform)
+	if styled {
+		b.WriteString(titleStyle.Render("📦 "+header) + "\n")
+		if plan.Image != "" {
+			b.WriteString("   " + dimStyle.Render("Image: ") + boldStyle.Render(plan.Image) + "\n")
+		}
+	} else {
+		fmt.Fprintf(&b, "%s\n", header)
+		if plan.Image != "" {
+			fmt.Fprintf(&b, "  Image: %s\n", plan.Image)
+		}
+	}
+
+	var planned, skipped []DryRunEntry
+	for i := range plan.Entries {
+		if plan.Entries[i].Status == "planned" {
+			planned = append(planned, plan.Entries[i])
+		} else {
+			skipped = append(skipped, plan.Entries[i])
+		}
+	}
+
+	if len(planned) > 0 {
+		b.WriteString("\n")
+		sec := fmt.Sprintf("Planned (%d):", len(planned))
+		if styled {
+			b.WriteString("   " + boldStyle.Render(sec) + "\n")
+		} else {
+			fmt.Fprintf(&b, "  %s\n", sec)
+		}
+		for i := range planned {
+			e := &planned[i]
+			meta := formatEntryMeta(e.Type, e.AdvisoryCount, e.PkgPath)
+			if styled {
+				b.WriteString("   " + successStyle.Render("✓") + " " + boldStyle.Render(e.Name) + " " +
+					e.InstalledVersion + " → " + successStyle.Render(e.TargetVersion) + "  " +
+					dimStyle.Render(meta) + "\n")
+			} else {
+				fmt.Fprintf(&b, "  + %s %s -> %s  %s\n", e.Name, e.InstalledVersion, e.TargetVersion, meta)
+			}
+			for _, w := range e.Warnings {
+				renderDryRunWarning(&b, w, styled)
+			}
+		}
+	}
+
+	if len(skipped) > 0 {
+		b.WriteString("\n")
+		sec := fmt.Sprintf("Skipped (%d):", len(skipped))
+		if styled {
+			b.WriteString("   " + dimStyle.Render(sec) + "\n")
+		} else {
+			fmt.Fprintf(&b, "  %s\n", sec)
+		}
+		for i := range skipped {
+			e := &skipped[i]
+			meta := formatEntryMeta(e.Type, e.AdvisoryCount, e.PkgPath)
+			if styled {
+				b.WriteString("   " + dimStyle.Render("○ "+e.Name+" "+e.InstalledVersion+"  "+meta) + "\n")
+			} else {
+				fmt.Fprintf(&b, "  - %s %s  %s\n", e.Name, e.InstalledVersion, meta)
+			}
+		}
+	}
+
+	if len(planned) == 0 && len(skipped) == 0 {
+		if styled {
+			b.WriteString("   " + dimStyle.Render("No updates found.") + "\n")
+		} else {
+			b.WriteString("  No updates found.\n")
+		}
+	}
+	return b.String()
+}
+
+// RenderBehaviorWarningsBlock renders a compact warning block on stderr during
+// normal `copa patch` runs whenever planned library updates carry behavioral notes.
+func RenderBehaviorWarningsBlock(entries []DryRunEntry) string {
+	var withWarnings []DryRunEntry
+	for i := range entries {
+		if entries[i].Status == "planned" && len(entries[i].Warnings) > 0 {
+			withWarnings = append(withWarnings, entries[i])
+		}
+	}
+	if len(withWarnings) == 0 {
+		return ""
+	}
+	styled := isTerminal()
+	var b strings.Builder
+	if styled {
+		b.WriteString(warningStyle.Render("⚠ Behavior Notes") + "\n")
+	} else {
+		b.WriteString("Behavior Notes:\n")
+	}
+	for i := range withWarnings {
+		e := &withWarnings[i]
+		if styled {
+			b.WriteString("   " + boldStyle.Render(e.Name) + " " + dimStyle.Render(e.InstalledVersion+" → "+e.TargetVersion) + "\n")
+		} else {
+			fmt.Fprintf(&b, "  %s %s -> %s\n", e.Name, e.InstalledVersion, e.TargetVersion)
+		}
+		for _, w := range e.Warnings {
+			renderDryRunWarning(&b, w, styled)
+		}
+	}
+	return b.String()
+}
+
+func renderDryRunWarning(b *strings.Builder, w DryRunWarning, styled bool) {
+	prefix := ""
+	if w.Label != "" {
+		prefix = "[" + w.Label + "] "
+	}
+	if styled {
+		b.WriteString("     " + warningStyle.Render("⚠ "+prefix+w.Summary) + "\n")
+		if w.RolloutHint != "" {
+			b.WriteString("       " + dimStyle.Render("→ "+w.RolloutHint) + "\n")
+		}
+		if w.Reference != "" {
+			b.WriteString("       " + dimStyle.Render(w.Reference) + "\n")
+		}
+	} else {
+		fmt.Fprintf(b, "    ! %s%s\n", prefix, w.Summary)
+		if w.RolloutHint != "" {
+			fmt.Fprintf(b, "      Watch: %s\n", w.RolloutHint)
+		}
+		if w.Reference != "" {
+			fmt.Fprintf(b, "      Ref: %s\n", w.Reference)
+		}
+	}
+}
+
+func formatEntryMeta(pkgType string, advCount int, pkgPath string) string {
+	var parts []string
+	if pkgType != "" {
+		parts = append(parts, pkgType)
+	}
+	if advCount == 1 {
+		parts = append(parts, "1 advisory")
+	} else if advCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d advisories", advCount))
+	}
+	if pkgPath != "" {
+		parts = append(parts, pkgPath)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "(" + strings.Join(parts, ", ") + ")"
+}
+
 // isTerminal checks if stdout is a terminal.
 func isTerminal() bool {
 	// We print UI output to both stdout and stderr depending on call site.

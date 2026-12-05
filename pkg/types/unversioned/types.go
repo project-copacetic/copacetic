@@ -68,6 +68,12 @@ type UpdatePackage struct {
 	// specific advisory before target-version selection, so reporting and VEX attribution
 	// can prove whether an observed installed version actually satisfies this advisory.
 	AdvisoryFixedVersions string `json:"-"`
+	// CweIDs, AdvisoryTitle, and AdvisoryURL retain scanner advisory metadata
+	// (when provided) so dry-run plans and logs can surface behavioral change
+	// context for arbitrary packages without hardcoded package lists.
+	CweIDs        []string `json:"-"`
+	AdvisoryTitle string   `json:"-"`
+	AdvisoryURL   string   `json:"-"`
 }
 
 // TargetOutcomeStatus describes the observed outcome for a single language package target.

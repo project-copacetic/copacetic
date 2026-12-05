@@ -44,6 +44,7 @@ type patchArgs struct {
 	loader              string
 	pkgTypes            string
 	libraryPatchLevel   string
+	dryRun              bool
 	toolchainPatchLevel string
 	goVCSURL            string
 	progress            string
@@ -120,6 +121,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				Loader:              ua.loader,
 				PkgTypes:            ua.pkgTypes,
 				LibraryPatchLevel:   ua.libraryPatchLevel,
+				DryRun:              ua.dryRun,
 				ToolchainPatchLevel: ua.toolchainPatchLevel,
 				GoVCSURL:            ua.goVCSURL,
 				Progress:            progressui.DisplayMode(ua.progress),
@@ -233,6 +235,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 	flags.StringVar(&ua.compression, "compression", patch.DefaultLocalExportCompression,
 		"Layer compression for patched-platform local export (BuildKit values such as 'uncompressed', 'gzip', 'estargz', or 'zstd')")
 	flags.BoolVar(&ua.forceCompression, "force-compression", false, "Re-encode BuildKit-exported patched-platform layers to the selected compression on local export")
+	flags.BoolVar(&ua.dryRun, "dry-run", false, "Print the machine-readable JSON patch plan and exit without modifying or exporting the image")
 
 	// Experimental flags - only available when COPA_EXPERIMENTAL=1
 	if os.Getenv("COPA_EXPERIMENTAL") == "1" {

@@ -696,6 +696,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	type langAdvisory struct {
 		vulnID       string
 		fixedVersion string
+		cweIDs       []string
+		title        string
+		primaryURL   string
 	}
 	var langPackageFixedVersions map[string][]string
 	var langPackageInfo map[string]unversioned.UpdatePackage
@@ -763,6 +766,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 						langPackageAdvisories[key] = append(langPackageAdvisories[key], langAdvisory{
 							vulnID:       vuln.VulnerabilityID,
 							fixedVersion: vuln.FixedVersion,
+							cweIDs:       vuln.CweIDs,
+							title:        vuln.Title,
+							primaryURL:   vuln.PrimaryURL,
 						})
 					} else {
 						libSummary.Skipped++
@@ -807,6 +813,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 						langPackageAdvisories[key] = append(langPackageAdvisories[key], langAdvisory{
 							vulnID:       vuln.VulnerabilityID,
 							fixedVersion: vuln.FixedVersion,
+							cweIDs:       vuln.CweIDs,
+							title:        vuln.Title,
+							primaryURL:   vuln.PrimaryURL,
 						})
 					} else {
 						libSummary.Skipped++
@@ -864,6 +873,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 			// own fixed-version evidence so we never credit an advisory whose fix
 			// (e.g., 1.3.0) is not actually satisfied by optimalVersion (e.g., 1.2.4).
 			advisoriesByID := make(map[string]string)
+			cwesByID := make(map[string][]string)
+			titleByID := make(map[string]string)
+			urlByID := make(map[string]string)
 			var ids []string
 			for _, adv := range langPackageAdvisories[key] {
 				if adv.vulnID == "" {
@@ -875,6 +887,15 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				} else if existing != adv.fixedVersion {
 					advisoriesByID[adv.vulnID] = existing + ", " + adv.fixedVersion
 				}
+				if len(adv.cweIDs) > 0 {
+					cwesByID[adv.vulnID] = append(cwesByID[adv.vulnID], adv.cweIDs...)
+				}
+				if adv.title != "" && titleByID[adv.vulnID] == "" {
+					titleByID[adv.vulnID] = adv.title
+				}
+				if adv.primaryURL != "" && urlByID[adv.vulnID] == "" {
+					urlByID[adv.vulnID] = adv.primaryURL
+				}
 			}
 
 			if len(ids) > 0 {
@@ -884,6 +905,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 					clone := info
 					clone.VulnerabilityID = vid
 					clone.AdvisoryFixedVersions = advFixed
+					clone.CweIDs = cwesByID[vid]
+					clone.AdvisoryTitle = titleByID[vid]
+					clone.AdvisoryURL = urlByID[vid]
 					if optimalVersion != "" && AdvisorySatisfiedByVersion(advFixed, optimalVersion) {
 						clone.FixedVersion = optimalVersion
 						libSummary.Patched++
