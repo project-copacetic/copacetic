@@ -1027,6 +1027,43 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 
 	goBin := "/usr/local/go/bin/go"
 
+	var goModCfg *gitauth.GoModConfig
+	if rebuildCtx != nil {
+		goModCfg = rebuildCtx.GoModConfig
+	}
+	hasPrivateGoMods := goModCfg != nil && !goModCfg.Empty()
+
+	// Helper returning RunOptions for isolated module fetch steps (download, tidy,
+	// vendor). Never applied to compilation, discovery, or verification steps.
+	// Uses a dedicated fetch-only HOME (/run/copa-git-home) with the secret
+	// mounted directly at /run/copa-git-home/.netrc (and NETRC pointing there) so
+	// both Go's HTTP client and Git's libcurl transport honor the mounted .netrc
+	// without assuming /root/.netrc. Sets GOMODCACHE=/copa-gomodcache so cached
+	// private modules stay isolated in the builder stage.
+	const isolatedModCacheDir = "/copa-gomodcache"
+	const fetchHomeDir = "/run/copa-git-home"
+	const netrcMountPath = fetchHomeDir + "/.netrc"
+	fetchRunOpts := func(base ...llb.RunOption) []llb.RunOption {
+		opts := make([]llb.RunOption, 0, len(base)+8)
+		opts = append(opts, base...)
+		if hasPrivateGoMods {
+			opts = append(opts, llb.AddEnv("GOMODCACHE", isolatedModCacheDir))
+			envVars := goModCfg.EnvVars()
+			for _, k := range sortedKeys(envVars) {
+				opts = append(opts, llb.AddEnv(k, envVars[k]))
+			}
+			if goModCfg.HasNetrc() {
+				opts = append(opts,
+					llb.AddSecret(netrcMountPath, llb.SecretID(gitauth.GoModNetrcSecretID), llb.SecretFileOpt(0, 0, 0o400)),
+					llb.AddEnv("HOME", fetchHomeDir),
+					llb.AddEnv("NETRC", netrcMountPath),
+					llb.AddEnv("GIT_TERMINAL_PROMPT", "0"),
+				)
+			}
+		}
+		return opts
+	}
+
 	// Install git (needed for go mod download)
 	state = state.Run(
 		llb.Args([]string{"sh", "-c", "apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*"}),
@@ -1049,16 +1086,18 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 	}
 
 	// Download the resolved dependencies with retry (network can be flaky).
-	// Omit -x when cloning with private auth so build logs stay clean.
+	// Omit -x when private auth or private Go module config is active so logs stay clean.
 	downloadCmd := fmt.Sprintf("%s mod download -x", goBin)
-	if authenticatedClone {
+	if authenticatedClone || hasPrivateGoMods {
 		downloadCmd = fmt.Sprintf("%s mod download", goBin)
 	}
 	downloadScript := retryScript(downloadCmd, 3)
 	log.Debug("Running go mod download with retry...")
 	state = state.Run(
-		llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(downloadScript, "'", "'\"'\"'"))),
-		llb.WithProxy(utils.GetProxy()),
+		fetchRunOpts(
+			llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(downloadScript, "'", "'\"'\"'"))),
+			llb.WithProxy(utils.GetProxy()),
+		)...,
 	).Root()
 
 	// Run mod tidy to sync go.sum after dependency updates.
@@ -1071,8 +1110,10 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 	{
 		log.Debug("Running go mod tidy -e...")
 		state = state.Run(
-			llb.Shlexf("%s mod tidy -e", goBin),
-			llb.WithProxy(utils.GetProxy()),
+			fetchRunOpts(
+				llb.Shlexf("%s mod tidy -e", goBin),
+				llb.WithProxy(utils.GetProxy()),
+			)...,
 		).Root()
 	}
 
@@ -1094,8 +1135,10 @@ else
 fi
 `, goBin)
 		state = state.Run(
-			llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(vendorSyncScript, "'", "'\"'\"'"))),
-			llb.WithProxy(utils.GetProxy()),
+			fetchRunOpts(
+				llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(vendorSyncScript, "'", "'\"'\"'"))),
+				llb.WithProxy(utils.GetProxy()),
+			)...,
 		).Root()
 	}
 
@@ -1112,38 +1155,50 @@ fi
 		return llb.State{}, fmt.Errorf("unsafe build command: %w", err)
 	}
 
+	// Stage 2 isolation: when private Go module config is active, compile and
+	// verify with NO secret mounts, NO network access (NetModeNone), and
+	// GOPROXY=off against the pre-populated isolated module cache so untrusted
+	// discovery/build scripts can never access credentials or exfiltrate private
+	// module metadata, and post-build verification (`go version -m`) inherits the
+	// same cache (e.g. if a newer Go toolchain was downloaded into GOMODCACHE).
+	compileState := state
+	compileExtraOpts := []llb.RunOption{llb.WithProxy(utils.GetProxy())}
+	if hasPrivateGoMods {
+		compileState = compileState.
+			Network(llb.NetModeNone).
+			AddEnv("GOMODCACHE", isolatedModCacheDir).
+			AddEnv("GOPROXY", "off")
+		compileExtraOpts = nil
+	}
+
 	if sourceCloned {
 		binaryName := filepath.Base(outputPath)
 		log.Debugf("Using discovery+build script for %s (explicit pkg: %s)", binaryName, mainPkg)
 
 		// Write the build command prefix to a file so the discovery script can
 		// read it without shell escaping issues (ldflags often contain quotes).
-		state = state.File(
+		compileState = compileState.File(
 			llb.Mkfile("/tmp/copa_build_prefix", 0o644, []byte(buildPrefix)),
 		)
 
 		// Write OCI image labels to a file so the discovery script can inject
 		// version metadata via -ldflags -X when the original binary has no ldflags.
 		ociLabelsContent := formatOCILabelsForScript(imageLabels)
-		state = state.File(
+		compileState = compileState.File(
 			llb.Mkfile("/tmp/copa_oci_labels", 0o644, []byte(ociLabelsContent)),
 		)
 
-		state = state.File(
+		compileState = compileState.File(
 			llb.Mkfile("/tmp/copa_discover_build.sh", 0o755, []byte(discoverAndBuildScript)),
 		)
-		state = state.Run(
-			llb.Shlex(fmt.Sprintf("sh /tmp/copa_discover_build.sh %s %s %s", binaryName, outputPath, mainPkg)),
-			llb.WithProxy(utils.GetProxy()),
-		).Root()
+		runOpts := append([]llb.RunOption{llb.Shlex(fmt.Sprintf("sh /tmp/copa_discover_build.sh %s %s %s", binaryName, outputPath, mainPkg))}, compileExtraOpts...)
+		state = compileState.Run(runOpts...).Root()
 	} else {
 		// No source cloned (generated go.mod). Let the build fail if it can't find the package.
 		buildCmd := buildPrefix + " " + mainPkg
 		log.Debugf("Build command (no source): %s", buildCmd)
-		state = state.Run(
-			llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(buildCmd, "'", "'\"'\"'"))),
-			llb.WithProxy(utils.GetProxy()),
-		).Root()
+		runOpts := append([]llb.RunOption{llb.Shlex(fmt.Sprintf("sh -c '%s'", strings.ReplaceAll(buildCmd, "'", "'\"'\"'")))}, compileExtraOpts...)
+		state = compileState.Run(runOpts...).Root()
 	}
 
 	// Verify the rebuilt binary is a valid Go binary.

@@ -52,6 +52,7 @@ type golangManager struct {
 	goVCSURL            string
 	imageRef            string
 	gitAuth             *gitauth.Store
+	goModConfig         *gitauth.GoModConfig
 	goBinaryPaths       []string // binary paths from all gobinary updates (including stdlib)
 	goStdlibBinaryPaths []string // binary paths specifically from stdlib gobinary updates
 	goBinaryGoVersion   string   // Go version from stdlib entries (e.g., "1.26.0")
@@ -877,10 +878,10 @@ func (gm *golangManager) upgradePackages(
 	// go.mod/go.sum updates which is the standard approach for GoModules packages.
 	log.Debug("Attempting Go binary rebuild with updated dependencies")
 	rebuiltState, rebuildFailedPkgs, rebuildErr := gm.attemptBinaryRebuild(ctx, currentState, updates, stdlibFixedVersion)
-	hasExplicitGoSource := gm.goVCSURL != "" || (gm.gitAuth != nil && !gm.gitAuth.Empty())
+	hasExplicitGoSource := gm.goVCSURL != "" || (gm.gitAuth != nil && !gm.gitAuth.Empty()) || (gm.goModConfig != nil && !gm.goModConfig.Empty())
 	if rebuildErr == nil {
-		// When --git-auth or --go-vcs-url is configured, do not silently succeed on
-		// partial binary rebuild failures unless --ignore-errors is set.
+		// When --git-auth, --go-vcs-url, or private Go module settings are configured,
+		// do not silently succeed on partial binary rebuild failures unless --ignore-errors is set.
 		if hasExplicitGoSource && len(rebuildFailedPkgs) > 0 && !ignoreErrors {
 			return currentState, rebuildFailedPkgs, fmt.Errorf("partial Go binary rebuild failed for packages %v", rebuildFailedPkgs)
 		}
@@ -888,10 +889,11 @@ func (gm *golangManager) upgradePackages(
 		return rebuiltState, rebuildFailedPkgs, nil
 	}
 
-	// If the user explicitly configured --go-vcs-url or --git-auth, fail fast
-	// rather than silently falling back to go.mod-only updates. Ensure all
-	// affected packages are reported as failed so --ignore-errors never emits
-	// false VEX "fixed" entries for an unchanged image.
+	// If the user explicitly configured --go-vcs-url, --git-auth, or private Go
+	// module settings, fail fast rather than silently falling back to go.mod-only
+	// updates (which execute target-image sh/go and must never receive secrets).
+	// Ensure all affected packages are reported as failed so --ignore-errors
+	// never emits false VEX "fixed" entries for an unchanged image.
 	if hasExplicitGoSource {
 		if len(rebuildFailedPkgs) == 0 {
 			rebuildFailedPkgs = collectAffectedPackages(updates, stdlibFixedVersion != "")
@@ -1497,6 +1499,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 			GoVCSURL:         gm.goVCSURL,
 			ImageSourceLabel: imageSourceLabel,
 			GitAuth:          gm.gitAuth,
+			GoModConfig:      gm.goModConfig,
 		}
 
 		// Attempt to rebuild this binary and merge into current state

@@ -69,6 +69,19 @@ func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest
 	return managers
 }
 
+// SetGoModConfig attaches private Go module configuration to any Go language
+// manager in managers.
+func SetGoModConfig(managers []LangManager, cfg *gitauth.GoModConfig) {
+	if cfg == nil || cfg.Empty() {
+		return
+	}
+	for _, m := range managers {
+		if gm, ok := m.(*golangManager); ok {
+			gm.goModConfig = cfg
+		}
+	}
+}
+
 // getPackageTypes returns a set of unique package types found in the language updates.
 func getPackageTypes(langUpdates unversioned.LangUpdatePackages) map[string]bool {
 	packageTypes := make(map[string]bool)

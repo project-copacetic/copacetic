@@ -387,7 +387,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
-	if err := attachGitAuthSession(&buildConfig.SolveOpt, opts.GitAuth); err != nil {
+	if err := attachSecretSession(&buildConfig.SolveOpt, opts.GitAuth, opts.GoModConfig); err != nil {
 		return nil, err
 	}
 	if opts.OCISource != nil {
@@ -421,7 +421,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, opts.GitAuth, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, opts.GitAuth, opts.GoModConfig, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -1059,6 +1059,7 @@ func executePatchBuild(
 	toolchainPatchLevel string,
 	goVCSURL string,
 	gitAuth *gitauth.Store,
+	goModConfig *gitauth.GoModConfig,
 	chiselRelease string,
 	sourceImageName string,
 	baseImageLocator string,
@@ -1115,6 +1116,7 @@ func executePatchBuild(
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
 			GitAuth:              gitAuth,
+			GoModConfig:          goModConfig,
 			ChiselRelease:        chiselRelease,
 			OCISource:            source,
 		}

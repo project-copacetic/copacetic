@@ -1135,6 +1135,99 @@ func TestCloneSourceCodeWithGitAuth(t *testing.T) {
 	})
 }
 
+func TestBuildBinaryWithUpdatesIsolatesPrivateGoModuleDeps(t *testing.T) {
+	netrcPath := t.TempDir() + "/netrc"
+	require.NoError(t, os.WriteFile(netrcPath, []byte("machine github.com login x-access-token password tok\n"), 0o600))
+
+	goModCfg, err := gitauth.NewGoModConfig(
+		"github.com/myorg/*",
+		"https://proxy.corp.com/go,off",
+		"none",
+		"github.com/myorg/*",
+		netrcPath,
+	)
+	require.NoError(t, err)
+
+	rebuilder := NewRebuilder()
+	state, err := rebuilder.buildBinaryWithUpdates(
+		"golang:1",
+		&RebuildContext{
+			GoModConfig: goModCfg,
+		},
+		&BuildInfo{
+			BuildArgs: map[string]string{
+				"_sourceRepo":   "https://github.com/myorg/app",
+				"_sourceCommit": "d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d",
+			},
+			ModulePath: "github.com/myorg/app",
+			GoVersion:  "1.22",
+		},
+		map[string]string{"golang.org/x/net": "v0.25.0"},
+		nil,
+		"/app/bin",
+		nil,
+	)
+	require.NoError(t, err)
+
+	def, err := state.Marshal(context.Background())
+	require.NoError(t, err)
+
+	sawFetchWithSecret := false
+	sawCompileOfflineWithoutSecret := false
+	sawVerifyOfflineWithIsolatedCache := false
+
+	for _, dt := range def.Def {
+		var op pb.Op
+		require.NoError(t, op.UnmarshalVT(dt))
+		execOp := op.GetExec()
+		if execOp == nil {
+			continue
+		}
+		cmd := strings.Join(execOp.Meta.Args, " ")
+
+		hasNetrcSecret := false
+		for _, m := range execOp.Mounts {
+			if m.MountType == pb.MountType_SECRET && m.SecretOpt != nil && m.SecretOpt.ID == gitauth.GoModNetrcSecretID {
+				hasNetrcSecret = true
+				assert.Equal(t, "/run/copa-git-home/.netrc", m.Dest)
+			}
+		}
+
+		switch {
+		case strings.Contains(cmd, "mod download") || strings.Contains(cmd, "mod tidy") || strings.Contains(cmd, "mod vendor"):
+			sawFetchWithSecret = true
+			assert.True(t, hasNetrcSecret, "fetch step %q must mount netrc secret", cmd)
+			assert.Contains(t, execOp.Meta.Env, "HOME=/run/copa-git-home")
+			assert.Contains(t, execOp.Meta.Env, "NETRC=/run/copa-git-home/.netrc")
+			assert.NotContains(t, execOp.Meta.Env, "GIT_CONFIG_KEY_0=http.netrcFile")
+			assert.Contains(t, execOp.Meta.Env, "GOPRIVATE=github.com/myorg/*")
+			assert.Contains(t, execOp.Meta.Env, "GOPROXY=https://proxy.corp.com/go,off")
+			assert.Contains(t, execOp.Meta.Env, "GONOPROXY=none")
+			assert.Contains(t, execOp.Meta.Env, "GONOSUMDB=github.com/myorg/*")
+			assert.Contains(t, execOp.Meta.Env, "GOMODCACHE=/copa-gomodcache")
+			assert.NotContains(t, cmd, "mod download -x")
+		case strings.Contains(cmd, "copa_discover_build.sh"):
+			sawCompileOfflineWithoutSecret = true
+			assert.False(t, hasNetrcSecret, "compile/discovery step must NEVER mount netrc secret")
+			assert.Equal(t, pb.NetMode_NONE, execOp.Network, "compile/discovery step must run offline (NetModeNone)")
+			assert.Contains(t, execOp.Meta.Env, "GOPROXY=off")
+			assert.Contains(t, execOp.Meta.Env, "GOMODCACHE=/copa-gomodcache")
+		case strings.Contains(cmd, "copa_verify.sh"):
+			sawVerifyOfflineWithIsolatedCache = true
+			assert.False(t, hasNetrcSecret, "verify step must NEVER mount netrc secret")
+			assert.Equal(t, pb.NetMode_NONE, execOp.Network, "verify step must run offline (NetModeNone)")
+			assert.Contains(t, execOp.Meta.Env, "GOPROXY=off")
+			assert.Contains(t, execOp.Meta.Env, "GOMODCACHE=/copa-gomodcache")
+		default:
+			assert.False(t, hasNetrcSecret, "non-fetch step %q must not mount netrc secret", cmd)
+		}
+	}
+
+	assert.True(t, sawFetchWithSecret, "expected at least one isolated fetch step with netrc secret")
+	assert.True(t, sawCompileOfflineWithoutSecret, "expected offline compile step with NetModeNone and no secrets")
+	assert.True(t, sawVerifyOfflineWithIsolatedCache, "expected offline verify step inheriting GOMODCACHE and GOPROXY=off")
+}
+
 func TestLooksLikeSemverTag(t *testing.T) {
 	tests := []struct {
 		tag  string

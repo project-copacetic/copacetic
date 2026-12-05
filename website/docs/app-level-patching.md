@@ -484,7 +484,39 @@ Security notes:
 - Credentials are attached only to BuildKit's `llb.Git` checkout using opaque per-entry session secret IDs, with submodules disabled (`GitSkipSubmodules`), and are never mounted into compilation containers or exported image layers.
 - Scope prefixes control initial remote selection and credential binding (not a network redirect firewall); use read-only, repository-scoped tokens with a trusted BuildKit daemon and Git forge.
 - `--git-auth` is currently supported for single-image patching (including multi-platform and `--oci-dir`) and is rejected in bulk (`--config`) and Helm chart (`--chart`) modes.
-- Private Go module dependencies are not yet supported (Phase 1 only authenticates the application repository checkout). Because `go mod download` and `go mod tidy` run in module mode against the default Go proxy, do not use `--git-auth` on repositories with private module dependencies — even if vendored — as private module paths may be queried against the public Go proxy.
+
+##### Private Go Module Dependencies (`--go-private`, `--go-proxy`, `--go-netrc-file`)
+
+When a Go binary also depends on private Go modules (direct private Git repos or an internal Go module proxy such as Artifactory or Athens), pass the Go module flags alongside `--git-auth` (requires `COPA_EXPERIMENTAL=1`):
+
+```bash
+# Direct private Go modules via GitHub + .netrc
+copa patch \
+    -i ghcr.io/myorg/myapp:v1.2.3 \
+    -r scan.json \
+    -t v1.2.3-patched \
+    --pkg-types os,library \
+    --git-auth github.com/myorg/=token:env:GITHUB_TOKEN \
+    --go-private "github.com/myorg/*" \
+    --go-netrc-file ~/.netrc
+
+# Enterprise Go module proxy (set --go-noproxy=none so private modules go through --go-proxy)
+copa patch \
+    -i registry.corp.com/team/myapp:v1.2.3 \
+    -r scan.json \
+    -t v1.2.3-patched \
+    --pkg-types os,library \
+    --git-auth gitlab.corp.com/team/=header:env:GIT_AUTH_HEADER \
+    --go-proxy "https://proxy.corp.com/go,off" \
+    --go-noproxy none \
+    --go-nosumdb "gitlab.corp.com/team/*" \
+    --go-netrc-file ~/.netrc
+```
+
+Isolation guarantees:
+- `--go-netrc-file` is mounted as an opaque BuildKit secret at a dedicated fetch-only `HOME` (`/run/copa-git-home/.netrc` with `NETRC` set) **only** during module fetch steps (`go mod download`, `go mod tidy`, `go mod vendor`) inside the trusted Go tooling stage, so both Go's HTTP client and Git's libcurl transport honor it without assuming `/root/.netrc`.
+- Compilation and package discovery run in a separate offline step (`NetModeNone`, `GOPROXY=off`, no secret mounts) against an isolated builder-only `GOMODCACHE`, and only the compiled binary is copied into the target image.
+- Credentials are never mounted into target-image `sh`/`go` runs.
 
 ##### Recommended: Embed VCS Metadata
 

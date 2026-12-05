@@ -11,7 +11,6 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	buildkitclient "github.com/moby/buildkit/client"
-	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
@@ -146,7 +145,16 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		copied.GitAuth = store
 		opts = &copied
 	}
-	if opts.GitAuth != nil && !opts.GitAuth.Empty() {
+	if opts.GoModConfig == nil && (opts.GoPrivate != "" || opts.GoProxy != "" || opts.GoNoProxy != "" || opts.GoNoSumDB != "" || opts.GoNetrcFile != "") {
+		cfg, cfgErr := gitauth.NewGoModConfig(opts.GoPrivate, opts.GoProxy, opts.GoNoProxy, opts.GoNoSumDB, opts.GoNetrcFile)
+		if cfgErr != nil {
+			return cfgErr
+		}
+		copied := *opts
+		copied.GoModConfig = cfg
+		opts = &copied
+	}
+	if (opts.GitAuth != nil && !opts.GitAuth.Empty()) || (opts.GoModConfig != nil && opts.GoModConfig.HasNetrc()) {
 		if policy, policyErr := readSourcePolicy(); policyErr != nil {
 			return policyErr
 		} else if err := validateSourcePolicyForGitAuth(policy); err != nil {
@@ -633,13 +641,11 @@ func ociExportOptions(ctx context.Context, opts *types.Options, outputReference 
 		Atomic:       opts.OCISource != nil,
 		SourcePolicy: sourcePolicy,
 	}
-	if opts.GitAuth != nil && !opts.GitAuth.Empty() {
+	if attachable := gitauth.ComposeSecretProvider(opts.GitAuth, opts.GoModConfig); attachable != nil {
 		if err := validateSourcePolicyForGitAuth(sourcePolicy); err != nil {
 			return buildkit.OCILayoutExportOptions{}, err
 		}
-		if attachable := opts.GitAuth.Attachable(); attachable != nil {
-			exportOpts.ExtraSessionAttachables = []session.Attachable{attachable}
-		}
+		exportOpts.ExtraSessionAttachables = append(exportOpts.ExtraSessionAttachables, attachable)
 	}
 	return exportOpts.WithContext(ctx), nil
 }

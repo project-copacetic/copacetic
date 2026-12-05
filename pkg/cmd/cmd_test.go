@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -148,7 +149,7 @@ func TestGitAuthFlagValidationAndModeGuards(t *testing.T) {
 		t.Setenv("TEST_CMD_TOK", "tok")
 		cmd := NewPatchCmd()
 		cmd.SetArgs([]string{"--config", "bulk.yaml", "--git-auth", "github.com/org/=token:env:TEST_CMD_TOK"})
-		assert.ErrorContains(t, cmd.Execute(), "--git-auth and --go-vcs-url are not supported with --config")
+		assert.ErrorContains(t, cmd.Execute(), "are not supported with --config")
 	})
 
 	t.Run("rejected in chart mode", func(t *testing.T) {
@@ -163,7 +164,36 @@ func TestGitAuthFlagValidationAndModeGuards(t *testing.T) {
 			"--push",
 			"--git-auth", "github.com/org/=token:env:TEST_CMD_TOK",
 		})
-		assert.ErrorContains(t, cmd.Execute(), "--git-auth and --go-vcs-url are not supported with --chart")
+		assert.ErrorContains(t, cmd.Execute(), "are not supported with --chart")
+	})
+
+	t.Run("private Go module flags parse into options.GoModConfig", func(t *testing.T) {
+		t.Setenv("COPA_EXPERIMENTAL", "1")
+		netrcPath := t.TempDir() + "/netrc"
+		require.NoError(t, os.WriteFile(netrcPath, []byte("machine proxy.corp.com login svc password tok\n"), 0o600))
+
+		origPatchImage := patchImage
+		var captured *types.Options
+		patchImage = func(_ context.Context, opts *types.Options) error {
+			captured = opts
+			return nil
+		}
+		t.Cleanup(func() { patchImage = origPatchImage })
+
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{
+			"--image", "example.com/app:1.0",
+			"--go-private", "github.com/myorg/*",
+			"--go-proxy", "https://proxy.corp.com/go,off",
+			"--go-noproxy", "none",
+			"--go-nosumdb", "github.com/myorg/*",
+			"--go-netrc-file", netrcPath,
+		})
+		require.NoError(t, cmd.Execute())
+		require.NotNil(t, captured)
+		require.NotNil(t, captured.GoModConfig)
+		assert.True(t, captured.GoModConfig.HasNetrc())
+		assert.Equal(t, "github.com/myorg/*", captured.GoModConfig.GoPrivate)
 	})
 
 	t.Run("repeatable --git-auth parses into options.GitAuth", func(t *testing.T) {
