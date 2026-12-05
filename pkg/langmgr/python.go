@@ -987,6 +987,13 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
+	// Validate staged candidate wheel tags against the target image's libc ABI
+	// before copying into the target image (prevents copying e.g. manylinux_2_34
+	// wheels onto RHEL8 glibc 2.28, Debian bullseye 2.31, or Alpine musl).
+	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
+		return nil, nil, abiErr
+	}
+
 	// Remove old package dir and dist-info, then copy in the new files.
 	// sitePkgsDir and package names are passed as args — no shell interpolation.
 	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsDir, installPkgSpecs))).Root()
@@ -1085,6 +1092,65 @@ done`
 	).Root()
 	resultsDiff := llb.Diff(*state, resultsWritten)
 	return buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, outFile)
+}
+
+// detectTargetPythonABI probes the target image's libc family, version, and
+// machine arch (e.g. "glibc 2.31 x86_64" or "musl 1.2 aarch64"). Returns a
+// zero PythonTargetABI when probing fails (e.g. distroless without shell/ldd).
+func (pm *pythonManager) detectTargetPythonABI(ctx context.Context, targetState *llb.State) PythonTargetABI {
+	if pm.config == nil || pm.config.Client == nil || targetState == nil {
+		return PythonTargetABI{}
+	}
+	const abiFile = "/copa-target-abi"
+	const script = `arch=$(uname -m 2>/dev/null || true)
+if [ -f /lib/ld-musl-*.so.1 ] || ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+  ver=$(ldd --version 2>&1 | awk '/Version/{print $2; exit}' | cut -d. -f1,2)
+  printf 'musl %s %s\n' "${ver:-0.0}" "$arch" > ` + abiFile + `
+elif command -v ldd >/dev/null 2>&1; then
+  ver=$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1)
+  if [ -n "$ver" ]; then
+    printf 'glibc %s %s\n' "$ver" "$arch" > ` + abiFile + `
+  fi
+fi`
+	probed := targetState.Run(llb.Args([]string{"sh", "-c", script})).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probed, abiFile)
+	if err != nil {
+		return PythonTargetABI{}
+	}
+	return ParseTargetABIOutput(string(data))
+}
+
+// validateToolingStagedWheels inspects *.dist-info/WHEEL tags staged under
+// /copa-pkgs in toolingState and verifies every candidate wheel is compatible
+// with the target image's libc ABI before copying files into the target image.
+func (pm *pythonManager) validateToolingStagedWheels(ctx context.Context, targetState, toolingState *llb.State) error {
+	if pm.config == nil || pm.config.Client == nil || targetState == nil || toolingState == nil {
+		return nil
+	}
+	targetABI := pm.detectTargetPythonABI(ctx, targetState)
+	if targetABI.Libc == "" {
+		return nil
+	}
+	const tagsFile = "/copa-staged-wheel-tags"
+	const script = `: > ` + tagsFile + `
+for wheel in /copa-pkgs/*.dist-info/WHEEL; do
+  [ -f "$wheel" ] || continue
+  dir=$(dirname "$wheel")
+  pkg=$(awk -F': ' '/^Name:/{print $2; exit}' "$dir/METADATA" 2>/dev/null | tr -d '\r')
+  [ -z "$pkg" ] && pkg=$(basename "$dir")
+  awk -F': ' -v p="$pkg" '/^Tag:/{gsub(/\r/,"",$2); printf "%s\t%s\n", p, $2}' "$wheel" >> ` + tagsFile + `
+done`
+	inspected := toolingState.Run(llb.Args([]string{"sh", "-c", script})).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &inspected, tagsFile)
+	if err != nil {
+		return nil
+	}
+	for pkg, tags := range ParseStagedWheelTags(data) {
+		if err := ValidatePythonWheelTags(pkg, tags, targetABI); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // upgradeVenvPackages installs package upgrades in a specific virtual environment.
@@ -1238,6 +1304,10 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
+	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
+		return nil, nil, abiErr
+	}
+
 	// Clean old package directories then copy the new ones in. sitePkgsPath and package
 	// names are passed as positional args so neither is interpolated into the shell command.
 	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
@@ -1342,6 +1412,10 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 		llb.Shlex(toolingInstallCmd),
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
+
+	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
+		return nil, nil, abiErr
+	}
 
 	// Clean old versions of these packages in the detected site-packages path before copying new ones
 	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
