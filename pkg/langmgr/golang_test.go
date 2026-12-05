@@ -9,6 +9,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -2407,4 +2408,49 @@ require golang.org/x/net v0.23.0
 			}
 		})
 	}
+}
+
+func TestCollectFailurePackagesTracksReportPackagesIncludingStdlib(t *testing.T) {
+	failures := []rebuildFailure{
+		{
+			binaryPath:   "/usr/local/bin/app2",
+			reason:       "build execution failed",
+			affectedPkgs: []string{"golang.org/x/net", "stdlib"},
+		},
+		{
+			binaryPath:   "/usr/local/bin/app3",
+			reason:       "no source repo",
+			affectedPkgs: []string{"golang.org/x/net", "golang.org/x/crypto"},
+		},
+	}
+
+	got := collectFailurePackages(failures)
+	assert.Equal(t, []string{"golang.org/x/crypto", "golang.org/x/net", "stdlib"}, got)
+	assert.NotContains(t, got, "/usr/local/bin/app2")
+}
+
+func TestUpgradePackagesWithGitAuthFailsFastWithoutFallback(t *testing.T) {
+	t.Setenv("TEST_LANGMGR_GIT_TOK", "tok-1")
+	store, err := gitauth.ParseSpecs([]string{"github.com/orgA/=token:env:TEST_LANGMGR_GIT_TOK"})
+	require.NoError(t, err)
+
+	// Fake client returns no binaries so attemptBinaryRebuild fails; with gitAuth
+	// configured, upgradePackages must fail fast rather than falling back to go.mod.
+	reads := 0
+	client := &fakeGatewayClient{ref: &fakeGatewayReference{files: map[string][]byte{}, reads: &reads}}
+	gm := &golangManager{
+		config:   &buildkit.Config{Client: client},
+		gitAuth:  store,
+		imageRef: "ghcr.io/orgA/app:v1.0.0",
+	}
+	state := llb.Scratch()
+	updates := unversioned.LangUpdatePackages{
+		{Name: "golang.org/x/net", FixedVersion: "v0.25.0", Type: utils.GoBinary},
+	}
+
+	_, _, upgradeErr := gm.upgradePackages(t.Context(), &state, updates, false, "")
+	require.Error(t, upgradeErr)
+	assert.Contains(t, upgradeErr.Error(), "binary detection failed")
+	// Must fail immediately after the detector read without falling back to go.mod detection.
+	assert.Equal(t, 1, reads, "must not fall back to detectGo / go.mod updates when --git-auth is set")
 }

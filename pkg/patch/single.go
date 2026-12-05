@@ -25,6 +25,7 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/imageloader"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
@@ -420,7 +421,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, opts.GitAuth, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -1057,6 +1058,7 @@ func executePatchBuild(
 	exitOnEOL bool,
 	toolchainPatchLevel string,
 	goVCSURL string,
+	gitAuth *gitauth.Store,
 	chiselRelease string,
 	sourceImageName string,
 	baseImageLocator string,
@@ -1112,6 +1114,7 @@ func executePatchBuild(
 			ExitOnEOL:            exitOnEOL,
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
+			GitAuth:              gitAuth,
 			ChiselRelease:        chiselRelease,
 			OCISource:            source,
 		}

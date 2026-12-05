@@ -18,6 +18,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	copachisel "github.com/project-copacetic/copacetic/pkg/chisel"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/langmgr"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
@@ -64,6 +65,7 @@ type Options struct {
 	// Toolchain patch level (e.g., "patch", "minor", "major"; empty = disabled)
 	ToolchainPatchLevel string
 	GoVCSURL            string
+	GitAuth             *gitauth.Store
 
 	// EOL configuration
 	ExitOnEOL bool
@@ -202,7 +204,14 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// For normal Docker export, continue with solving but preserve states
 	// Handle Language Specific Updates
 	if updates != nil && len(updates.LangUpdates) > 0 {
-		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, opts.ImageName)
+		// Prefer the unpinned SourceImageName (which preserves the original tag
+		// for OCI-label + semver-tag Git ref discovery) when available; fall back
+		// to ImageName when SourceImageName is empty.
+		discoveryImageRef := opts.SourceImageName
+		if discoveryImageRef == "" {
+			discoveryImageRef = opts.ImageName
+		}
+		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, discoveryImageRef, opts.GitAuth)
 		var langErrPkgsFromAllManagers []string
 		var combinedLangError error
 

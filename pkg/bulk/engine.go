@@ -327,6 +327,9 @@ func chartHasFailedPatches(res *chartResolution, failedSources map[string]struct
 
 // PatchFromConfig orchestrates the bulk patching process based on a configuration file.
 func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options) error {
+	if opts != nil && (opts.GitAuth != nil || len(opts.GitAuthSpecs) > 0 || opts.GoVCSURL != "") {
+		return fmt.Errorf("--git-auth and --go-vcs-url are not supported in bulk patching mode")
+	}
 	yamlFile, err := os.ReadFile(configPath) // #nosec G304 - configPath is provided by user via CLI flag
 	if err != nil {
 		return fmt.Errorf("failed to read config file %s: %w", configPath, err)
