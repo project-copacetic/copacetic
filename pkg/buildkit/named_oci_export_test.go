@@ -149,9 +149,9 @@ func TestNamedOCIExportPublishesAtomically(t *testing.T) {
 // earlierLayoutFiles are what an existing --oci-dir holds before an export
 // into it: an earlier layout and a file of the user's.
 var earlierLayoutFiles = map[string]string{
-	"notes.txt":           "user file",
-	ispec.ImageLayoutFile: `{"imageLayoutVersion":"1.0.0"}`,
-	ispec.ImageIndexFile:  `{"earlier":"layout"}`,
+	"notes.txt":                               "user file",
+	ispec.ImageLayoutFile:                     `{"imageLayoutVersion":"1.0.0"}`,
+	ispec.ImageIndexFile:                      `{"earlier":"layout"}`,
 	"blobs/sha256/" + strings.Repeat("e", 64): "blob of the earlier layout",
 }
 
