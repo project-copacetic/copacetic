@@ -277,6 +277,18 @@ func (dnm *dotnetManager) InstallUpdates(
 	return updatedImageState, errPkgsReported, nil
 }
 
+// isDotnetSystemToolPath reports whether a *.deps.json path belongs to
+// pre-installed .NET SDK/runtime/PowerShell system tooling rather than a user
+// application. System SDK tools (e.g. MSBuild.deps.json, dotnet.deps.json)
+// have tightly coupled internal NuGet.* assemblies and must not be patched via
+// app-level DLL replacement.
+func isDotnetSystemToolPath(p string) bool {
+	return strings.HasPrefix(p, "/usr/share/") ||
+		strings.HasPrefix(p, "/usr/local/share/") ||
+		strings.HasPrefix(p, "/root/.nuget/") ||
+		strings.HasPrefix(p, "/tmp/")
+}
+
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
 	imageState *llb.State,
@@ -301,6 +313,12 @@ func (dnm *dotnetManager) upgradePackages(
 			key = u.PkgPath
 			if !strings.HasPrefix(key, "/") {
 				key = "/" + key
+			}
+			if isDotnetSystemToolPath(key) {
+				reason := fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
+				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
+				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+				continue
 			}
 		}
 		if _, seen := byDepsPath[key]; !seen {

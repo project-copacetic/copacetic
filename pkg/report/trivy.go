@@ -350,6 +350,12 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		return ""
 	}
 
+	// Prefer the least-disruptive upgrade rank (patch < minor < major) that
+	// fixes at least one advisory, then maximize advisory coverage within that
+	// rank, then pick the lowest version. This prevents a single major-only
+	// advisory (e.g., quic-go 0.37.4 -> 0.59.1 or tar 7.5.x -> 8.0.2) from
+	// overriding a compatible patch/minor fix (e.g., quic-go 0.37.7) when
+	// --library-patch-level=major is used.
 	bestIdx := -1
 	bestCoverage := -1
 	for i := range candidates {
@@ -364,9 +370,9 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 			continue
 		}
 		if bestIdx == -1 ||
-			coverage > bestCoverage ||
-			(coverage == bestCoverage && rc.rank < candidates[bestIdx].rank) ||
-			(coverage == bestCoverage && rc.rank == candidates[bestIdx].rank && compareVersionCandidates(&rc.cand, &candidates[bestIdx].cand) < 0) {
+			rc.rank < candidates[bestIdx].rank ||
+			(rc.rank == candidates[bestIdx].rank && coverage > bestCoverage) ||
+			(rc.rank == candidates[bestIdx].rank && coverage == bestCoverage && compareVersionCandidates(&rc.cand, &candidates[bestIdx].cand) < 0) {
 			bestIdx = i
 			bestCoverage = coverage
 		}
