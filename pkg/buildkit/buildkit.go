@@ -29,6 +29,7 @@ import (
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/session"
+	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/session/auth/authprovider"
 	sourcepolicy "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
@@ -94,7 +95,11 @@ type OCILayoutExportOptions struct {
 	// SourcePolicy is the policy applied to the patch solve. Export re-solves
 	// the patched states, so it must resolve their sources the same way.
 	SourcePolicy *sourcepolicy.Policy
-	state        *ociLayoutExportState
+	// ExtraSessionAttachables carries optional non-registry session attachables
+	// (such as a scoped Git secret provider) needed if the export solve must
+	// replay patched states after a cache miss.
+	ExtraSessionAttachables []session.Attachable
+	state                   *ociLayoutExportState
 }
 
 type ociLayoutExportState struct {
@@ -2351,6 +2356,11 @@ func createOCILayoutFromResultsAt(ctx context.Context, outputDir string, results
 func prepareExportSolveOpt(solveOpt *client.SolveOpt, exportOpts OCILayoutExportOptions) { //nolint:gocritic
 	addOCIStores(solveOpt, exportOpts)
 	solveOpt.SourcePolicy = exportOpts.SourcePolicy
+	for _, attachable := range exportOpts.ExtraSessionAttachables {
+		if attachable != nil {
+			solveOpt.Session = append(solveOpt.Session, attachable)
+		}
+	}
 }
 
 func addOCIStores(solveOpt *client.SolveOpt, exportOpts OCILayoutExportOptions) {
@@ -2637,23 +2647,29 @@ func addOCIExportMetadata(result *gwclient.Result, metadata platformExportMetada
 }
 
 // ensureAuthSession attaches the local Docker credentials to an OCI export solve when the
-// caller has not supplied a session of its own.
+// caller has not supplied a registry auth provider of its own.
 //
 // The patched states still reference the source image, so BuildKit resolves the
-// `docker-image://` source again while solving the export. With no auth session attached it
+// `docker-image://` source again while solving the export. With no registry auth attached it
 // does so anonymously, which succeeds for a public source but fails on a private registry
 // with "failed to authorize: failed to fetch anonymous token" — even though patching itself
 // has already succeeded using these same credentials, because the patch solve attaches them
-// (see pkg/patch.authenticatedSolveOpt).
+// (see pkg/patch.authenticatedSolveOpt). Non-auth session attachables (such as Git secret
+// providers) must not prevent Docker registry credentials from being attached.
 func ensureAuthSession(solveOpt *client.SolveOpt) {
-	if solveOpt == nil || len(solveOpt.Session) > 0 {
+	if solveOpt == nil {
 		return
+	}
+	for _, attachable := range solveOpt.Session {
+		if _, ok := attachable.(auth.AuthServer); ok {
+			return
+		}
 	}
 	dockerConfig := config.LoadDefaultConfigFile(os.Stderr)
 	authConfig := authprovider.DockerAuthProviderConfig{
 		AuthConfigProvider: authprovider.LoadAuthConfig(dockerConfig),
 	}
-	solveOpt.Session = []session.Attachable{authprovider.NewDockerAuthProvider(authConfig)}
+	solveOpt.Session = append(solveOpt.Session, authprovider.NewDockerAuthProvider(authConfig))
 }
 
 func solvePlatformOCI(

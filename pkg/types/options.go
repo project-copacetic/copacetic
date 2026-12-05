@@ -5,6 +5,7 @@ import (
 
 	"github.com/moby/buildkit/util/progress/progressui"
 
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 )
 
@@ -56,6 +57,8 @@ type Options struct {
 	// Toolchain patch level (e.g., Go stdlib upgrade)
 	ToolchainPatchLevel string
 	GoVCSURL            string
+	GitAuthSpecs        []string
+	GitAuth             *gitauth.Store
 
 	// Generate specific
 	OutputContext string
