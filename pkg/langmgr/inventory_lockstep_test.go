@@ -1,0 +1,143 @@
+package langmgr
+
+import (
+	"testing"
+
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/utils"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDiffPackageInventory_DetectsCollateralChangesAndDowngrades(t *testing.T) {
+	pyCmp := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
+
+	before := map[string]string{
+		"requests": "2.31.0",
+		"urllib3":  "2.0.7",
+		"certifi":  "2024.2.2",
+	}
+	after := map[string]string{
+		"requests": "2.31.1", // planned upgrade -> ok
+		"urllib3":  "2.0.6",  // downgrade -> violation
+		"idna":     "3.7",    // unexpected add -> violation
+		// certifi removed -> violation
+	}
+	allowed := map[string]bool{"requests": true}
+
+	violations := DiffPackageInventory(before, after, allowed, pyCmp, normalizePythonPackageName)
+	require.Len(t, violations, 3)
+
+	byName := map[string]InventoryViolation{}
+	for _, v := range violations {
+		byName[v.Name] = v
+	}
+	assert.Equal(t, ViolationUnexpectedRemove, byName["certifi"].Kind)
+	assert.Equal(t, ViolationUnexpectedAdd, byName["idna"].Kind)
+	assert.Equal(t, ViolationDowngrade, byName["urllib3"].Kind)
+	assert.ErrorContains(t, FormatInventoryViolations("python", violations), "downgraded urllib3")
+}
+
+func TestDiffPackageInventory_AllowsPlannedUpgradesCleanly(t *testing.T) {
+	goCmp := VersionComparer{isValidGoVersion, isLessThanGoVersion}
+	before := map[string]string{
+		"golang.org/x/net":  "v0.21.0",
+		"golang.org/x/text": "v0.14.0",
+	}
+	after := map[string]string{
+		"golang.org/x/net":  "v0.23.0",
+		"golang.org/x/text": "v0.14.0",
+	}
+	allowed := map[string]bool{"golang.org/x/net": true}
+
+	violations := DiffPackageInventory(before, after, allowed, goCmp, nil)
+	assert.Empty(t, violations)
+	assert.NoError(t, FormatInventoryViolations("go", violations))
+}
+
+func TestParseNativeInventories(t *testing.T) {
+	pipInv := ParsePipFreezeInventory([]byte("Requests==2.32.3\npython_dotenv==1.0.1\n# comment\n"))
+	assert.Equal(t, "2.32.3", pipInv["requests"])
+	assert.Equal(t, "1.0.1", pipInv["python-dotenv"])
+
+	goInv, err := ParseGoModInventory([]byte("module example.com/app\n\ngo 1.22\n\nrequire golang.org/x/net v0.23.0\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "v0.23.0", goInv["golang.org/x/net"])
+
+	dotnetJSON := `{
+		"runtimeTarget": {"name": ".NETCoreApp,Version=v8.0"},
+		"targets": {
+			".NETCoreApp,Version=v8.0": {
+				"System.IdentityModel.Tokens.Jwt/7.1.2": {},
+				"Microsoft.IdentityModel.Tokens/7.1.2": {},
+				"Newtonsoft.Json/13.0.3": {}
+			}
+		}
+	}`
+	dnInv, err := ParseDotnetDepsInventory([]byte(dotnetJSON))
+	require.NoError(t, err)
+	assert.Equal(t, "7.1.2", dnInv["System.IdentityModel.Tokens.Jwt"])
+	assert.Equal(t, "7.1.2", dnInv["Microsoft.IdentityModel.Tokens"])
+	assert.Equal(t, "13.0.3", dnInv["Newtonsoft.Json"])
+}
+
+func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
+	dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	installed := map[string]string{
+		"System.IdentityModel.Tokens.Jwt": "7.0.3",
+		"Microsoft.IdentityModel.Tokens":  "7.0.3",
+		"Microsoft.IdentityModel.Logging": "7.0.3",
+		"Microsoft.Extensions.Logging":    "8.0.0", // unrelated prefix — must NOT be touched
+	}
+	updates := unversioned.LangUpdatePackages{
+		{
+			Name:             "System.IdentityModel.Tokens.Jwt",
+			InstalledVersion: "7.0.3",
+			FixedVersion:     "7.1.2",
+			Type:             utils.DotNetPackages,
+			PkgPath:          "app/MyApp.deps.json",
+		},
+	}
+
+	res, err := ExpandLockstepFamilies(utils.DotNetPackages, updates, installed, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Logging", "Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+	assert.Len(t, res.ExpandedUpdates, 3)
+
+	// Conflicting target versions within the same family must be rejected.
+	conflict := unversioned.LangUpdatePackages{
+		{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.0.3", FixedVersion: "7.1.2", Type: utils.DotNetPackages},
+		{Name: "Microsoft.IdentityModel.Tokens", InstalledVersion: "7.0.3", FixedVersion: "7.4.0", Type: utils.DotNetPackages},
+	}
+	_, err = ExpandLockstepFamilies(utils.DotNetPackages, conflict, installed, nil, dnCmp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicting target versions")
+
+	// Refuses to downgrade a sibling already at a newer version.
+	newerSibling := map[string]string{
+		"System.IdentityModel.Tokens.Jwt": "7.0.3",
+		"Microsoft.IdentityModel.Tokens":  "7.4.0",
+	}
+	_, err = ExpandLockstepFamilies(utils.DotNetPackages, updates, newerSibling, nil, dnCmp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to downgrade sibling")
+
+	// Does NOT pull a sibling on a different major version line (e.g., ADAL 5.2.9 -> 7.1.2).
+	differentMajor := map[string]string{
+		"System.IdentityModel.Tokens.Jwt":                 "7.0.3",
+		"Microsoft.IdentityModel.Tokens":                  "7.0.3",
+		"Microsoft.IdentityModel.Clients.ActiveDirectory": "5.2.9",
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, updates, differentMajor, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+
+	// Respects excluded/skipped siblings (FixedVersion == "") and does not re-add them.
+	withExcluded := unversioned.LangUpdatePackages{
+		{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.0.3", FixedVersion: "7.1.2", Type: utils.DotNetPackages},
+		{Name: "Microsoft.IdentityModel.Logging", InstalledVersion: "7.0.3", FixedVersion: "", Type: utils.DotNetPackages},
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, withExcluded, installed, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+}

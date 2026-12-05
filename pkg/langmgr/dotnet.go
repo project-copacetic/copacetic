@@ -233,6 +233,7 @@ func (dnm *dotnetManager) InstallUpdates(
 		log.Warn("No .NET update packages were specified to apply.")
 		return imageState, []string{}, nil
 	}
+	ResolveHealthyTargetVersions(ctx, utils.DotNetPackages, updatesToAttempt, NewRegistryChecker())
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
 	// Perform the upgrade.
@@ -304,12 +305,21 @@ func (dnm *dotnetManager) upgradePackages(
 	// Partition updates by their reported *.deps.json path (empty PkgPath falls
 	// back to filesystem discovery) so multi-app images patch and verify each
 	// reported application independently rather than only head -1.
+	// A non-empty PkgPath that is NOT a *.deps.json (for example, a single-file
+	// or Native AOT executable) must NOT fall back to discovering another app's
+	// manifest; record it as skipped instead.
 	byDepsPath := make(map[string]unversioned.LangUpdatePackages)
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
 		key := ""
-		if strings.HasSuffix(u.PkgPath, ".deps.json") {
+		if u.PkgPath != "" {
+			if !strings.HasSuffix(u.PkgPath, ".deps.json") {
+				reason := fmt.Sprintf("reported .NET PkgPath %q is not a *.deps.json manifest (embedded/single-file/AOT artifacts cannot be patched in place; rebuild owner from source)", u.PkgPath)
+				log.Warnf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
+				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+				continue
+			}
 			key = u.PkgPath
 			if !strings.HasPrefix(key, "/") {
 				key = "/" + key
@@ -432,6 +442,27 @@ fi`
 	frameworkVersion := strings.TrimSpace(string(frameworkVersionBytes))
 	if frameworkVersion == "" {
 		frameworkVersion = "8.0"
+	}
+
+	// Read the original deps.json (when discovered) to expand curated lockstep
+	// families (e.g. Microsoft.IdentityModel.*) so sibling packages move in
+	// lockstep instead of causing runtime IDX10500 version-mismatch crashes.
+	if depsPathBytes, pathErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/deps_file_path"); pathErr == nil {
+		if origDepsPath := strings.TrimSpace(string(depsPathBytes)); origDepsPath != "" {
+			if origDepsBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, imageState, origDepsPath); readErr == nil {
+				if installedInv, parseErr := ParseDotnetDepsInventory(origDepsBytes); parseErr == nil {
+					dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, nil, dnCmp)
+					if lockErr != nil {
+						return nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
+					}
+					if len(lockstepPlan.AddedSiblings) > 0 {
+						log.Infof("Expanding .NET lockstep family siblings to maintain runtime alignment: %v", lockstepPlan.AddedSiblings)
+						updates = lockstepPlan.ExpandedUpdates
+					}
+				}
+			}
+		}
 	}
 
 	// Use the detected framework version to select the appropriate SDK image

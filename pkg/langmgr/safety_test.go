@@ -36,6 +36,21 @@ func TestNodePackageDirFromPkgPath(t *testing.T) {
 			want:    "",
 		},
 		{
+			name:    "vendored compiled subpath rejected (e.g. Next.js dist/compiled)",
+			pkgPath: "app/node_modules/next/dist/compiled/cookie/package.json",
+			want:    "",
+		},
+		{
+			name:    "scoped package vendored subpath rejected",
+			pkgPath: "app/node_modules/@scope/pkg/dist/vendor/foo/package.json",
+			want:    "",
+		},
+		{
+			name:    "bare scope directory without package name rejected",
+			pkgPath: "app/node_modules/@scope/package.json",
+			want:    "",
+		},
+		{
 			name:    "empty",
 			pkgPath: "",
 			want:    "",
