@@ -317,9 +317,9 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 		{"flag unset picks a patch from several candidates", row("requests", "2.31.1, 2.32.0", "CVE-1"), "", []string{"2.31.1"}},
 		{"explicit patch skips a minor-only fix", row("requests", "2.32.0", "CVE-1"), utils.PatchTypePatch, []string{""}},
 		{
-			"explicit patch groups rows of one package",
+			"explicit patch only credits advisories satisfied by selected patch version",
 			row("requests", "2.31.1", "CVE-1") + "," + row("requests", "2.32.0", "CVE-2"), utils.PatchTypePatch,
-			[]string{"2.31.1", "2.31.1"},
+			[]string{"2.31.1", ""},
 		},
 		{
 			"explicit minor groups rows of one package",
@@ -327,9 +327,14 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 			[]string{"2.33.0", "2.33.0"},
 		},
 		{
-			"explicit major groups rows of one package",
+			"explicit major prefers less disruptive 2.x patch over 3.0.0 when coverage ties",
 			row("requests", "2.31.1", "CVE-1") + "," + row("requests", "3.0.0", "CVE-2"), utils.PatchTypeMajor,
-			[]string{"3.0.0", "3.0.0"},
+			[]string{"2.31.1", ""},
+		},
+		{
+			"explicit major prefers less disruptive 2.x patch over 3.0.0 even when 3.0.0 also covers another CVE",
+			row("requests", "2.31.1, 3.0.0", "CVE-1") + "," + row("requests", "3.0.0", "CVE-2"), utils.PatchTypeMajor,
+			[]string{"2.31.1", ""},
 		},
 		{
 			"packages are not grouped together",
