@@ -289,8 +289,9 @@ func (rc *RegistryChecker) isBaked(publishedAt time.Time) bool {
 	if rc == nil || rc.MinPatchBakeAge <= 0 {
 		return true
 	}
+	// Unknown publish timestamps must never be treated as baked.
 	if publishedAt.IsZero() {
-		return true
+		return false
 	}
 	return rc.now().Sub(publishedAt) >= rc.MinPatchBakeAge
 }

@@ -558,8 +558,9 @@ func shellQuote(s string) string {
 // nodePackageDirFromPkgPath resolves the exact package directory from a Trivy
 // PkgPath (e.g. "app/node_modules/a/node_modules/minimatch/package.json" ->
 // "/app/node_modules/a/node_modules/minimatch"). Returns "" when pkgPath does
-// not point to a concrete, normalized package directory under node_modules
-// (rejecting path traversal segments that escape node_modules).
+// not point to an actual package root directly under node_modules (rejecting
+// path traversal segments and vendored/compiled subpaths such as
+// "node_modules/next/dist/compiled/cookie/package.json").
 func nodePackageDirFromPkgPath(pkgPath string) string {
 	if pkgPath == "" {
 		return ""
@@ -571,7 +572,26 @@ func nodePackageDirFromPkgPath(pkgPath string) string {
 	p = strings.TrimSuffix(p, "/package.json")
 	cleaned := filepath.Clean(p)
 	// Verify containment AFTER cleaning so "../" traversal cannot escape node_modules.
-	if !strings.Contains(cleaned, "/node_modules/") || strings.HasSuffix(cleaned, "/node_modules") {
+	const marker = "/node_modules/"
+	idx := strings.LastIndex(cleaned, marker)
+	if idx == -1 {
+		return ""
+	}
+	rel := cleaned[idx+len(marker):]
+	if rel == "" {
+		return ""
+	}
+	// A real npm package root directly under node_modules is either:
+	//   - unscoped: "<pkg>" (1 path segment)
+	//   - scoped:   "@scope/<pkg>" (2 path segments)
+	// Deeper subpaths (e.g. "next/dist/compiled/cookie") are bundled/vendored
+	// internals, not independently replaceable npm package roots.
+	parts := strings.Split(rel, "/")
+	if strings.HasPrefix(parts[0], "@") {
+		if len(parts) != 2 || parts[1] == "" {
+			return ""
+		}
+	} else if len(parts) != 1 {
 		return ""
 	}
 	return cleaned
