@@ -1390,12 +1390,28 @@ func (gm *golangManager) attemptBinaryRebuild(
 		// Check critical Go build settings on the rebuilt binary against the
 		// original binary's embedded buildinfo to catch CGO/tags/buildmode/arch
 		// drift before accepting the rebuilt binary.
+		// DefaultGODEBUG key drift is logged as a warning (newer Go toolchains
+		// legitimately retire legacy keys like panicnil=1 when rebuilding under
+		// --toolchain-patch-level), whereas structural build-flag mismatches
+		// (CGO_ENABLED, -tags, -buildmode, GOOS/GOARCH) remain hard failures.
 		if len(binaryInfo.BuildSettings) > 0 {
 			rebuiltBins, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, &newState, gm.config.Platform)
 			if detectErr == nil {
 				for _, rb := range rebuiltBins {
 					if rb != nil && rb.Path == binaryPath && len(rb.BuildSettings) > 0 {
-						if driftErr := FormatGoBuildSettingDrifts(binaryPath, DiffGoBuildSettings(binaryInfo.BuildSettings, rb.BuildSettings)); driftErr != nil {
+						allDrifts := DiffGoBuildSettings(binaryInfo.BuildSettings, rb.BuildSettings)
+						var hardDrifts, godebugDrifts []BuildSettingDrift
+						for _, d := range allDrifts {
+							if strings.HasPrefix(d.Key, "DefaultGODEBUG:") {
+								godebugDrifts = append(godebugDrifts, d)
+							} else {
+								hardDrifts = append(hardDrifts, d)
+							}
+						}
+						if len(godebugDrifts) > 0 {
+							log.Warnf("Rebuilt binary %s has DefaultGODEBUG behavioral changes (verify runtime behavior): %v", binaryPath, FormatGoBuildSettingDrifts(binaryPath, godebugDrifts))
+						}
+						if driftErr := FormatGoBuildSettingDrifts(binaryPath, hardDrifts); driftErr != nil {
 							log.Warnf("Rebuilt binary %s failed build-settings parity check (skipping): %v", binaryPath, driftErr)
 							rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: driftErr.Error()})
 							goto nextBinary
