@@ -672,16 +672,24 @@ if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
   exit 1
 fi
 
-# Guard against silently wiping package-owned compiled native addons (*.node).
-# Exclude nested node_modules so companion packages are not confused with this
-# package's own native bindings.
+# Guard against silently wiping or partially dropping package-owned compiled
+# native addons (*.node). Exclude nested node_modules so companion packages are
+# not confused with this package's own native bindings.
+ORIG_MODE=$(stat -c '%a' "$PKG_DIR" 2>/dev/null || stat -f '%OLp' "$PKG_DIR" 2>/dev/null || echo 755)
 STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
+chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
 tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
 OLD_NATIVE=$(find "$PKG_DIR" -path "$PKG_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$PKG_DIR/||" | sort)
 if [ -n "$OLD_NATIVE" ]; then
   NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
-  if [ -z "$NEW_NATIVE" ]; then
-    echo "ERROR: refusing tarball replacement for $PKG_NAME at $PKG_DIR: installed native addon(s) would be removed without a replacement binary in the tarball" >&2
+  MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    if ! printf '%s\n' "$NEW_NATIVE" | grep -Fxq "$rel"; then
+      printf '%s\n' "$rel"
+    fi
+  done)
+  if [ -n "$MISSING_NATIVE" ]; then
+    echo "ERROR: refusing tarball replacement for $PKG_NAME at $PKG_DIR: installed native addon(s) would be removed without a replacement binary in the tarball: $MISSING_NATIVE" >&2
     rm -rf "$STAGE_DIR" "$TARBALL_FILE"
     exit 1
   fi
@@ -778,13 +786,21 @@ while IFS= read -r dir; do
         continue
       fi
     fi
+    ORIG_MODE=$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%OLp' "$dir" 2>/dev/null || echo 755)
     STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
+    chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
     tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
     OLD_NATIVE=$(find "$dir" -path "$dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$dir/||" | sort)
     if [ -n "$OLD_NATIVE" ]; then
       NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
-      if [ -z "$NEW_NATIVE" ]; then
-        echo "ERROR: refusing tarball replacement for $PKG_NAME in $dir: installed native addon(s) would be removed without a replacement binary in the tarball" >&2
+      MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        if ! printf '%s\n' "$NEW_NATIVE" | grep -Fxq "$rel"; then
+          printf '%s\n' "$rel"
+        fi
+      done)
+      if [ -n "$MISSING_NATIVE" ]; then
+        echo "ERROR: refusing tarball replacement for $PKG_NAME in $dir: installed native addon(s) would be removed without a replacement binary in the tarball: $MISSING_NATIVE" >&2
         rm -rf "$STAGE_DIR" "$DIRS_FILE" "$TARBALL_FILE"
         exit 1
       fi

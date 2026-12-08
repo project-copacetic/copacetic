@@ -458,7 +458,7 @@ fi`
 					dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
 					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, nil, dnCmp)
 					if lockErr != nil {
-						return nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
+						return nil, nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
 					}
 					if len(lockstepPlan.AddedSiblings) > 0 {
 						log.Infof("Expanding .NET lockstep family siblings to maintain runtime alignment: %v", lockstepPlan.AddedSiblings)

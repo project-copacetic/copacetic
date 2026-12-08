@@ -155,6 +155,15 @@ func FormatInventoryViolations(ecosystem string, violations []InventoryViolation
 // ParsePipFreezeInventory parses `pip freeze --all` or synthesized dist-info
 // "Name==Version" lines into a normalized package->version map.
 func ParsePipFreezeInventory(data []byte) map[string]string {
+	inv, _ := ParsePipFreezeInventoryStrict(data)
+	return inv
+}
+
+// ParsePipFreezeInventoryStrict parses `pip freeze --all` or dist-info
+// "Name==Version" lines into a normalized package->version map, returning an
+// error on scanner failures or malformed lines (lines containing "==" with an
+// empty name or version).
+func ParsePipFreezeInventoryStrict(data []byte) (map[string]string, error) {
 	inv := make(map[string]string)
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	for scanner.Scan() {
@@ -165,12 +174,16 @@ func ParsePipFreezeInventory(data []byte) map[string]string {
 		if parts := strings.SplitN(line, "==", 2); len(parts) == 2 {
 			name := normalizePythonPackageName(strings.TrimSpace(parts[0]))
 			ver := strings.TrimSpace(parts[1])
-			if name != "" && ver != "" {
-				inv[name] = ver
+			if name == "" || ver == "" {
+				return nil, fmt.Errorf("malformed Python inventory entry %q", line)
 			}
+			inv[name] = ver
 		}
 	}
-	return inv
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed scanning Python inventory: %w", err)
+	}
+	return inv, nil
 }
 
 // normalizePythonPackageName applies PEP 503 normalization (lowercase, runs of

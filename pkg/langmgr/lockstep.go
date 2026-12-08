@@ -125,31 +125,37 @@ func ExpandLockstepFamilies(
 	var addedSiblings []string
 	addedSet := make(map[string]bool)
 
-	// 1. Curated loose-metadata lockstep families.
+	// 1. Curated loose-metadata lockstep families (tracked per major line so
+	// unrelated major lines in the same prefix family do not conflict).
 	for i := range curatedLockstepFamilies {
 		fam := &curatedLockstepFamilies[i]
 		if fam.pkgType != pkgType {
 			continue
 		}
-		var familyTarget string
-		var familySource unversioned.UpdatePackage
+		type majorTarget struct {
+			version string
+			source  unversioned.UpdatePackage
+		}
+		targetsByMajor := make(map[string]majorTarget)
+		var majorLines []string
 		for j := range updates {
 			u := &updates[j]
 			if u.FixedVersion == "" || !fam.matches(pkgType, u.Name) {
 				continue
 			}
-			if familyTarget == "" {
-				familyTarget = u.FixedVersion
-				familySource = *u
-			} else if familyTarget != u.FixedVersion {
-				return nil, fmt.Errorf("lockstep family %s has conflicting target versions: %s wants %s, %s wants %s",
-					fam.id, familySource.Name, familyTarget, u.Name, u.FixedVersion)
+			majorLine := versionMajorLine(u.FixedVersion)
+			if existing, ok := targetsByMajor[majorLine]; !ok {
+				targetsByMajor[majorLine] = majorTarget{version: u.FixedVersion, source: *u}
+				majorLines = append(majorLines, majorLine)
+			} else if existing.version != u.FixedVersion {
+				return nil, fmt.Errorf("lockstep family %s (major %s) has conflicting target versions: %s wants %s, %s wants %s",
+					fam.id, majorLine, existing.source.Name, existing.version, u.Name, u.FixedVersion)
 			}
 		}
-		if familyTarget == "" {
+		if len(majorLines) == 0 {
 			continue
 		}
-		targetMajor := versionMajorLine(familyTarget)
+		sort.Strings(majorLines)
 
 		// Find all installed siblings in this family on the same major version
 		// line and align them.
@@ -159,48 +165,54 @@ func ExpandLockstepFamilies(
 		}
 		sort.Strings(instNames)
 
-		for _, sibName := range instNames {
-			if !fam.matches(pkgType, sibName) {
-				continue
-			}
-			if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
-				continue
-			}
-			if skippedNames[strings.ToLower(sibName)] {
-				// Respect explicit exclusions / patch-level skips: never re-add
-				// a sibling that was intentionally excluded from patching.
-				continue
-			}
-			sibInstalled := installed[sibName]
-			if sibInstalled == familyTarget {
-				continue
-			}
-			if targetMajor != "" && versionMajorLine(sibInstalled) != targetMajor {
-				// Sibling is on a different major version line (e.g.
-				// Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9 vs
-				// Microsoft.IdentityModel.Tokens 7.1.3): do not pull it across
-				// major versions.
-				continue
-			}
-			if cmp.IsValid != nil && cmp.LessThan != nil &&
-				cmp.IsValid(sibInstalled) && cmp.IsValid(familyTarget) &&
-				cmp.LessThan(familyTarget, sibInstalled) {
-				return nil, fmt.Errorf("lockstep family %s: refusing to downgrade sibling %s from %s to %s",
-					fam.id, sibName, sibInstalled, familyTarget)
-			}
-			sibUpdate := unversioned.UpdatePackage{
-				Name:             sibName,
-				InstalledVersion: sibInstalled,
-				FixedVersion:     familyTarget,
-				Type:             pkgType,
-				Class:            utils.LangPackages,
-				PkgPath:          familySource.PkgPath,
-			}
-			expanded = append(expanded, sibUpdate)
-			plannedByName[sibName] = sibUpdate
-			if !addedSet[sibName] {
-				addedSet[sibName] = true
-				addedSiblings = append(addedSiblings, sibName)
+		for _, targetMajor := range majorLines {
+			mt := targetsByMajor[targetMajor]
+			familyTarget := mt.version
+			familySource := mt.source
+
+			for _, sibName := range instNames {
+				if !fam.matches(pkgType, sibName) {
+					continue
+				}
+				if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
+					continue
+				}
+				if skippedNames[strings.ToLower(sibName)] {
+					// Respect explicit exclusions / patch-level skips: never re-add
+					// a sibling that was intentionally excluded from patching.
+					continue
+				}
+				sibInstalled := installed[sibName]
+				if sibInstalled == familyTarget {
+					continue
+				}
+				if targetMajor != "" && versionMajorLine(sibInstalled) != targetMajor {
+					// Sibling is on a different major version line (e.g.
+					// Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9 vs
+					// Microsoft.IdentityModel.Tokens 7.1.3): do not pull it across
+					// major versions.
+					continue
+				}
+				if cmp.IsValid != nil && cmp.LessThan != nil &&
+					cmp.IsValid(sibInstalled) && cmp.IsValid(familyTarget) &&
+					cmp.LessThan(familyTarget, sibInstalled) {
+					return nil, fmt.Errorf("lockstep family %s: refusing to downgrade sibling %s from %s to %s",
+						fam.id, sibName, sibInstalled, familyTarget)
+				}
+				sibUpdate := unversioned.UpdatePackage{
+					Name:             sibName,
+					InstalledVersion: sibInstalled,
+					FixedVersion:     familyTarget,
+					Type:             pkgType,
+					Class:            utils.LangPackages,
+					PkgPath:          familySource.PkgPath,
+				}
+				expanded = append(expanded, sibUpdate)
+				plannedByName[sibName] = sibUpdate
+				if !addedSet[sibName] {
+					addedSet[sibName] = true
+					addedSiblings = append(addedSiblings, sibName)
+				}
 			}
 		}
 	}

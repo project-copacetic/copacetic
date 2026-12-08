@@ -112,8 +112,8 @@ RUN mkdir -p /app/node_modules/minimist/node_modules/pinned-child \
 		checkOut, checkErr := exec.Command("docker", "run", "--rm", patchedTag, "node", "-e", checkScript).CombinedOutput()
 		require.NoError(t, checkErr, "container check failed:\n%s", string(checkOut))
 		got := strings.TrimSpace(string(checkOut))
-		assert.True(t, strings.HasPrefix(got, "1.2.") && strings.HasSuffix(got, "|0.1.0"),
-			"expected minimist 1.2.x and preserved nested pinned-child 0.1.0, got %q", got)
+		assert.True(t, strings.HasPrefix(got, "1.2.") && !strings.HasPrefix(got, "1.2.5|") && strings.HasSuffix(got, "|0.1.0"),
+			"expected minimist upgraded beyond 1.2.5 within 1.2.x and preserved nested pinned-child 0.1.0, got %q", got)
 	})
 
 	// Case 2: Vendored subpath (next/dist/compiled/cookie) is rejected by strict root-path guard.

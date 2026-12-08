@@ -140,4 +140,13 @@ func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
 	res, err = ExpandLockstepFamilies(utils.DotNetPackages, withExcluded, installed, nil, dnCmp)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+
+	// Separate major lines updated together in the same prefix family must not conflict.
+	multiMajorUpdates := unversioned.LangUpdatePackages{
+		{Name: "Microsoft.IdentityModel.Clients.ActiveDirectory", InstalledVersion: "5.2.8", FixedVersion: "5.2.9", Type: utils.DotNetPackages},
+		{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.0.3", FixedVersion: "7.1.2", Type: utils.DotNetPackages},
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, multiMajorUpdates, differentMajor, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
 }

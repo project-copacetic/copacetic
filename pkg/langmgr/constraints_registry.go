@@ -144,7 +144,12 @@ func pythonVersionSatisfiesSpec(targetVer, specStr string) bool {
 			}
 		case strings.HasPrefix(c, "!="):
 			bound := strings.TrimSpace(c[2:])
-			if isValidPythonVersion(bound) && !isLessThanPythonVersion(targetVer, bound) && !isLessThanPythonVersion(bound, targetVer) {
+			if strings.HasSuffix(bound, ".*") {
+				prefix := strings.TrimSuffix(bound, ".*")
+				if targetVer == prefix || strings.HasPrefix(targetVer, prefix+".") {
+					return false
+				}
+			} else if isValidPythonVersion(bound) && !isLessThanPythonVersion(targetVer, bound) && !isLessThanPythonVersion(bound, targetVer) {
 				return false
 			}
 		case strings.HasPrefix(c, ">"):

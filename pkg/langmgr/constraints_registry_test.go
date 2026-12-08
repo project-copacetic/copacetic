@@ -39,6 +39,13 @@ func TestCheckPythonRequiresDistConstraints(t *testing.T) {
 	assert.Equal(t, "requests", violations[0].Dependent)
 	assert.Equal(t, "urllib3", violations[0].Dependency)
 	assert.ErrorContains(t, FormatConstraintViolations("python", violations), "requests requires urllib3 <1.27,>=1.21.1 (planned 2.0.7)")
+
+	// PEP 440 wildcard exclusion !=1.2.* rejects 1.2.4 but allows 1.3.0.
+	wildcardReqs := map[string][]string{
+		"app": {"foo (!=1.2.*,>=1.0.0)"},
+	}
+	assert.Len(t, CheckPythonRequiresDistConstraints(wildcardReqs, map[string]string{"foo": "1.2.4"}), 1)
+	assert.Empty(t, CheckPythonRequiresDistConstraints(wildcardReqs, map[string]string{"foo": "1.3.0"}))
 }
 
 func TestCheckNodeDependencyConstraints(t *testing.T) {

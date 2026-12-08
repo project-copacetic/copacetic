@@ -137,16 +137,6 @@ const staleSitePackagesCleanupScript = `sp="$1"; shift; ` +
 // wheels write "python_dotenv-1.0.1.dist-info" and "jaraco.context-5.3.0.dist-info",
 // older installs keep the original case, and Trivy reports "python-dotenv".
 // The glob ignores case and treats any run of "-", "_" and "." as one separator,
-var pep503SeparatorRe = regexp.MustCompile(`[-_.]+`)
-
-// normalizePythonPackageName applies PEP 503 name normalization (lowercase,
-// collapsing runs of '-', '_', and '.' into a single '-') so METADATA names
-// like "PyYAML" or "typing_extensions" match scanner report names like "pyyaml"
-// or "typing-extensions".
-func normalizePythonPackageName(name string) string {
-	return pep503SeparatorRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
-}
-
 // distInfoNameGlob builds a shell glob matching PEP 503 equivalent distribution
 // names (case-insensitive, treating runs of '-', '_', and '.' as interchangeable)
 // following the PEP 503 normalization rules.
@@ -1008,7 +998,10 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	if beforeErr != nil {
 		return nil, nil, fmt.Errorf("failed to capture pre-update Python inventory in %s: %w", sitePkgsDir, beforeErr)
 	}
-	beforeInv := ParsePipFreezeInventory(beforeBytes)
+	beforeInv, parseBeforeErr := ParsePipFreezeInventoryStrict(beforeBytes)
+	if parseBeforeErr != nil {
+		return nil, nil, fmt.Errorf("failed to parse pre-update Python inventory in %s: %w", sitePkgsDir, parseBeforeErr)
+	}
 
 	// Read back actual installed Name==Version metadata from the target
 	// site-packages directory in the merged image instead of synthesizing
@@ -1024,7 +1017,10 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 				allowed[name] = true
 			}
 		}
-		afterInv := ParsePipFreezeInventory(resultsBytes)
+		afterInv, parseAfterErr := ParsePipFreezeInventoryStrict(resultsBytes)
+		if parseAfterErr != nil {
+			return nil, nil, fmt.Errorf("failed to parse post-update Python inventory in %s: %w", sitePkgsDir, parseAfterErr)
+		}
 		pyCmp := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
 		if invErr := FormatInventoryViolations("python", DiffPackageInventory(beforeInv, afterInv, allowed, pyCmp, normalizePythonPackageName)); invErr != nil {
 			return nil, nil, invErr
@@ -1143,7 +1139,7 @@ done`
 	inspected := toolingState.Run(llb.Args([]string{"sh", "-c", script})).Root()
 	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &inspected, tagsFile)
 	if err != nil {
-		return nil
+		return fmt.Errorf("failed to inspect staged Python wheel tags for target ABI %s: %w", targetABI.Libc, err)
 	}
 	for pkg, tags := range ParseStagedWheelTags(data) {
 		if err := ValidatePythonWheelTags(pkg, tags, targetABI); err != nil {
