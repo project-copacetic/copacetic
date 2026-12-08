@@ -80,6 +80,13 @@ var knownIntroducedCVEs = map[string]string{
 	// TODO: file tracking issue and reference it here; remove this entry
 	// once copa avoids installing fixed versions with known advisories.
 	"CVE-2026-17495": "moment 2.29.4 (report's fixed version) is affected; fix exists in 2.31.0",
+	// minimatch 11.0.8 is the highest fixed version Trivy reports for
+	// minimatch 9.0.5 (CVE-2026-140006), but 11.0.8 is itself affected by
+	// CVE-2026-141514, fixed upstream in 11.0.10. Trivy does not report
+	// CVE-2026-141514 against 9.0.5.
+	// TODO(#1753): remove this entry once copa avoids installing fixed
+	// versions with known advisories.
+	"CVE-2026-141514": "minimatch 11.0.8 (report's fixed version) is affected; fix exists in 11.0.10",
 }
 
 // assertNoNewVulnerabilities verifies that every CVE present after
