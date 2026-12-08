@@ -12,6 +12,7 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/bulk"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -46,6 +47,7 @@ type patchArgs struct {
 	libraryPatchLevel   string
 	toolchainPatchLevel string
 	goVCSURL            string
+	gitAuth             []string
 	progress            string
 	inputOCILayout      string
 	ociDir              string
@@ -122,6 +124,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				LibraryPatchLevel:   ua.libraryPatchLevel,
 				ToolchainPatchLevel: ua.toolchainPatchLevel,
 				GoVCSURL:            ua.goVCSURL,
+				GitAuthSpecs:        ua.gitAuth,
 				Progress:            progressui.DisplayMode(ua.progress),
 				InputOCILayout:      ua.inputOCILayout,
 				OCIDir:              ua.ociDir,
@@ -177,6 +180,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				if cmd.Flags().Changed("chisel-release") {
 					return errors.New("--chisel-release cannot be used with --config")
 				}
+				if len(ua.gitAuth) > 0 || ua.goVCSURL != "" {
+					return errors.New("--git-auth and --go-vcs-url are not supported with --config (bulk mode)")
+				}
 
 				log.Info("Starting in bulk image patching mode...")
 
@@ -184,6 +190,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			}
 
 			if hasChart {
+				if len(ua.gitAuth) > 0 || ua.goVCSURL != "" {
+					return errors.New("--git-auth and --go-vcs-url are not supported with --chart")
+				}
 				if ua.chartVersion == "" || ua.chartRepo == "" {
 					return errors.New("--chart requires --chart-version and --chart-repo")
 				}
@@ -195,6 +204,14 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			}
 
 			log.Info("Starting in single image patching mode...")
+			if len(ua.gitAuth) > 0 {
+				store, err := gitauth.ParseSpecs(ua.gitAuth)
+				if err != nil {
+					return err
+				}
+				opts.GitAuth = store
+			}
+
 			return patchImage(ctx, opts)
 		},
 	}
@@ -253,7 +270,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				"Currently supported for Go only. Requires 'library' in --pkg-types")
 		flags.Lookup("toolchain-patch-level").NoOptDefVal = utils.PatchTypePatch
 		flags.StringVar(&ua.goVCSURL, "go-vcs-url", "",
-			"[EXPERIMENTAL] Override Go source repository and ref for binary rebuilds. Format: 'https://github.com/org/repo@ref'")
+			"[EXPERIMENTAL] Override Go source repository and ref for binary rebuilds. Format: 'https://host/org/repo@ref'")
+		flags.StringArrayVar(&ua.gitAuth, "git-auth", nil,
+			"[EXPERIMENTAL] Scoped HTTPS Git authentication for private repositories (repeatable). Format: '<host[:port]/org/[repo]>=<token|header>:<env|file>:<source>'")
 	} else {
 		// Set default values when experimental flags are not enabled
 		ua.pkgTypes = utils.PkgTypeOS

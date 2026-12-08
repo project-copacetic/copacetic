@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/go-multierror"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -29,11 +30,16 @@ type LangManager interface {
 
 // GetLanguageManagers returns a list of language managers that have relevant packages to process.
 // Uses a switch-based approach to determine which managers to include based on package types.
-func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest *unversioned.UpdateManifest, toolchainPatchLevel, goVCSURL, imageRef string) []LangManager {
+func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest *unversioned.UpdateManifest, toolchainPatchLevel, goVCSURL, imageRef string, gitAuth ...*gitauth.Store) []LangManager {
 	var managers []LangManager
 
 	if manifest == nil || len(manifest.LangUpdates) == 0 {
 		return managers
+	}
+
+	var authStore *gitauth.Store
+	if len(gitAuth) > 0 {
+		authStore = gitAuth[0]
 	}
 
 	// Determine which package types are present
@@ -50,7 +56,7 @@ func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest
 			managers = append(managers, &nodejsManager{config: config, workingFolder: workingFolder})
 		case utils.GoModules, utils.GoBinary:
 			if !goAdded {
-				managers = append(managers, &golangManager{config: config, workingFolder: workingFolder, toolchainPatchLevel: toolchainPatchLevel, goVCSURL: goVCSURL, imageRef: imageRef})
+				managers = append(managers, &golangManager{config: config, workingFolder: workingFolder, toolchainPatchLevel: toolchainPatchLevel, goVCSURL: goVCSURL, imageRef: imageRef, gitAuth: authStore})
 				goAdded = true
 			}
 		case utils.DotNetPackages:

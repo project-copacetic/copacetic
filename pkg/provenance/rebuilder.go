@@ -2,6 +2,7 @@ package provenance
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/moby/buildkit/client/llb"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
 )
@@ -641,10 +643,28 @@ func stripGoMajorVersionSuffix(subpath string) string {
 	return subpath
 }
 
-// validateRepoURL checks that a repository URL is from a trusted host.
-// Only repositories from known hosts are allowed to prevent supply chain attacks
-// via crafted binary metadata pointing to malicious repositories.
+// validateRepoURL checks that a repository URL is from a trusted host (default
+// github.com only) and contains no embedded credentials, queries, or fragments.
 func validateRepoURL(repoURL string) error {
+	return validateRepoURLWithPolicy(repoURL, nil, false)
+}
+
+// validateRepoURLWithPolicy validates repoURL against the default trusted-host
+// allowlist (github.com) and any explicit --git-auth rules. When explicitOverride
+// is true (user-supplied --go-vcs-url), any strict HTTPS URL without embedded
+// credentials, query strings, or fragments is allowed.
+func validateRepoURLWithPolicy(repoURL string, authStore *gitauth.Store, explicitOverride bool) error {
+	if err := validateStrictHTTPSRepoURL(repoURL); err != nil {
+		return err
+	}
+	if explicitOverride {
+		return nil
+	}
+	if authStore != nil {
+		if _, matched := authStore.Match(repoURL); matched {
+			return nil
+		}
+	}
 	trustedPrefixes := []string{
 		"https://github.com/",
 	}
@@ -653,7 +673,40 @@ func validateRepoURL(repoURL string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("repository URL %q is not from a trusted host (only github.com is supported)", repoURL)
+	return fmt.Errorf("repository URL %q is not from a trusted host (only github.com or an explicit --git-auth scope is supported)", repoURL)
+}
+
+// validateStrictHTTPSRepoURL ensures repoURL is an https:// URL with a non-empty
+// host and path and without embedded credentials, query strings, fragments, or
+// control characters. Errors never echo embedded credentials.
+func validateStrictHTTPSRepoURL(repoURL string) error {
+	if repoURL == "" {
+		return fmt.Errorf("repository URL cannot be empty")
+	}
+	for i := 0; i < len(repoURL); i++ {
+		if repoURL[i] <= 0x20 || repoURL[i] == 0x7f {
+			return fmt.Errorf("repository URL contains disallowed whitespace or control characters")
+		}
+	}
+	if strings.ContainsAny(repoURL, "?#") {
+		return fmt.Errorf("repository URL must not contain query strings or fragments")
+	}
+	if !strings.HasPrefix(repoURL, "https://") {
+		return fmt.Errorf("repository URL must use https://")
+	}
+	rest := strings.TrimPrefix(repoURL, "https://")
+	slashIdx := strings.Index(rest, "/")
+	if slashIdx <= 0 || slashIdx == len(rest)-1 {
+		return fmt.Errorf("repository URL must include host and repository path")
+	}
+	if strings.Contains(rest[:slashIdx], "@") {
+		return fmt.Errorf("repository URL must not contain embedded credentials; use --git-auth instead")
+	}
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid repository URL")
+	}
+	return nil
 }
 
 // validateCommitHash checks that a commit hash contains only valid hex characters
@@ -706,16 +759,20 @@ func looksLikeSemverTag(tag string) bool {
 }
 
 func parseGoVCSURL(goVCSURL string) (string, string, error) {
+	return parseGoVCSURLWithPolicy(goVCSURL, nil)
+}
+
+func parseGoVCSURLWithPolicy(goVCSURL string, authStore *gitauth.Store) (string, string, error) {
 	if goVCSURL == "" {
 		return "", "", fmt.Errorf("go-vcs-url is empty")
 	}
 	i := strings.LastIndex(goVCSURL, "@")
 	if i <= 0 || i >= len(goVCSURL)-1 {
-		return "", "", fmt.Errorf("invalid go-vcs-url format, expected repo@ref")
+		return "", "", fmt.Errorf("invalid go-vcs-url format, expected https://host/org/repo@ref")
 	}
 	repoURL := goVCSURL[:i]
 	ref := goVCSURL[i+1:]
-	if err := validateRepoURL(repoURL); err != nil {
+	if err := validateRepoURLWithPolicy(repoURL, authStore, true); err != nil {
 		return "", "", err
 	}
 	if err := validateShellSafeStrict(ref, "go-vcs-url ref"); err != nil {
@@ -724,20 +781,36 @@ func parseGoVCSURL(goVCSURL string) (string, string, error) {
 	return repoURL, ref, nil
 }
 
+// ParseGoVCSURL validates a user-supplied --go-vcs-url value in a single pass
+// without echoing embedded credentials. It returns the canonical HTTPS clone URL
+// and ref.
+func ParseGoVCSURL(goVCSURL string, authStore *gitauth.Store) (string, string, error) {
+	return parseGoVCSURLWithPolicy(goVCSURL, authStore)
+}
+
 // cloneSourceCode clones the source repository using BuildKit Git LLB.
-func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildContext) (llb.State, string, error) {
+// It returns the cloned LLB state, module subpath (if any), whether private
+// credentials were attached, and any error.
+func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildContext) (llb.State, string, bool, error) {
 	repoURL := buildInfo.BuildArgs["_sourceRepo"]
 	commit := buildInfo.BuildArgs["_sourceCommit"]
 	subpath := ""
 	ref := ""
+	explicitOverride := false
+
+	var authStore *gitauth.Store
+	if rebuildCtx != nil {
+		authStore = rebuildCtx.GitAuth
+	}
 
 	var overrideRepoURL, overrideRef string
 	if rebuildCtx != nil && rebuildCtx.GoVCSURL != "" {
 		var err error
-		overrideRepoURL, overrideRef, err = parseGoVCSURL(rebuildCtx.GoVCSURL)
+		overrideRepoURL, overrideRef, err = parseGoVCSURLWithPolicy(rebuildCtx.GoVCSURL, authStore)
 		if err != nil {
-			return llb.State{}, "", fmt.Errorf("invalid go-vcs-url override: %w", err)
+			return llb.State{}, "", false, fmt.Errorf("invalid go-vcs-url override: %w", err)
 		}
+		explicitOverride = true
 	}
 
 	derivedURL := ""
@@ -756,40 +829,39 @@ func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildCon
 	case overrideRepoURL != "":
 		repoURL = overrideRepoURL
 		ref = overrideRef
-		if err := validateRepoURL(repoURL); err != nil {
-			return llb.State{}, "", err
-		}
+		// Keep derived subpath from modulePath (e.g. monorepo cmd/subpkg) across
+		// equivalent URLs and mirrors; only normalize away trailing slashes/.git.
 		log.Infof("Using --go-vcs-url override: %s @ %s", repoURL, ref)
 	case commit != "":
 		if err := validateCommitHash(commit); err != nil {
-			return llb.State{}, "", fmt.Errorf("invalid source commit: %w", err)
+			return llb.State{}, "", false, fmt.Errorf("invalid source commit: %w", err)
 		}
 		if repoURL == "" {
 			repoURL = derivedURL
 		}
 		if repoURL == "" {
-			return llb.State{}, "", fmt.Errorf("no source repository URL in build info")
+			return llb.State{}, "", false, fmt.Errorf("no source repository URL in build info")
 		}
-		if err := validateRepoURL(repoURL); err != nil {
-			return llb.State{}, "", err
+		if err := validateRepoURLWithPolicy(repoURL, authStore, false); err != nil {
+			return llb.State{}, "", false, err
 		}
 		ref = commit
 		log.Infof("Cloning source from binary VCS metadata %s @ %s", repoURL, ref)
-	case rebuildCtx != nil && rebuildCtx.ImageSourceLabel != "" && validateRepoURL(rebuildCtx.ImageSourceLabel) == nil:
+	case rebuildCtx != nil && rebuildCtx.ImageSourceLabel != "" && validateRepoURLWithPolicy(rebuildCtx.ImageSourceLabel, authStore, false) == nil:
 		// Step 3: OCI label org.opencontainers.image.source provides the source repo.
 		// Combine with image tag as the git ref.
-		// Only fires when the label URL is on a trusted host; otherwise falls through
-		// to the tag heuristic so users on GitLab/Gitea/self-hosted forges are not blocked.
+		// Only fires when the label URL is on a trusted host or matches --git-auth;
+		// otherwise falls through to the tag heuristic.
 		labelURL := rebuildCtx.ImageSourceLabel
 		tag := ""
 		if rebuildCtx.ImageRef != "" {
 			tag = extractImageTag(rebuildCtx.ImageRef)
 		}
 		if tag == "" || !looksLikeSemverTag(tag) {
-			return llb.State{}, "", fmt.Errorf("OCI source label found (%s) but image has no semver tag for git ref", labelURL)
+			return llb.State{}, "", false, fmt.Errorf("OCI source label found (%s) but image has no semver tag for git ref", labelURL)
 		}
 		if err := validateShellSafeStrict(tag, "image tag"); err != nil {
-			return llb.State{}, "", fmt.Errorf("invalid image tag: %w", err)
+			return llb.State{}, "", false, fmt.Errorf("invalid image tag: %w", err)
 		}
 		repoURL = labelURL
 		ref = tag
@@ -804,46 +876,69 @@ func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildCon
 			if repoURL != "" {
 				log.Warnf("No commit/tag specified for %s - skipping clone", repoURL)
 			}
-			return llb.State{}, "", fmt.Errorf("no commit/tag specified for source clone")
+			return llb.State{}, "", false, fmt.Errorf("no commit/tag specified for source clone")
 		}
 		if err := validateShellSafeStrict(tag, "image tag"); err != nil {
-			return llb.State{}, "", fmt.Errorf("invalid image tag for source clone: %w", err)
+			return llb.State{}, "", false, fmt.Errorf("invalid image tag for source clone: %w", err)
 		}
 		if repoURL == "" {
 			repoURL = derivedURL
 		}
 		if repoURL == "" {
-			return llb.State{}, "", fmt.Errorf("no source repository URL in build info")
+			return llb.State{}, "", false, fmt.Errorf("no source repository URL in build info")
 		}
-		if err := validateRepoURL(repoURL); err != nil {
-			return llb.State{}, "", err
+		if err := validateRepoURLWithPolicy(repoURL, authStore, false); err != nil {
+			return llb.State{}, "", false, err
 		}
 		ref = tag
 		log.Infof("Cloning source using image tag fallback %s @ %s", repoURL, ref)
 	}
 
 	if repoURL == "" {
-		return llb.State{}, "", fmt.Errorf("no source repository URL in build info")
+		return llb.State{}, "", false, fmt.Errorf("no source repository URL in build info")
 	}
 
-	// Validate repository URL is from a trusted host
-	if err := validateRepoURL(repoURL); err != nil {
-		return llb.State{}, "", err
+	// Validate repository URL against policy.
+	if err := validateRepoURLWithPolicy(repoURL, authStore, explicitOverride); err != nil {
+		return llb.State{}, "", false, err
 	}
 
 	log.Debugf("Cloning source from %s @ %s", repoURL, ref)
 
-	gitRef := repoURL
-	if !strings.HasSuffix(gitRef, ".git") {
-		gitRef += ".git"
+	// Preserve the actual clone URL rather than blindly appending ".git" (which
+	// breaks forges such as Azure DevOps), and pass ref as the separate fragment
+	// parameter to llb.Git. Explicitly clear default GIT_AUTH_TOKEN/GIT_AUTH_HEADER
+	// attributes unless a --git-auth rule matched so unmatched repos never pick up
+	// implicit session secrets.
+	gitOpts := []llb.GitOption{llb.KeepGitDir()}
+	authenticated := false
+	if authStore != nil {
+		if match, ok := authStore.Match(repoURL); ok {
+			authenticated = true
+			switch match.Kind {
+			case gitauth.KindToken:
+				gitOpts = append(gitOpts,
+					llb.AuthTokenSecret(match.SecretID),
+					llb.AuthHeaderSecret(""),
+					llb.GitSkipSubmodules(),
+				)
+			case gitauth.KindHeader:
+				gitOpts = append(gitOpts,
+					llb.AuthHeaderSecret(match.SecretID),
+					llb.AuthTokenSecret(""),
+					llb.GitSkipSubmodules(),
+				)
+			}
+			log.Debugf("Matched --git-auth scope %q (%s) for %s", match.Scope, match.Kind, repoURL)
+		}
 	}
-	if ref != "" {
-		gitRef += "#" + ref
+	if !authenticated {
+		gitOpts = append(gitOpts, llb.AuthTokenSecret(""), llb.AuthHeaderSecret(""))
 	}
 
-	gitState := llb.Git(gitRef, ref, llb.KeepGitDir())
-	log.Debugf("Created Git LLB state for %s", gitRef)
-	return gitState, subpath, nil
+	gitState := llb.Git(repoURL, ref, gitOpts...)
+	log.Debugf("Created Git LLB state for %s @ %s (authenticated=%v)", repoURL, ref, authenticated)
+	return gitState, subpath, authenticated, nil
 }
 
 // retryScript generates a shell script that retries a command with exponential backoff.
@@ -893,7 +988,7 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 
 	// Try to clone source code from Git
 	sourceCloned := false
-	sourceState, subpath, err := r.cloneSourceCode(buildInfo, rebuildCtx)
+	sourceState, subpath, authenticatedClone, err := r.cloneSourceCode(buildInfo, rebuildCtx)
 	if err == nil {
 		state = state.File(
 			llb.Copy(sourceState, "/", workdir, &llb.CopyInfo{
@@ -908,6 +1003,11 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 			log.Debug("Cloned source code from Git repository")
 		}
 	} else {
+		// If the user explicitly supplied --go-vcs-url, fail fast rather than
+		// silently falling back to a generated go.mod.
+		if rebuildCtx != nil && rebuildCtx.GoVCSURL != "" {
+			return llb.State{}, err
+		}
 		log.Debugf("Could not clone source (will generate go.mod): %v", err)
 	}
 
@@ -949,7 +1049,11 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 	}
 
 	// Download the resolved dependencies with retry (network can be flaky).
+	// Omit -x when cloning with private auth so build logs stay clean.
 	downloadCmd := fmt.Sprintf("%s mod download -x", goBin)
+	if authenticatedClone {
+		downloadCmd = fmt.Sprintf("%s mod download", goBin)
+	}
 	downloadScript := retryScript(downloadCmd, 3)
 	log.Debug("Running go mod download with retry...")
 	state = state.Run(

@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/solver/pb"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -863,9 +866,13 @@ func TestParseGoVCSURL(t *testing.T) {
 	}{
 		{name: "tag ref", input: "https://github.com/org/repo@v1.2.3", wantRepo: "https://github.com/org/repo", wantRef: "v1.2.3"},
 		{name: "commit ref", input: "https://github.com/org/repo@d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d", wantRepo: "https://github.com/org/repo", wantRef: "d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d"},
+		{name: "explicit non-github https host allowed", input: "https://gitlab.com/org/repo@v1.0.0", wantRepo: "https://gitlab.com/org/repo", wantRef: "v1.0.0"},
 		{name: "missing ref", input: "https://github.com/org/repo@", wantError: true},
 		{name: "missing separator", input: "https://github.com/org/repo", wantError: true},
-		{name: "untrusted host", input: "https://gitlab.com/org/repo@v1.0.0", wantError: true},
+		{name: "http scheme rejected", input: "http://github.com/org/repo@v1.0.0", wantError: true},
+		{name: "embedded credentials rejected", input: "https://user:" + "secret" + "@github.com/org/repo@v1.0.0", wantError: true},
+		{name: "query string rejected", input: "https://github.com/org/repo?foo=bar@v1.0.0", wantError: true},
+		{name: "fragment rejected", input: "https://github.com/org/repo#frag@v1.0.0", wantError: true},
 		{name: "unsafe ref", input: "https://github.com/org/repo@v1.0.0;rm", wantError: true},
 	}
 
@@ -994,7 +1001,7 @@ func TestCloneSourceCodeFallbackChain(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			state, subpath, err := rebuilder.cloneSourceCode(tt.buildInfo, tt.rebuildCtx)
+			state, subpath, _, err := rebuilder.cloneSourceCode(tt.buildInfo, tt.rebuildCtx)
 			if tt.wantError {
 				assert.Error(t, err)
 				return
@@ -1013,6 +1020,119 @@ func TestCloneSourceCodeFallbackChain(t *testing.T) {
 			assert.Contains(t, blob.String(), tt.wantRef)
 		})
 	}
+}
+
+func TestCloneSourceCodeWithGitAuth(t *testing.T) {
+	t.Setenv("TEST_PROV_TOK_A", "tok-a")
+	t.Setenv("TEST_PROV_TOK_B", "tok-b")
+	t.Setenv("TEST_PROV_GL_HDR", "Bearer glpat-xyz")
+
+	store, err := gitauth.ParseSpecs([]string{
+		"github.com/orgA/=token:env:TEST_PROV_TOK_A",
+		"github.com/orgB/=token:env:TEST_PROV_TOK_B",
+		"gitlab.corp.com/team/=header:env:TEST_PROV_GL_HDR",
+	})
+	require.NoError(t, err)
+
+	rebuilder := NewRebuilder()
+
+	extractGitSourceOp := func(t *testing.T, state llb.State) *pb.SourceOp {
+		t.Helper()
+		def, marshalErr := state.Marshal(context.Background())
+		require.NoError(t, marshalErr)
+		for _, dt := range def.Def {
+			var op pb.Op
+			require.NoError(t, op.UnmarshalVT(dt))
+			if src := op.GetSource(); src != nil && strings.HasPrefix(src.Identifier, "git://") {
+				return src
+			}
+		}
+		t.Fatalf("no git SourceOp found in LLB definition")
+		return nil
+	}
+
+	t.Run("orgA gets opaque token secret ID and skips submodules", func(t *testing.T) {
+		state, _, authed, cloneErr := rebuilder.cloneSourceCode(&BuildInfo{
+			BuildArgs: map[string]string{
+				"_sourceRepo":   "https://github.com/orgA/service",
+				"_sourceCommit": "d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d",
+			},
+		}, &RebuildContext{GitAuth: store})
+		require.NoError(t, cloneErr)
+		assert.True(t, authed)
+
+		src := extractGitSourceOp(t, state)
+		assert.Equal(t, "copa-git-auth-0", src.Attrs[pb.AttrAuthTokenSecret])
+		assert.Empty(t, src.Attrs[pb.AttrAuthHeaderSecret])
+		assert.Equal(t, "true", src.Attrs[pb.AttrGitSkipSubmodules])
+	})
+
+	t.Run("orgB on same host gets distinct opaque secret ID", func(t *testing.T) {
+		state, _, authed, cloneErr := rebuilder.cloneSourceCode(&BuildInfo{
+			BuildArgs: map[string]string{
+				"_sourceRepo":   "https://github.com/orgB/service",
+				"_sourceCommit": "d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d",
+			},
+		}, &RebuildContext{GitAuth: store})
+		require.NoError(t, cloneErr)
+		assert.True(t, authed)
+
+		src := extractGitSourceOp(t, state)
+		assert.Equal(t, "copa-git-auth-1", src.Attrs[pb.AttrAuthTokenSecret])
+		assert.Empty(t, src.Attrs[pb.AttrAuthHeaderSecret])
+		assert.Equal(t, "true", src.Attrs[pb.AttrGitSkipSubmodules])
+	})
+
+	t.Run("unmatched github repo gets neither credential", func(t *testing.T) {
+		state, _, authed, cloneErr := rebuilder.cloneSourceCode(&BuildInfo{
+			BuildArgs: map[string]string{
+				"_sourceRepo":   "https://github.com/public/repo",
+				"_sourceCommit": "d7b4f0c7322e7151d6e3b1e31cbc15361e295d8d",
+			},
+		}, &RebuildContext{GitAuth: store})
+		require.NoError(t, cloneErr)
+		assert.False(t, authed)
+
+		src := extractGitSourceOp(t, state)
+		assert.Empty(t, src.Attrs[pb.AttrAuthTokenSecret])
+		assert.Empty(t, src.Attrs[pb.AttrAuthHeaderSecret])
+	})
+
+	t.Run("non-github OCI label authorized by --git-auth uses header secret", func(t *testing.T) {
+		state, _, authed, cloneErr := rebuilder.cloneSourceCode(&BuildInfo{
+			BuildArgs: map[string]string{},
+		}, &RebuildContext{
+			ImageRef:         "registry.corp.com/team/app:v1.2.3",
+			ImageSourceLabel: "https://gitlab.corp.com/team/app",
+			GitAuth:          store,
+		})
+		require.NoError(t, cloneErr)
+		assert.True(t, authed)
+
+		src := extractGitSourceOp(t, state)
+		assert.Equal(t, "copa-git-auth-2", src.Attrs[pb.AttrAuthHeaderSecret])
+		assert.Empty(t, src.Attrs[pb.AttrAuthTokenSecret])
+		assert.Equal(t, "true", src.Attrs[pb.AttrGitSkipSubmodules])
+		assert.NotContains(t, src.Identifier, ".git", "should preserve exact clone URL")
+	})
+
+	t.Run("invalid --go-vcs-url fails fast without echoing embedded secret", func(t *testing.T) {
+		_, err := rebuilder.buildBinaryWithUpdates(
+			"golang:1",
+			&RebuildContext{
+				GoVCSURL: "https://user:" + "supersecret" + "@github.com/orgA/app@v1.0.0",
+				GitAuth:  store,
+			},
+			&BuildInfo{ModulePath: "github.com/orgA/app", GoVersion: "1.22"},
+			map[string]string{"golang.org/x/net": "v0.25.0"},
+			nil,
+			"/app/bin",
+			nil,
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "embedded credentials")
+		assert.NotContains(t, err.Error(), "supersecret")
+	})
 }
 
 func TestLooksLikeSemverTag(t *testing.T) {

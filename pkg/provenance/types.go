@@ -1,5 +1,7 @@
 package provenance
 
+import "github.com/project-copacetic/copacetic/pkg/gitauth"
+
 // RebuildStrategy defines how Copa should attempt to rebuild Go binaries.
 type RebuildStrategy int
 
@@ -69,6 +71,7 @@ type RebuildContext struct {
 	ImageRef         string
 	GoVCSURL         string
 	ImageSourceLabel string // org.opencontainers.image.source OCI label
+	GitAuth          *gitauth.Store
 }
 
 // RebuildResult contains the outcome of a rebuild attempt.

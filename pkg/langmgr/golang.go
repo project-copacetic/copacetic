@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/provenance"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -49,7 +51,9 @@ type golangManager struct {
 	toolchainPatchLevel string
 	goVCSURL            string
 	imageRef            string
+	gitAuth             *gitauth.Store
 	goBinaryPaths       []string // binary paths from all gobinary updates (including stdlib)
+	goStdlibBinaryPaths []string // binary paths specifically from stdlib gobinary updates
 	goBinaryGoVersion   string   // Go version from stdlib entries (e.g., "1.26.0")
 }
 
@@ -611,8 +615,10 @@ func (gm *golangManager) InstallUpdates(
 	hasStdlib := stdlibFixedVersion != ""
 
 	// Collect binary paths from ALL gobinary updates (including stdlib) for
-	// the synthetic binary fallback on distroless images where detection fails.
+	// the synthetic binary fallback on distroless images where detection fails,
+	// and stdlib-specific binary paths for accurate stdlib VEX reconciliation.
 	gm.goBinaryPaths, gm.goBinaryGoVersion = collectGoBinaryInfo(manifest.LangUpdates)
+	gm.goStdlibBinaryPaths = collectGoStdlibBinaryPaths(manifest.LangUpdates)
 
 	// Only act on stdlib vulns if user explicitly opted in via --toolchain-patch-level
 	if hasStdlib && gm.toolchainPatchLevel == "" {
@@ -622,13 +628,15 @@ func (gm *golangManager) InstallUpdates(
 		if len(goUpdates) == 0 {
 			log.Warn("Only stdlib vulnerabilities detected — patching will have no effect without --toolchain-patch-level.")
 		}
+		// Stdlib will not be patched, so report it as unpatched to keep it out of VEX.
+		errPkgsReported = append(errPkgsReported, goStdlibPackage)
 		hasStdlib = false
 		stdlibFixedVersion = ""
 	}
 
 	if len(goUpdates) == 0 && !hasStdlib {
 		log.Debug("No Go packages found to update.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 
 	if hasStdlib {
@@ -653,7 +661,7 @@ func (gm *golangManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 && !hasStdlib {
 		log.Warn("No Go update packages were specified to apply after deduplication.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 
 	log.Debugf("Attempting to update %d unique Go modules: %v", len(updatesToAttempt), getPackageNames(updatesToAttempt))
@@ -869,9 +877,26 @@ func (gm *golangManager) upgradePackages(
 	// go.mod/go.sum updates which is the standard approach for GoModules packages.
 	log.Debug("Attempting Go binary rebuild with updated dependencies")
 	rebuiltState, rebuildFailedPkgs, rebuildErr := gm.attemptBinaryRebuild(ctx, currentState, updates, stdlibFixedVersion)
+	hasExplicitGoSource := gm.goVCSURL != "" || (gm.gitAuth != nil && !gm.gitAuth.Empty())
 	if rebuildErr == nil {
+		// When --git-auth or --go-vcs-url is configured, do not silently succeed on
+		// partial binary rebuild failures unless --ignore-errors is set.
+		if hasExplicitGoSource && len(rebuildFailedPkgs) > 0 && !ignoreErrors {
+			return currentState, rebuildFailedPkgs, fmt.Errorf("partial Go binary rebuild failed for packages %v", rebuildFailedPkgs)
+		}
 		log.Debug("Go binary rebuild LLB graph constructed successfully")
 		return rebuiltState, rebuildFailedPkgs, nil
+	}
+
+	// If the user explicitly configured --go-vcs-url or --git-auth, fail fast
+	// rather than silently falling back to go.mod-only updates. Ensure all
+	// affected packages are reported as failed so --ignore-errors never emits
+	// false VEX "fixed" entries for an unchanged image.
+	if hasExplicitGoSource {
+		if len(rebuildFailedPkgs) == 0 {
+			rebuildFailedPkgs = collectAffectedPackages(updates, stdlibFixedVersion != "")
+		}
+		return currentState, rebuildFailedPkgs, rebuildErr
 	}
 
 	// If the only updates are stdlib vulns (which require binary rebuild), don't
@@ -890,6 +915,24 @@ func (gm *golangManager) upgradePackages(
 		log.Warnf("Binary rebuild failed, falling back to go.mod/go.sum updates: %v", rebuildErr)
 	}
 
+	// go.mod/go.sum updates cannot fix compiled binaries (either stdlib or
+	// gobinary dependencies), so record stdlib and all gobinary update names as
+	// unpatched across both fallback paths so VEX never marks an unchanged binary
+	// as fixed.
+	fallbackFailed := make(map[string]struct{})
+	if stdlibFixedVersion != "" {
+		fallbackFailed[goStdlibPackage] = struct{}{}
+	}
+	for _, u := range updates {
+		if u.Type == utils.GoBinary && u.Name != "" {
+			fallbackFailed[u.Name] = struct{}{}
+		}
+	}
+	for name := range fallbackFailed {
+		failedPackages = append(failedPackages, name)
+	}
+	sort.Strings(failedPackages)
+
 	// Detect if Go toolchain exists in the target image
 	goExists, err := gm.detectGo(ctx, currentState)
 	if err != nil {
@@ -899,7 +942,8 @@ func (gm *golangManager) upgradePackages(
 
 	if !goExists {
 		log.Debug("Go toolchain not found in target image. Using tooling container strategy.")
-		return gm.upgradePackagesWithTooling(ctx, currentState, updates, ignoreErrors)
+		toolingState, toolingFailed, toolingErr := gm.upgradePackagesWithTooling(ctx, currentState, updates, ignoreErrors)
+		return toolingState, mergeUniquePackageNames(failedPackages, toolingFailed), toolingErr
 	}
 
 	log.Debug("Go toolchain found in target image. Updating modules in-place.")
@@ -977,8 +1021,9 @@ func (gm *golangManager) upgradePackages(
 // rather than a []string of "path: reason" strings avoids fragile
 // string parsing in downstream consumers.
 type rebuildFailure struct {
-	binaryPath string
-	reason     string
+	binaryPath   string
+	reason       string
+	affectedPkgs []string
 }
 
 // String implements fmt.Stringer so that slices of rebuildFailure
@@ -986,6 +1031,120 @@ type rebuildFailure struct {
 // accumulator when formatted with %v.
 func (f rebuildFailure) String() string {
 	return fmt.Sprintf("%s: %s", f.binaryPath, f.reason)
+}
+
+func collectAffectedPackages(updates unversioned.LangUpdatePackages, includeStdlib bool) []string {
+	seen := make(map[string]struct{}, len(updates)+1)
+	out := make([]string, 0, len(updates)+1)
+	for _, u := range updates {
+		if u.Name == "" {
+			continue
+		}
+		if _, ok := seen[u.Name]; !ok {
+			seen[u.Name] = struct{}{}
+			out = append(out, u.Name)
+		}
+	}
+	if includeStdlib {
+		if _, ok := seen[goStdlibPackage]; !ok {
+			out = append(out, goStdlibPackage)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func collectFailurePackages(failures []rebuildFailure) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, f := range failures {
+		for _, pkg := range f.affectedPkgs {
+			if pkg == "" {
+				continue
+			}
+			if _, ok := seen[pkg]; !ok {
+				seen[pkg] = struct{}{}
+				out = append(out, pkg)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeUniquePackageNames(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, g := range groups {
+		for _, name := range g {
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				out = append(out, name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeBinaryPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
+// buildUpdateMapForBinary builds the per-binary module->version update map.
+// Matching by PkgPath (or detected binary dependencies when PkgPath is absent)
+// happens BEFORE selecting and normalizing the fixed version so two binaries
+// with different required fixed versions for the same module each receive their
+// own version rather than the last entry from an image-wide map.
+func buildUpdateMapForBinary(
+	updates unversioned.LangUpdatePackages,
+	binaryPath string,
+	detectedDeps map[string]string,
+) map[string]string {
+	normBin := normalizeBinaryPath(binaryPath)
+	var scoped unversioned.LangUpdatePackages
+	for _, u := range updates {
+		if u.PkgPath != "" {
+			if normalizeBinaryPath(u.PkgPath) == normBin {
+				scoped = append(scoped, u)
+			}
+			continue
+		}
+		if len(detectedDeps) == 0 {
+			scoped = append(scoped, u)
+		} else if _, hasDep := detectedDeps[u.Name]; hasDep {
+			scoped = append(scoped, u)
+		}
+	}
+	return buildBinaryUpdateMap(scoped)
+}
+
+func updatesForBinary(
+	updates unversioned.LangUpdatePackages,
+	binaryPath string,
+	detectedDeps map[string]string,
+	includeStdlib bool,
+) []string {
+	scoped := buildUpdateMapForBinary(updates, binaryPath, detectedDeps)
+	out := make([]string, 0, len(scoped)+1)
+	for name := range scoped {
+		out = append(out, name)
+	}
+	if includeStdlib {
+		out = append(out, goStdlibPackage)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // collectGoBinaryInfo extracts unique binary paths and the installed Go version
@@ -1010,6 +1169,24 @@ func collectGoBinaryInfo(langUpdates unversioned.LangUpdatePackages) (paths []st
 	return
 }
 
+// collectGoStdlibBinaryPaths returns unique PkgPath values from gobinary stdlib
+// report entries so missed-binary stdlib VEX reconciliation only considers
+// binaries that actually had a reported stdlib vulnerability.
+func collectGoStdlibBinaryPaths(langUpdates unversioned.LangUpdatePackages) []string {
+	seen := make(map[string]bool)
+	var paths []string
+	for _, u := range langUpdates {
+		if u.Type != utils.GoBinary || u.Name != goStdlibPackage || u.PkgPath == "" {
+			continue
+		}
+		if !seen[u.PkgPath] {
+			seen[u.PkgPath] = true
+			paths = append(paths, u.PkgPath)
+		}
+	}
+	return paths
+}
+
 // buildSyntheticBinaryInfo constructs BinaryInfo entries from collected binary paths
 // when go version -m detection fails (e.g., distroless/scratch images without a shell).
 // binaryPaths comes from collectGoBinaryPaths which includes paths from ALL gobinary
@@ -1023,10 +1200,12 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 			path = "/" + path
 		}
 
-		// Derive module path from VCS URL (e.g., "https://github.com/org/repo@ref" -> "github.com/org/repo")
+		// Derive module path from VCS URL (e.g., "https://github.com/org/repo.git@ref" -> "github.com/org/repo")
 		modulePath := ""
-		if i := strings.LastIndex(goVCSURL, "@"); i > 0 {
-			modulePath = strings.TrimPrefix(goVCSURL[:i], "https://")
+		if repoURL, _, parseErr := provenance.ParseGoVCSURL(goVCSURL, nil); parseErr == nil {
+			modulePath = strings.TrimSuffix(strings.TrimPrefix(repoURL, "https://"), ".git")
+		} else if i := strings.LastIndex(goVCSURL, "@"); i > 0 {
+			modulePath = strings.TrimSuffix(strings.TrimPrefix(goVCSURL[:i], "https://"), ".git")
 		}
 
 		log.Infof("  Synthetic binary: %s (module: %s)", path, modulePath)
@@ -1069,7 +1248,13 @@ func buildBinaryUpdateMap(updates unversioned.LangUpdatePackages) map[string]str
 		if !strings.HasPrefix(version, "v") {
 			version = "v" + version
 		}
-		updateMap[update.Name] = appendIncompatibleIfNeeded(update.Name, version)
+		candidate := appendIncompatibleIfNeeded(update.Name, version)
+		if existing, exists := updateMap[update.Name]; exists &&
+			isValidGoVersion(existing) && isValidGoVersion(candidate) &&
+			!isLessThanGoVersion(existing, candidate) {
+			continue
+		}
+		updateMap[update.Name] = candidate
 	}
 	return updateMap
 }
@@ -1092,6 +1277,14 @@ func (gm *golangManager) attemptBinaryRebuild(
 	rebuilder := provenance.NewRebuilder()
 	detector := provenance.NewDetector()
 
+	// Validate --go-vcs-url once up front before logging or fallback so invalid
+	// values (e.g. embedded credentials) fail fast without echoing them.
+	if gm.goVCSURL != "" {
+		if _, _, err := provenance.ParseGoVCSURL(gm.goVCSURL, gm.gitAuth); err != nil {
+			return currentState, collectAffectedPackages(updates, stdlibFixedVersion != ""), fmt.Errorf("invalid --go-vcs-url: %w", err)
+		}
+	}
+
 	// Detect Go binaries using go version -m
 	binaries, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, currentState, gm.config.Platform)
 	if detectErr != nil {
@@ -1111,6 +1304,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 	}
 
 	if len(binaries) == 0 {
+		failedPackages = collectAffectedPackages(updates, stdlibFixedVersion != "")
 		if detectErr != nil {
 			return currentState, failedPackages, fmt.Errorf("binary detection failed: %w", detectErr)
 		}
@@ -1144,6 +1338,12 @@ func (gm *golangManager) attemptBinaryRebuild(
 	state := currentState
 	totalRebuilt := 0
 	totalAttempted := 0
+	// Track which report updates (by index) were actually proven applied by a
+	// verified binary rebuild. Any report update never covered by a verified
+	// rebuild (e.g. skipped k8s.io/kubernetes, skipped main-module updates,
+	// missed binaries, or untouched gomod entries) must be excluded from VEX.
+	coveredUpdates := make(map[int]bool, len(updates))
+	rebuiltBinaries := make(map[string]bool, len(binaries))
 	var rebuildFailures []rebuildFailure
 
 	// Image-level metadata reused across every binary in this image. Parse once to avoid
@@ -1160,16 +1360,40 @@ func (gm *golangManager) attemptBinaryRebuild(
 		buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(binaryInfo, gm.config.ImageLabels)
 		if buildInfo == nil {
 			log.Warnf("Could not extract build info for %s, skipping", binaryPath)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no build info"})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{
+				binaryPath:   binaryPath,
+				reason:       "no build info",
+				affectedPkgs: updatesForBinary(updates, binaryPath, binaryInfo.Dependencies, stdlibFixedVersion != ""),
+			})
 			continue
 		}
 
-		// Skip if this is a main module update (can't update the module we're building)
+		// Scope updates to this specific binary using report PkgPath (when present)
+		// or detected binary dependencies, and skip the binary's own main module.
 		mainModule := buildInfo.ModulePath
-		filteredUpdateMap := make(map[string]string)
-		for module, version := range updateMap {
+		binaryUpdateMap := buildUpdateMapForBinary(updates, binaryPath, binaryInfo.Dependencies)
+		filteredUpdateMap := make(map[string]string, len(binaryUpdateMap))
+		for _, u := range updates {
+			if u.PkgPath != "" || u.Type == utils.GoModules {
+				continue
+			}
+			if mainModule != "" && (u.Name == mainModule || strings.HasPrefix(u.Name, mainModule+"/")) {
+				log.Debugf("Skipping %s for binary %s: cannot update main module", u.Name, binaryPath)
+				rebuildFailures = append(rebuildFailures, rebuildFailure{
+					binaryPath:   binaryPath,
+					reason:       "cannot update main module",
+					affectedPkgs: []string{u.Name},
+				})
+			}
+		}
+		for module, version := range binaryUpdateMap {
 			if module == mainModule || strings.HasPrefix(module, mainModule+"/") {
 				log.Debugf("Skipping %s for binary %s: cannot update main module", module, binaryPath)
+				rebuildFailures = append(rebuildFailures, rebuildFailure{
+					binaryPath:   binaryPath,
+					reason:       "cannot update main module",
+					affectedPkgs: []string{module},
+				})
 				continue
 			}
 			filteredUpdateMap[module] = version
@@ -1225,6 +1449,17 @@ func (gm *golangManager) attemptBinaryRebuild(
 			}
 		}
 
+		// Record which report packages this binary is accountable for so any
+		// partial rebuild failure excludes those packages (including stdlib)
+		// from the validated VEX manifest instead of passing binary paths.
+		binaryAffectedPkgs := make([]string, 0, len(filteredUpdateMap)+1)
+		for module := range filteredUpdateMap {
+			binaryAffectedPkgs = append(binaryAffectedPkgs, module)
+		}
+		if binaryNeedsStdlib {
+			binaryAffectedPkgs = append(binaryAffectedPkgs, goStdlibPackage)
+		}
+
 		// Resolution paths cloneSourceCode supports: VCS metadata (sourceCommit + sourceRepo),
 		// --go-vcs-url override, OCI source label + image tag, or image-tag heuristic. Only
 		// fail-fast here when none of these can fire; otherwise let cloneSourceCode try and
@@ -1234,12 +1469,12 @@ func (gm *golangManager) attemptBinaryRebuild(
 		case sourceCommit == "" && sourceRepo == "" && !hasFallback:
 			log.Warnf("  Binary %s has no VCS info, no --go-vcs-url, no OCI source label, "+
 				"and no image tag. Cannot rebuild without source.", binaryPath)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source resolution path"})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source resolution path", affectedPkgs: binaryAffectedPkgs})
 			continue
 		case sourceCommit != "" && sourceRepo == "" && !hasFallback:
 			log.Warnf("  Binary %s has commit %s but no source repo and no fallback. "+
 				"Cannot rebuild without source.", binaryPath, sourceCommit)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source repo"})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source repo", affectedPkgs: binaryAffectedPkgs})
 			continue
 		default:
 			if sourceCommit != "" && sourceRepo != "" {
@@ -1261,6 +1496,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 			ImageRef:         gm.imageRef,
 			GoVCSURL:         gm.goVCSURL,
 			ImageSourceLabel: imageSourceLabel,
+			GitAuth:          gm.gitAuth,
 		}
 
 		// Attempt to rebuild this binary and merge into current state
@@ -1268,56 +1504,97 @@ func (gm *golangManager) attemptBinaryRebuild(
 		newState, result, err := rebuilder.RebuildBinary(rebuildCtx, filteredUpdateMap, gm.config.Platform, state, binaryPath)
 		if err != nil {
 			log.Warnf("Failed to rebuild %s (skipping): %v", binaryPath, err)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", err)})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", err), affectedPkgs: binaryAffectedPkgs})
 			continue
 		}
 
 		if !result.Success {
 			log.Warnf("Rebuild unsuccessful for %s (skipping): %v", binaryPath, result.Error)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", result.Error)})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", result.Error), affectedPkgs: binaryAffectedPkgs})
 			continue
 		}
 
-		// Verify the rebuild actually works by doing an intermediate Solve.
-		// RebuildBinary only constructs the LLB graph — it doesn't execute it.
-		// Without this check, Copa logs success but the build may fail later.
+		// Verify the rebuild actually works by doing an eager intermediate Solve.
+		// Evaluate: true forces BuildKit to execute the graph (including Git auth
+		// and compilation) here rather than deferring failure to final export.
 		verifyDef, verifyErr := newState.Marshal(ctx)
 		if verifyErr != nil {
 			log.Warnf("Failed to marshal rebuild state for %s (skipping): %v", binaryPath, verifyErr)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("marshal error: %v", verifyErr)})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("marshal error: %v", verifyErr), affectedPkgs: binaryAffectedPkgs})
 			continue
 		}
 		_, solveErr := gm.config.Client.Solve(ctx, gwclient.SolveRequest{
 			Definition: verifyDef.ToPB(),
+			Evaluate:   true,
 		})
 		if solveErr != nil {
 			log.Warnf("Binary rebuild for %s built LLB successfully but execution failed (skipping): %v", binaryPath, solveErr)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("build execution failed: %v", solveErr)})
+			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("build execution failed: %v", solveErr), affectedPkgs: binaryAffectedPkgs})
 			continue
 		}
 
 		// Verified — update state for next iteration
 		state = &newState
 		totalRebuilt++
+		normPath := normalizeBinaryPath(binaryPath)
+		rebuiltBinaries[normPath] = true
+		for idx, u := range updates {
+			if _, applied := filteredUpdateMap[u.Name]; !applied {
+				continue
+			}
+			if u.Type == utils.GoModules {
+				continue
+			}
+			if u.PkgPath == "" || normalizeBinaryPath(u.PkgPath) == normPath {
+				coveredUpdates[idx] = true
+			}
+		}
 		log.Debugf("Prepared rebuild for binary: %s", binaryPath)
+	}
+
+	// Reconcile all report updates against verified binary rebuilds: any
+	// update not proven covered (missed binary, skipped main module, skipped
+	// k8s.io/kubernetes, or untouched gomod entry) must be reported as unpatched
+	// so VEX never emits a false "fixed" entry.
+	for idx, u := range updates {
+		if coveredUpdates[idx] || u.Name == "" {
+			continue
+		}
+		rebuildFailures = append(rebuildFailures, rebuildFailure{
+			binaryPath:   u.PkgPath,
+			reason:       "not patched by verified binary rebuild",
+			affectedPkgs: []string{u.Name},
+		})
+	}
+	if stdlibFixedVersion != "" {
+		detectedSet := make(map[string]bool, len(binaries))
+		for _, bi := range binaries {
+			detectedSet[normalizeBinaryPath(bi.Path)] = true
+		}
+		for _, reportedPath := range gm.goStdlibBinaryPaths {
+			normReported := normalizeBinaryPath(reportedPath)
+			if normReported != "" && !detectedSet[normReported] && !rebuiltBinaries[normReported] {
+				rebuildFailures = append(rebuildFailures, rebuildFailure{
+					binaryPath:   normReported,
+					reason:       "binary not detected in image",
+					affectedPkgs: []string{goStdlibPackage},
+				})
+			}
+		}
 	}
 
 	// Check if we rebuilt anything
 	if totalRebuilt == 0 {
-		for module := range updateMap {
-			failedPackages = append(failedPackages, module)
-		}
+		failedPackages = collectAffectedPackages(updates, stdlibFixedVersion != "")
 		if len(rebuildFailures) > 0 {
 			return currentState, failedPackages, fmt.Errorf("no binaries were successfully rebuilt: %v", rebuildFailures)
 		}
 		return currentState, failedPackages, fmt.Errorf("no binaries were successfully rebuilt")
 	}
 
-	if totalRebuilt < totalAttempted {
+	if len(rebuildFailures) > 0 {
 		log.Warnf("Partial patch: %d/%d attempted binaries rebuilt. Failed: %v", totalRebuilt, totalAttempted, rebuildFailures)
-		for _, f := range rebuildFailures {
-			failedPackages = append(failedPackages, f.binaryPath)
-		}
+		failedPackages = collectFailurePackages(rebuildFailures)
 	} else {
 		log.Infof("Prepared rebuild for %d/%d Go binaries", totalRebuilt, totalAttempted)
 	}

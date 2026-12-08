@@ -135,6 +135,66 @@ func TestChartFlagsRequireExperimentalMode(t *testing.T) {
 	assert.ErrorContains(t, err, "unknown flag: --chart")
 }
 
+func TestGitAuthFlagValidationAndModeGuards(t *testing.T) {
+	t.Run("requires COPA_EXPERIMENTAL=1", func(t *testing.T) {
+		t.Setenv("COPA_EXPERIMENTAL", "")
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"--image", "example.com/app:1.0", "--git-auth", "github.com/org/=token:env:TOK"})
+		assert.ErrorContains(t, cmd.Execute(), "unknown flag: --git-auth")
+	})
+
+	t.Run("rejected in bulk config mode", func(t *testing.T) {
+		t.Setenv("COPA_EXPERIMENTAL", "1")
+		t.Setenv("TEST_CMD_TOK", "tok")
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"--config", "bulk.yaml", "--git-auth", "github.com/org/=token:env:TEST_CMD_TOK"})
+		assert.ErrorContains(t, cmd.Execute(), "--git-auth and --go-vcs-url are not supported with --config")
+	})
+
+	t.Run("rejected in chart mode", func(t *testing.T) {
+		t.Setenv("COPA_EXPERIMENTAL", "1")
+		t.Setenv("TEST_CMD_TOK", "tok")
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{
+			"--chart", "reloader",
+			"--chart-version", "1.2.1",
+			"--chart-repo", "oci://example.com/charts",
+			"--chart-registry", "oci://example.com/patched",
+			"--push",
+			"--git-auth", "github.com/org/=token:env:TEST_CMD_TOK",
+		})
+		assert.ErrorContains(t, cmd.Execute(), "--git-auth and --go-vcs-url are not supported with --chart")
+	})
+
+	t.Run("repeatable --git-auth parses into options.GitAuth", func(t *testing.T) {
+		t.Setenv("COPA_EXPERIMENTAL", "1")
+		t.Setenv("TEST_CMD_TOK_1", "tok-1")
+		t.Setenv("TEST_CMD_TOK_2", "Bearer tok-2")
+
+		origPatchImage := patchImage
+		var captured *types.Options
+		patchImage = func(_ context.Context, opts *types.Options) error {
+			captured = opts
+			return nil
+		}
+		t.Cleanup(func() { patchImage = origPatchImage })
+
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{
+			"--image", "example.com/app:1.0",
+			"--git-auth", "github.com/orgA/=token:env:TEST_CMD_TOK_1",
+			"--git-auth", "gitlab.corp.com/team/=header:env:TEST_CMD_TOK_2",
+		})
+		require.NoError(t, cmd.Execute())
+		require.NotNil(t, captured)
+		require.NotNil(t, captured.GitAuth)
+		assert.Len(t, captured.GitAuthSpecs, 2)
+		m, ok := captured.GitAuth.Match("https://gitlab.corp.com/team/app")
+		require.True(t, ok)
+		assert.Equal(t, "copa-git-auth-1", m.SecretID)
+	})
+}
+
 func TestChartModeValidatesRequiredFlags(t *testing.T) {
 	t.Setenv("COPA_EXPERIMENTAL", "1")
 	tests := []struct {
