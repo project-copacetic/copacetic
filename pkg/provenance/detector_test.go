@@ -236,6 +236,7 @@ func TestConvertBinaryInfoToBuildInfo(t *testing.T) {
 					"GOOS":        "linux",
 					"GOARCH":      "amd64",
 					"-ldflags":    "-s -w",
+					"-tags":       "netgo",
 				},
 				VCS: map[string]string{
 					"vcs.revision": "abc123def456",
@@ -249,7 +250,7 @@ func TestConvertBinaryInfoToBuildInfo(t *testing.T) {
 					"github.com/miekg/dns": "v1.1.55",
 					"golang.org/x/net":     "v0.18.0",
 				},
-				BuildFlags: []string{"-ldflags=-s -w"},
+				BuildFlags: []string{"-ldflags=-s -w", "-tags=netgo"},
 				BuildArgs: map[string]string{
 					"GOOS":          "linux",
 					"GOARCH":        "amd64",

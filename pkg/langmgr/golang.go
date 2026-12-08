@@ -1119,6 +1119,7 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 			VCS:           make(map[string]string),
 			FileMode:      "0755",
 			FileOwner:     "0:0",
+			Synthetic:     true,
 		})
 	}
 	return binaries
@@ -1391,7 +1392,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 		// legitimately retire legacy keys like panicnil=1 when rebuilding under
 		// --toolchain-patch-level), whereas structural build-flag mismatches
 		// (CGO_ENABLED, -tags, -buildmode, GOOS/GOARCH) remain hard failures.
-		if len(binaryInfo.BuildSettings) > 0 {
+		if !binaryInfo.Synthetic && len(binaryInfo.BuildSettings) > 0 {
 			rebuiltBins, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, &newState, gm.config.Platform)
 			if detectErr == nil {
 				for _, rb := range rebuiltBins {

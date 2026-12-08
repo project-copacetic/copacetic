@@ -32,7 +32,12 @@ func TestBuildLoadProbeArgs_NoShell(t *testing.T) {
 	nodeArgs := BuildNodeLoadProbeArgs("", "minimatch")
 	assert.Equal(t, "node", nodeArgs[0])
 	assert.Equal(t, "-e", nodeArgs[1])
-	assert.Equal(t, "minimatch", nodeArgs[3])
+	assert.Equal(t, "--", nodeArgs[3])
+	assert.Equal(t, "minimatch", nodeArgs[4])
+
+	optNodeArgs := BuildNodeLoadProbeArgs("", "--eval=process.exit(0)")
+	assert.Equal(t, "--", optNodeArgs[3])
+	assert.Equal(t, "--eval=process.exit(0)", optNodeArgs[4])
 }
 
 func TestDiffGoBuildSettings(t *testing.T) {
@@ -87,8 +92,9 @@ func TestCheckGoBinarySymbolReachability(t *testing.T) {
 	unreach := CheckGoBinarySymbolReachability("/app/server", "golang.org/x/net", linked, []string{
 		"golang.org/x/net/html.Parse",
 	})
-	assert.False(t, unreach.Reachable)
-	assert.Contains(t, unreach.SuggestedVEXNote, "vulnerable_code_not_in_execute_path")
+	assert.True(t, unreach.Reachable, "absence from go tool nm stays conservative (fail-safe) due to inlining")
+	assert.Empty(t, unreach.ReachableSyms)
+	assert.Contains(t, unreach.SuggestedVEXNote, "govulncheck")
 
 	reach := CheckGoBinarySymbolReachability("/app/server", "golang.org/x/net", linked, []string{
 		"golang.org/x/net/http2.Server",

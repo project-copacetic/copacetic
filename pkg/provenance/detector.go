@@ -354,6 +354,12 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	if ldflags, ok := bi.BuildSettings["-ldflags"]; ok {
 		buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-ldflags="+stripOuterQuotes(ldflags))
 	}
+	// Preserve -tags if the original binary was built with build tags (e.g. netgo).
+	if tags, ok := bi.BuildSettings["-tags"]; ok {
+		if cleaned := strings.TrimSpace(stripOuterQuotes(tags)); cleaned != "" {
+			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-tags="+cleaned)
+		}
+	}
 	// Preserve -trimpath if the original binary was built with it
 	if trimpath, ok := bi.BuildSettings["-trimpath"]; ok && trimpath == "true" {
 		buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-trimpath")

@@ -2,6 +2,7 @@ package langmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -77,12 +78,13 @@ func BuildPythonLoadProbeArgs(pythonBin, moduleName string) []string {
 }
 
 // BuildNodeLoadProbeArgs constructs a shell-free llb.Args invocation that
-// resolves and loads pkgName from appDir directly via nodeBin.
+// resolves and loads pkgName from appDir directly via nodeBin. The "--"
+// terminator ensures option-like package names are always treated as data.
 func BuildNodeLoadProbeArgs(nodeBin, pkgName string) []string {
 	if nodeBin == "" {
 		nodeBin = "node"
 	}
-	return []string{nodeBin, "-e", "require(process.argv[1])", pkgName}
+	return []string{nodeBin, "-e", "require(process.argv[1])", "--", pkgName}
 }
 
 // RunDifferentialLoadProbe evaluates args on both baselineState and
@@ -132,6 +134,13 @@ func RunDifferentialLoadProbe(
 		return EvaluateDifferentialProbe(target, baseErr, nil)
 	}
 	candErr := runProbe(candidateState)
+	if candErr != nil && (ctx.Err() != nil || errors.Is(candErr, context.Canceled) || errors.Is(candErr, context.DeadlineExceeded)) {
+		return LoadProbeResult{
+			Target:       target,
+			Verdict:      ProbeInconclusive,
+			CandidateErr: candErr,
+		}
+	}
 	return EvaluateDifferentialProbe(target, nil, candErr)
 }
 
@@ -243,8 +252,12 @@ type GoBinaryReachabilityResult struct {
 // CheckGoBinarySymbolReachability compares vulnerable symbols (from Go vuln DB
 // ecosystem_specific.imports[].symbols, formatted as "pkg.Symbol") against the
 // linked symbol set extracted from a Go binary (e.g. via `go tool nm`).
-// When vulnerableSyms is empty, Reachable defaults to true (unknown/fail-safe)
-// so we never falsely claim a vulnerability is unreachable.
+//
+// Because `go tool nm` omits fully inlined functions and uses concrete receiver
+// spellings (e.g. `pkg.(*T).M`), positive matches prove a vulnerable symbol is
+// linked, while absence from `go tool nm` is advisory-only and stays
+// conservative (Reachable=true / unknown) rather than recommending a false
+// `not_affected` VEX statement.
 func CheckGoBinarySymbolReachability(
 	binaryPath, module string,
 	linkedSymbols map[string]bool,
@@ -254,9 +267,9 @@ func CheckGoBinarySymbolReachability(
 		BinaryPath:     binaryPath,
 		Module:         module,
 		VulnerableSyms: vulnerableSyms,
+		Reachable:      true, // Fail-safe default unless full inline-aware callgraph proves otherwise.
 	}
 	if len(vulnerableSyms) == 0 || len(linkedSymbols) == 0 {
-		res.Reachable = true
 		return res
 	}
 	for _, sym := range vulnerableSyms {
@@ -270,12 +283,10 @@ func CheckGoBinarySymbolReachability(
 	}
 	sort.Strings(res.ReachableSyms)
 	if len(res.ReachableSyms) > 0 {
-		res.Reachable = true
 		return res
 	}
-	res.Reachable = false
 	res.SuggestedVEXNote = fmt.Sprintf(
-		"not_affected (vulnerable_code_not_in_execute_path): none of %d vulnerable symbol(s) in %s are linked in %s",
+		"advisory: none of %d vulnerable symbol(s) in %s appeared in `go tool nm` output for %s (verify with govulncheck before claiming not_affected; inlined functions may not appear in nm)",
 		len(vulnerableSyms), module, binaryPath,
 	)
 	return res
