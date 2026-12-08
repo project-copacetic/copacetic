@@ -72,6 +72,7 @@ type RebuildContext struct {
 	GoVCSURL         string
 	ImageSourceLabel string // org.opencontainers.image.source OCI label
 	GitAuth          *gitauth.Store
+	GoModConfig      *gitauth.GoModConfig
 }
 
 // RebuildResult contains the outcome of a rebuild attempt.

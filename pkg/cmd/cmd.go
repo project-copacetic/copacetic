@@ -48,6 +48,11 @@ type patchArgs struct {
 	toolchainPatchLevel string
 	goVCSURL            string
 	gitAuth             []string
+	goPrivate           string
+	goProxy             string
+	goNoProxy           string
+	goNoSumDB           string
+	goNetrcFile         string
 	progress            string
 	inputOCILayout      string
 	ociDir              string
@@ -125,6 +130,11 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				ToolchainPatchLevel: ua.toolchainPatchLevel,
 				GoVCSURL:            ua.goVCSURL,
 				GitAuthSpecs:        ua.gitAuth,
+				GoPrivate:           ua.goPrivate,
+				GoProxy:             ua.goProxy,
+				GoNoProxy:           ua.goNoProxy,
+				GoNoSumDB:           ua.goNoSumDB,
+				GoNetrcFile:         ua.goNetrcFile,
 				Progress:            progressui.DisplayMode(ua.progress),
 				InputOCILayout:      ua.inputOCILayout,
 				OCIDir:              ua.ociDir,
@@ -173,6 +183,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			hasPrivateGoFlags := len(ua.gitAuth) > 0 || ua.goVCSURL != "" ||
+				ua.goPrivate != "" || ua.goProxy != "" || ua.goNoProxy != "" || ua.goNoSumDB != "" || ua.goNetrcFile != ""
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
@@ -180,8 +193,8 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				if cmd.Flags().Changed("chisel-release") {
 					return errors.New("--chisel-release cannot be used with --config")
 				}
-				if len(ua.gitAuth) > 0 || ua.goVCSURL != "" {
-					return errors.New("--git-auth and --go-vcs-url are not supported with --config (bulk mode)")
+				if hasPrivateGoFlags {
+					return errors.New("--git-auth, --go-vcs-url, and private Go module flags are not supported with --config (bulk mode)")
 				}
 
 				log.Info("Starting in bulk image patching mode...")
@@ -190,8 +203,8 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			}
 
 			if hasChart {
-				if len(ua.gitAuth) > 0 || ua.goVCSURL != "" {
-					return errors.New("--git-auth and --go-vcs-url are not supported with --chart")
+				if hasPrivateGoFlags {
+					return errors.New("--git-auth, --go-vcs-url, and private Go module flags are not supported with --chart")
 				}
 				if ua.chartVersion == "" || ua.chartRepo == "" {
 					return errors.New("--chart requires --chart-version and --chart-repo")
@@ -210,6 +223,13 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 					return err
 				}
 				opts.GitAuth = store
+			}
+			if ua.goPrivate != "" || ua.goProxy != "" || ua.goNoProxy != "" || ua.goNoSumDB != "" || ua.goNetrcFile != "" {
+				goModCfg, err := gitauth.NewGoModConfig(ua.goPrivate, ua.goProxy, ua.goNoProxy, ua.goNoSumDB, ua.goNetrcFile)
+				if err != nil {
+					return err
+				}
+				opts.GoModConfig = goModCfg
 			}
 
 			return patchImage(ctx, opts)
@@ -273,6 +293,16 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			"[EXPERIMENTAL] Override Go source repository and ref for binary rebuilds. Format: 'https://host/org/repo@ref'")
 		flags.StringArrayVar(&ua.gitAuth, "git-auth", nil,
 			"[EXPERIMENTAL] Scoped HTTPS Git authentication for private repositories (repeatable). Format: '<host[:port]/org/[repo]>=<token|header>:<env|file>:<source>'")
+		flags.StringVar(&ua.goPrivate, "go-private", "",
+			"[EXPERIMENTAL] GOPRIVATE pattern for private Go module dependencies during isolated binary rebuilds (e.g. 'github.com/myorg/*')")
+		flags.StringVar(&ua.goProxy, "go-proxy", "",
+			"[EXPERIMENTAL] GOPROXY value for isolated Go binary rebuilds (HTTPS URLs, 'direct', or 'off'; e.g. 'https://proxy.corp.com/go,off')")
+		flags.StringVar(&ua.goNoProxy, "go-noproxy", "",
+			"[EXPERIMENTAL] GONOPROXY override for isolated Go binary rebuilds (e.g. 'none' when mirroring private modules through --go-proxy)")
+		flags.StringVar(&ua.goNoSumDB, "go-nosumdb", "",
+			"[EXPERIMENTAL] GONOSUMDB pattern for private Go module dependencies during isolated binary rebuilds (e.g. 'github.com/myorg/*')")
+		flags.StringVar(&ua.goNetrcFile, "go-netrc-file", "",
+			"[EXPERIMENTAL] Path to a .netrc file mounted as a BuildKit secret only during isolated Go module fetch steps (never during compilation)")
 	} else {
 		// Set default values when experimental flags are not enabled
 		ua.pkgTypes = utils.PkgTypeOS

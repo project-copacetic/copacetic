@@ -66,6 +66,7 @@ type Options struct {
 	ToolchainPatchLevel string
 	GoVCSURL            string
 	GitAuth             *gitauth.Store
+	GoModConfig         *gitauth.GoModConfig
 
 	// EOL configuration
 	ExitOnEOL bool
@@ -212,6 +213,9 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			discoveryImageRef = opts.ImageName
 		}
 		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, discoveryImageRef, opts.GitAuth)
+		if opts.GoModConfig != nil {
+			langmgr.SetGoModConfig(languageManagers, opts.GoModConfig)
+		}
 		var langErrPkgsFromAllManagers []string
 		var combinedLangError error
 

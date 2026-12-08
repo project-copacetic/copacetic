@@ -128,8 +128,9 @@ func PatchChart(ctx context.Context, opts *types.Options) error {
 
 // validateChartOpts validates the options required for single chart patching.
 func validateChartOpts(opts *types.Options) error {
-	if opts.GitAuth != nil || len(opts.GitAuthSpecs) > 0 || opts.GoVCSURL != "" {
-		return fmt.Errorf("--git-auth and --go-vcs-url are not supported in chart patching mode")
+	if opts.GitAuth != nil || len(opts.GitAuthSpecs) > 0 || opts.GoVCSURL != "" ||
+		opts.GoModConfig != nil || opts.GoPrivate != "" || opts.GoProxy != "" || opts.GoNoProxy != "" || opts.GoNoSumDB != "" || opts.GoNetrcFile != "" {
+		return fmt.Errorf("--git-auth, --go-vcs-url, and private Go module flags are not supported in chart patching mode")
 	}
 	if opts.ChartName == "" {
 		return fmt.Errorf("chart name is required")

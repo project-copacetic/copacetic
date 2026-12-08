@@ -2,6 +2,8 @@ package patch
 
 import (
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/moby/buildkit/client"
@@ -346,7 +348,7 @@ func TestAttachGitAuthSessionAndOCIExportOptions(t *testing.T) {
 
 	require.NoError(t, attachGitAuthSession(&solveOpt, store))
 	require.Len(t, solveOpt.Session, 2)
-	assert.Same(t, store.Attachable(), solveOpt.Session[1])
+	assert.NotNil(t, solveOpt.Session[1])
 
 	// attachGitAuthSession must validate solveOpt.SourcePolicy before attaching.
 	unsafeOpt := authenticatedSolveOpt()
@@ -364,7 +366,28 @@ func TestAttachGitAuthSessionAndOCIExportOptions(t *testing.T) {
 	}, "example.com/app:patched")
 	require.NoError(t, err)
 	require.Len(t, exportOpts.ExtraSessionAttachables, 1)
-	assert.Same(t, store.Attachable(), exportOpts.ExtraSessionAttachables[0])
+	assert.NotNil(t, exportOpts.ExtraSessionAttachables[0])
+
+	// Netrc-only solves must also enforce the source-policy guard on both
+	// patch solves and OCI export solves.
+	netrcPath := filepath.Join(t.TempDir(), "netrc")
+	require.NoError(t, os.WriteFile(netrcPath, []byte("machine proxy.corp.com login svc password tok\n"), 0o600))
+	goModCfg, err := gitauth.NewGoModConfig("github.com/myorg/*", "", "", "", netrcPath)
+	require.NoError(t, err)
+
+	netrcUnsafeOpt := authenticatedSolveOpt()
+	netrcUnsafeOpt.SourcePolicy = unsafeOpt.SourcePolicy
+	require.Error(t, attachSecretSession(&netrcUnsafeOpt, nil, goModCfg))
+	assert.Len(t, netrcUnsafeOpt.Session, 1, "netrc secret provider must not be attached when policy is rejected")
+
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	require.NoError(t, os.WriteFile(policyPath, []byte(`{"rules":[{"action":"CONVERT","selector":{"identifier":"git://github.com/myorg/*"}}]}`), 0o600))
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", policyPath)
+	_, exportErr := ociExportOptions(t.Context(), &types.Options{
+		GoModConfig: goModCfg,
+	}, "example.com/app:patched")
+	require.Error(t, exportErr)
+	assert.Contains(t, exportErr.Error(), "cannot be used with --git-auth")
 }
 
 func TestValidateSourcePolicyForGitAuth(t *testing.T) {

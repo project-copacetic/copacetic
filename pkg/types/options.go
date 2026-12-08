@@ -59,6 +59,12 @@ type Options struct {
 	GoVCSURL            string
 	GitAuthSpecs        []string
 	GitAuth             *gitauth.Store
+	GoPrivate           string
+	GoProxy             string
+	GoNoProxy           string
+	GoNoSumDB           string
+	GoNetrcFile         string
+	GoModConfig         *gitauth.GoModConfig
 
 	// Generate specific
 	OutputContext string

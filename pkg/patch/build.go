@@ -42,19 +42,26 @@ func authenticatedSolveOpt() client.SolveOpt {
 	}
 }
 
-func attachGitAuthSession(solveOpt *client.SolveOpt, store *gitauth.Store) error {
-	if solveOpt == nil || store == nil || store.Empty() {
+func attachSecretSession(solveOpt *client.SolveOpt, store *gitauth.Store, goMod *gitauth.GoModConfig) error {
+	if solveOpt == nil {
+		return nil
+	}
+	attachable := gitauth.ComposeSecretProvider(store, goMod)
+	if attachable == nil {
 		return nil
 	}
 	// Validate the exact SourcePolicy attached to this SolveOpt right before
-	// attaching Git credentials so a policy rotation cannot bypass the guard.
+	// attaching any secret provider (--git-auth or --go-netrc-file) so a policy
+	// rewrite cannot redirect Git sources or expose session secrets.
 	if err := validateSourcePolicyForGitAuth(solveOpt.SourcePolicy); err != nil {
 		return err
 	}
-	if attachable := store.Attachable(); attachable != nil {
-		solveOpt.Session = append(solveOpt.Session, attachable)
-	}
+	solveOpt.Session = append(solveOpt.Session, attachable)
 	return nil
+}
+
+func attachGitAuthSession(solveOpt *client.SolveOpt, store *gitauth.Store) error {
+	return attachSecretSession(solveOpt, store, nil)
 }
 
 // createBuildConfig creates the build configuration for patching.
