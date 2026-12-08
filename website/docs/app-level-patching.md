@@ -658,19 +658,23 @@ Copa separates two responsibilities:
 1. **Mutation, provenance truth & built-in guardrails (Copa):**
    - Scope updates to exact reported package paths and enforce before/after inventory checks (Python site-packages and Go `go.mod`) plus `.NET` lockstep alignment (`Microsoft.IdentityModel.*` on the same major line).
    - Check upstream registry release health (PyPI yanked, npm deprecated, NuGet unlisted/deprecated) and advance past yanked minimum patches on the same line when a healthy follow-up exists.
-   - Verify rebuilt Go binaries for critical build settings and `DefaultGODEBUG` parity.
-   - Surface version-boundary `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` JSON plans.
+   - Verify rebuilt Go binaries for critical build settings (`CGO_ENABLED`, `-tags`, `-buildmode`, `-ldflags`, `GOEXPERIMENT`, `GOAMD64`/`GOARM`/`GOARM64`) and warn on `DefaultGODEBUG` behavioral drift.
+   - Surface advisory-driven `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` plans.
    - Only emit OpenVEX `fixed` statements for positively verified advisories.
 2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
 
 ### Recommended CI Recipe (Candidate Digest + Differential Contract Test)
 
 ```bash
+set -euo pipefail
+
 export COPA_EXPERIMENTAL=1
 export BASE_IMAGE="ghcr.io/org/app@sha256:<original-digest>"
-export CANDIDATE_TAG="1.2.3-copa-candidate"
+# Use a unique write-once tag per CI run/attempt so concurrent pipelines never
+# overwrite the candidate tag before digest resolution.
+export CANDIDATE_TAG="1.2.3-copa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
-# 1. Inspect the machine-readable patch plan (including behaviorWarnings) before mutating anything
+# 1. Inspect the patch plan (including behaviorWarnings) before mutating anything
 copa patch -i "$BASE_IMAGE" -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
 
 # 2. Patch to an immutable candidate tag (never overwrite a live production tag in-place)
@@ -697,5 +701,5 @@ diff -u orig.out cand.out
 
 If contract tests or canary traffic reveal that a specific community patch release breaks your workload:
 
-- **Keep the original base digest in production** (never overwrite live tags in-place) and filter the offending CVE out of the scanner report (for example, via `.trivyignore`) before patching if you want the remaining fixes to ship.
+- **Keep the original base digest in production** (never overwrite live tags in-place). To temporarily skip the offending package while shipping other fixes, exclude **all** advisories targeting that package/path (and any lockstep-family siblings that would otherwise pull it along) in your scanner report (for example, via `.trivyignore` or a filtered scan report), then re-run contract tests on the new candidate digest before promotion.
 - **Never silently report a skipped package as fixed:** Unpatched or skipped packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
