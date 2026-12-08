@@ -450,6 +450,42 @@ copa patch -i calico/node:v3.31.4 --pkg-types library \
 
 If all four steps fail, Copa falls back to generating a synthetic `go.mod` from the binary's embedded dependency list, which may produce a partial rebuild.
 
+##### Private Repositories (`--git-auth`)
+
+To patch Go binaries whose application source repository is private (with publicly downloadable Go module dependencies), pass scoped HTTPS credentials with `--git-auth` (requires `COPA_EXPERIMENTAL=1`):
+
+```bash
+export COPA_EXPERIMENTAL=1
+export GITHUB_TOKEN=ghp_...
+
+# Auto-discovers repo + commit from binary VCS metadata or OCI labels.
+# GITHUB_TOKEN is only attached when the resolved repo matches github.com/myorg/*.
+copa patch \
+    -i ghcr.io/myorg/myapp:v1.2.3 \
+    -r scan.json \
+    -t v1.2.3-patched \
+    --pkg-types os,library \
+    --git-auth github.com/myorg/=token:env:GITHUB_TOKEN
+```
+
+Syntax (repeatable):
+
+```text
+--git-auth <host[:port]/org/[repo]>=<token|header>:<env|file>:<source>
+```
+
+- `token` sends HTTP Basic authentication with username `x-access-token` (GitHub PAT / `GITHUB_TOKEN`).
+- `header` sends a full HTTP `Authorization` header value such as `Bearer <token>` or `Basic <base64>` (GitLab, Azure DevOps, Bitbucket, custom forges).
+- `env:<VAR>` reads the secret from an environment variable; `file:<PATH>` reads it from a file. Raw credentials are never passed on the command line or embedded in `--go-vcs-url`.
+- Trailing slash (`github.com/myorg/`) matches repositories under that namespace; no trailing slash (`github.com/myorg/myapp`) matches only that exact repository.
+- Non-GitHub hosts are authorized when matched by `--git-auth` and require either an `org.opencontainers.image.source` OCI label or an explicit `--go-vcs-url`.
+
+Security notes:
+- Credentials are attached only to BuildKit's `llb.Git` checkout using opaque per-entry session secret IDs, with submodules disabled (`GitSkipSubmodules`), and are never mounted into compilation containers or exported image layers.
+- Scope prefixes control initial remote selection and credential binding (not a network redirect firewall); use read-only, repository-scoped tokens with a trusted BuildKit daemon and Git forge.
+- `--git-auth` is currently supported for single-image patching (including multi-platform and `--oci-dir`) and is rejected in bulk (`--config`) and Helm chart (`--chart`) modes.
+- Private Go module dependencies are not yet supported (Phase 1 only authenticates the application repository checkout). Because `go mod download` and `go mod tidy` run in module mode against the default Go proxy, do not use `--git-auth` on repositories with private module dependencies — even if vendored — as private module paths may be queried against the public Go proxy.
+
 ##### Recommended: Embed VCS Metadata
 
 While Copa now has fallbacks for stripped binaries, embedding VCS metadata remains the recommended approach for the most reliable rebuilds. The Go toolchain automatically embeds VCS metadata when building inside a git repository (default since Go 1.18).
