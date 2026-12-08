@@ -233,3 +233,39 @@ func policyAllowsUnchanged(ctx context.Context, policy *policytypes.Policy, id s
 	}
 	return !mutated && op.Identifier == id, nil
 }
+
+// validateSourcePolicyForGitAuth rejects BuildKit source policies that could
+// rewrite or mutate non-image (Git) sources when --git-auth is active.
+// Only CONVERT rules that are provably image-only (non-REGEX docker-image://
+// selector, docker-image:// destination when present, and no Git auth attr
+// overrides) are permitted alongside --git-auth.
+func validateSourcePolicyForGitAuth(policy *policytypes.Policy) error {
+	if policy == nil {
+		return nil
+	}
+	for _, rule := range policy.Rules {
+		if rule == nil || rule.Action != policytypes.PolicyAction_CONVERT {
+			continue
+		}
+		if rule.Selector == nil {
+			return fmt.Errorf("source policy CONVERT rule without selector cannot be used with --git-auth")
+		}
+		if rule.Selector.MatchType == policytypes.MatchType_REGEX {
+			return fmt.Errorf("source policy REGEX CONVERT rule %q cannot be used with --git-auth because it may rewrite Git remotes outside their configured scope", rule.Selector.Identifier)
+		}
+		if !strings.HasPrefix(rule.Selector.Identifier, imageSourceScheme) {
+			return fmt.Errorf("source policy CONVERT rule %q cannot be used with --git-auth because rewriting Git remotes can send credentials outside their configured scope", rule.Selector.Identifier)
+		}
+		if rule.Updates != nil {
+			if rule.Updates.Identifier != "" && !strings.HasPrefix(rule.Updates.Identifier, imageSourceScheme) {
+				return fmt.Errorf("source policy CONVERT rule %q updating to non-image destination %q cannot be used with --git-auth", rule.Selector.Identifier, rule.Updates.Identifier)
+			}
+			for attrKey := range rule.Updates.Attrs {
+				if strings.HasPrefix(attrKey, "git.") || strings.Contains(attrKey, "auth") {
+					return fmt.Errorf("source policy CONVERT rule %q updating attribute %q cannot be used with --git-auth", rule.Selector.Identifier, attrKey)
+				}
+			}
+		}
+	}
+	return nil
+}

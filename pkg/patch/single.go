@@ -386,6 +386,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
+	if err := attachGitAuthSession(&buildConfig.SolveOpt, opts.GitAuth); err != nil {
+		return nil, err
+	}
 	if opts.OCISource != nil {
 		prepareOCISourceSolve(&buildConfig.SolveOpt, opts.OCISource)
 	} else {

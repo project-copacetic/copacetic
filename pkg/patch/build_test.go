@@ -5,7 +5,10 @@ import (
 	"testing"
 
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/session/auth"
 	sourcepolicy "github.com/moby/buildkit/sourcepolicy/pb"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
+	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -329,4 +332,72 @@ func TestCreateBuildConfigDoesNotCopyStaleSourceLineage(t *testing.T) {
 	assert.Equal(t, "https://example.com/source", attrs["annotation.org.opencontainers.image.source"])
 	assert.NotContains(t, attrs, "annotation.sh.copa.patch.origin.name")
 	assert.NotContains(t, attrs, "annotation.sh.copa.patch.origin.digest")
+}
+
+func TestAttachGitAuthSessionAndOCIExportOptions(t *testing.T) {
+	t.Setenv("TEST_SESSION_GIT_TOK", "tok-123")
+	store, err := gitauth.ParseSpecs([]string{"github.com/myorg/=token:env:TEST_SESSION_GIT_TOK"})
+	require.NoError(t, err)
+
+	solveOpt := authenticatedSolveOpt()
+	require.Len(t, solveOpt.Session, 1)
+	_, hasRegistryAuth := solveOpt.Session[0].(auth.AuthServer)
+	assert.True(t, hasRegistryAuth)
+
+	require.NoError(t, attachGitAuthSession(&solveOpt, store))
+	require.Len(t, solveOpt.Session, 2)
+	assert.Same(t, store.Attachable(), solveOpt.Session[1])
+
+	// attachGitAuthSession must validate solveOpt.SourcePolicy before attaching.
+	unsafeOpt := authenticatedSolveOpt()
+	unsafeOpt.SourcePolicy = &sourcepolicy.Policy{
+		Rules: []*sourcepolicy.Rule{{
+			Action:   sourcepolicy.PolicyAction_CONVERT,
+			Selector: &sourcepolicy.Selector{Identifier: ".*", MatchType: sourcepolicy.MatchType_REGEX},
+		}},
+	}
+	require.Error(t, attachGitAuthSession(&unsafeOpt, store))
+	assert.Len(t, unsafeOpt.Session, 1, "secret provider must not be attached when policy is rejected")
+
+	exportOpts, err := ociExportOptions(t.Context(), &types.Options{
+		GitAuth: store,
+	}, "example.com/app:patched")
+	require.NoError(t, err)
+	require.Len(t, exportOpts.ExtraSessionAttachables, 1)
+	assert.Same(t, store.Attachable(), exportOpts.ExtraSessionAttachables[0])
+}
+
+func TestValidateSourcePolicyForGitAuth(t *testing.T) {
+	// Image-only non-REGEX CONVERT rules are fine with --git-auth.
+	require.NoError(t, validateSourcePolicyForGitAuth(&sourcepolicy.Policy{
+		Rules: []*sourcepolicy.Rule{
+			{
+				Action:   sourcepolicy.PolicyAction_CONVERT,
+				Selector: &sourcepolicy.Selector{Identifier: "docker-image://docker.io/library/*"},
+				Updates:  &sourcepolicy.Update{Identifier: "docker-image://mirror.corp.com/library/*"},
+			},
+			{
+				Action:   sourcepolicy.PolicyAction_DENY,
+				Selector: &sourcepolicy.Selector{Identifier: "git://evil.example.com/*"},
+			},
+		},
+	}))
+
+	// Git, wildcard, REGEX, or non-image destination CONVERT rules must be rejected.
+	badRules := []*sourcepolicy.Rule{
+		{Action: sourcepolicy.PolicyAction_CONVERT, Selector: &sourcepolicy.Selector{Identifier: "git://github.com/org/*"}},
+		{Action: sourcepolicy.PolicyAction_CONVERT, Selector: &sourcepolicy.Selector{Identifier: "https://github.com/org/*"}},
+		{Action: sourcepolicy.PolicyAction_CONVERT, Selector: &sourcepolicy.Selector{Identifier: "*"}},
+		{Action: sourcepolicy.PolicyAction_CONVERT, Selector: &sourcepolicy.Selector{Identifier: "^git://github\\.com/org/.*", MatchType: sourcepolicy.MatchType_REGEX}},
+		{
+			Action:   sourcepolicy.PolicyAction_CONVERT,
+			Selector: &sourcepolicy.Selector{Identifier: "docker-image://example.com/app:1"},
+			Updates:  &sourcepolicy.Update{Identifier: "git://mirror.example.com/repo"},
+		},
+	}
+	for _, rule := range badRules {
+		err := validateSourcePolicyForGitAuth(&sourcepolicy.Policy{Rules: []*sourcepolicy.Rule{rule}})
+		require.Error(t, err, "expected CONVERT rule %+v to be rejected with --git-auth", rule)
+		assert.Contains(t, err.Error(), "cannot be used with --git-auth")
+	}
 }

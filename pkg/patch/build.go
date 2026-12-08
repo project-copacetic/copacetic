@@ -14,6 +14,8 @@ import (
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/auth/authprovider"
 	sourcepolicy "github.com/moby/buildkit/sourcepolicy/pb"
+
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 )
 
 const (
@@ -38,6 +40,21 @@ func authenticatedSolveOpt() client.SolveOpt {
 		Frontend: "",
 		Session:  []session.Attachable{authprovider.NewDockerAuthProvider(authConfig)},
 	}
+}
+
+func attachGitAuthSession(solveOpt *client.SolveOpt, store *gitauth.Store) error {
+	if solveOpt == nil || store == nil || store.Empty() {
+		return nil
+	}
+	// Validate the exact SourcePolicy attached to this SolveOpt right before
+	// attaching Git credentials so a policy rotation cannot bypass the guard.
+	if err := validateSourcePolicyForGitAuth(solveOpt.SourcePolicy); err != nil {
+		return err
+	}
+	if attachable := store.Attachable(); attachable != nil {
+		solveOpt.Session = append(solveOpt.Session, attachable)
+	}
+	return nil
 }
 
 // createBuildConfig creates the build configuration for patching.

@@ -11,12 +11,14 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	buildkitclient "github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/gitauth"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
@@ -135,6 +137,22 @@ func waitForPatchShutdown(done <-chan error, canceled bool) (bool, error) {
 
 // patchWithContext orchestrates the main patching workflow.
 func patchWithContext(ctx context.Context, opts *types.Options) error {
+	if opts.GitAuth == nil && len(opts.GitAuthSpecs) > 0 {
+		store, parseErr := gitauth.ParseSpecs(opts.GitAuthSpecs)
+		if parseErr != nil {
+			return parseErr
+		}
+		copied := *opts
+		copied.GitAuth = store
+		opts = &copied
+	}
+	if opts.GitAuth != nil && !opts.GitAuth.Empty() {
+		if policy, policyErr := readSourcePolicy(); policyErr != nil {
+			return policyErr
+		} else if err := validateSourcePolicyForGitAuth(policy); err != nil {
+			return err
+		}
+	}
 	// A source policy can select a different registry or daemon input. Layout
 	// input is read only from the layout, where Image only selects an image,
 	// so the policy applies to its tooling sources but not to that selector.
@@ -602,7 +620,7 @@ func ociExportOptions(ctx context.Context, opts *types.Options, outputReference 
 	if err != nil {
 		return buildkit.OCILayoutExportOptions{}, err
 	}
-	return buildkit.OCILayoutExportOptions{
+	exportOpts := buildkit.OCILayoutExportOptions{
 		Compression:      compression,
 		ForceCompression: opts.ForceCompression,
 		OutputReference:  outputReference,
@@ -614,7 +632,16 @@ func ociExportOptions(ctx context.Context, opts *types.Options, outputReference 
 		},
 		Atomic:       opts.OCISource != nil,
 		SourcePolicy: sourcePolicy,
-	}.WithContext(ctx), nil
+	}
+	if opts.GitAuth != nil && !opts.GitAuth.Empty() {
+		if err := validateSourcePolicyForGitAuth(sourcePolicy); err != nil {
+			return buildkit.OCILayoutExportOptions{}, err
+		}
+		if attachable := opts.GitAuth.Attachable(); attachable != nil {
+			exportOpts.ExtraSessionAttachables = []session.Attachable{attachable}
+		}
+	}
+	return exportOpts.WithContext(ctx), nil
 }
 
 // resolvePatchNames separates the selected source's optional name from the

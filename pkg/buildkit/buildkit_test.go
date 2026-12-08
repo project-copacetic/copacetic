@@ -35,7 +35,9 @@ import (
 	exptypes "github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/session"
+	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/session/auth/authprovider"
+	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -2396,6 +2398,19 @@ func TestEnsureAuthSessionAttachesDockerCredentials(t *testing.T) {
 
 		require.Len(t, solveOpt.Session, 1)
 		assert.Same(t, supplied, solveOpt.Session[0], "the caller's session must not be replaced")
+	})
+
+	t.Run("preserves non-auth attachables and still appends Docker auth", func(t *testing.T) {
+		secretProvider := secretsprovider.FromMap(map[string][]byte{"copa-git-auth-0": []byte("tok")})
+		solveOpt := &client.SolveOpt{Session: []session.Attachable{secretProvider}}
+
+		ensureAuthSession(solveOpt)
+
+		require.Len(t, solveOpt.Session, 2,
+			"a secret provider must not suppress Docker registry credentials on OCI export solves")
+		assert.Same(t, secretProvider, solveOpt.Session[0])
+		_, hasAuth := solveOpt.Session[1].(auth.AuthServer)
+		assert.True(t, hasAuth, "second attachable should provide Docker registry auth")
 	})
 
 	t.Run("tolerates a nil solveOpt", func(t *testing.T) {
