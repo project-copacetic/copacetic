@@ -79,8 +79,6 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 
 	var warnings []BehaviorWarning
 	seenTitle := make(map[string]bool)
-	seenCWE := make(map[string]bool)
-	var allCWEs []string
 
 	// Sort advisories deterministically by ID.
 	sortedAdv := make([]AdvisoryContext, len(advisories))
@@ -89,39 +87,45 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 		return sortedAdv[i].ID < sortedAdv[j].ID
 	})
 
+	var untitledCWEs []string
+	seenUntitledCWE := make(map[string]bool)
 	for _, adv := range sortedAdv {
 		title := strings.TrimSpace(adv.Title)
-		if title != "" && !seenTitle[title] {
-			seenTitle[title] = true
-			// Attach the first matching CWE's rollout hint if this advisory carries one.
-			var rolloutHint string
-			for _, rawCWE := range adv.CweIDs {
-				if hint, ok := cweClassHints[strings.ToUpper(strings.TrimSpace(rawCWE))]; ok {
-					rolloutHint = hint.rolloutHint
-					break
+		if title != "" {
+			if !seenTitle[title] {
+				seenTitle[title] = true
+				// Attach the first matching CWE's rollout hint if this advisory carries one.
+				var rolloutHint string
+				for _, rawCWE := range adv.CweIDs {
+					if hint, ok := cweClassHints[strings.ToUpper(strings.TrimSpace(rawCWE))]; ok {
+						rolloutHint = hint.rolloutHint
+						break
+					}
 				}
+				warnings = append(warnings, BehaviorWarning{
+					Evidence:          "advisory_summary",
+					AdvisoryID:        adv.ID,
+					Summary:           title,
+					RolloutHint:       rolloutHint,
+					UpstreamReference: strings.TrimSpace(adv.PrimaryURL),
+				})
 			}
-			warnings = append(warnings, BehaviorWarning{
-				Evidence:          "advisory_summary",
-				AdvisoryID:        adv.ID,
-				Summary:           title,
-				RolloutHint:       rolloutHint,
-				UpstreamReference: strings.TrimSpace(adv.PrimaryURL),
-			})
+			continue
 		}
+		// Advisory has no Title: collect its CWEs for per-advisory CWE fallback.
 		for _, rawCWE := range adv.CweIDs {
 			c := strings.ToUpper(strings.TrimSpace(rawCWE))
-			if c != "" && !seenCWE[c] {
-				seenCWE[c] = true
-				allCWEs = append(allCWEs, c)
+			if c != "" && !seenUntitledCWE[c] {
+				seenUntitledCWE[c] = true
+				untitledCWEs = append(untitledCWEs, c)
 			}
 		}
 	}
 
-	// If no advisory carried a Title, emit CWE-class hints directly.
-	if len(warnings) == 0 {
-		sort.Strings(allCWEs)
-		for _, cwe := range allCWEs {
+	// Emit CWE-class hints for any untitled advisory that carried a recognized CWE.
+	if len(untitledCWEs) > 0 {
+		sort.Strings(untitledCWEs)
+		for _, cwe := range untitledCWEs {
 			if hint, ok := cweClassHints[cwe]; ok {
 				warnings = append(warnings, BehaviorWarning{
 					Evidence:    "cwe_class_hint",

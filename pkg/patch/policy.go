@@ -37,6 +37,13 @@ type PatchPlan struct {
 // BuildPatchPlan converts a parsed UpdateManifest into a deterministic,
 // machine-readable PatchPlan grouped by (class, type, name, pkgPath).
 func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest) *PatchPlan {
+	return BuildPatchPlanWithOptions(image, platform, manifest, "")
+}
+
+// BuildPatchPlanWithOptions builds a dry-run patch plan reflecting runtime
+// policy such as toolchainPatchLevel (Go stdlib updates are skipped unless
+// toolchainPatchLevel is explicitly set).
+func BuildPatchPlanWithOptions(image, platform string, manifest *unversioned.UpdateManifest, toolchainPatchLevel string) *PatchPlan {
 	plan := &PatchPlan{
 		Image:    image,
 		Platform: platform,
@@ -55,7 +62,7 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 	}
 
 	type planKey struct {
-		class, pkgType, name, pkgPath, target string
+		class, pkgType, name, pkgPath, installed, target string
 	}
 	byKey := make(map[planKey]*PatchPlanEntry)
 	advCtxByKey := make(map[planKey][]AdvisoryContext)
@@ -70,11 +77,15 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 			status := "planned"
 			if target == "" {
 				status = "skipped"
-			} else if c == utils.LangPackages && u.Type != "" && !supportedLangTypes[u.Type] {
+			} else if c == utils.LangPackages && (u.Type == "" || !supportedLangTypes[u.Type]) {
+				status = "skipped"
+				target = ""
+			} else if c == utils.LangPackages && (u.Type == utils.GoBinary || u.Type == utils.GoModules) && u.Name == "stdlib" && toolchainPatchLevel == "" {
+				// Go stdlib patching requires explicit --toolchain-patch-level opt-in.
 				status = "skipped"
 				target = ""
 			}
-			k := planKey{c, u.Type, u.Name, u.PkgPath, target}
+			k := planKey{c, u.Type, u.Name, u.PkgPath, u.InstalledVersion, target}
 			entry, exists := byKey[k]
 			if !exists {
 				entry = &PatchPlanEntry{
@@ -126,6 +137,9 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 		}
 		if a.PkgPath != b.PkgPath {
 			return a.PkgPath < b.PkgPath
+		}
+		if a.InstalledVersion != b.InstalledVersion {
+			return a.InstalledVersion < b.InstalledVersion
 		}
 		return a.TargetVersion < b.TargetVersion
 	})

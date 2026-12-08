@@ -104,4 +104,41 @@ func TestEvaluateBehaviorWarnings_ArbitraryPackageAdvisoryAndCWEFallback(t *test
 	assert.Equal(t, "cwe_class_hint", cweWarnings[0].Evidence)
 	assert.Equal(t, "CWE-444", cweWarnings[0].CWE)
 	assert.Equal(t, "CWE-601", cweWarnings[1].CWE)
+
+	// Per-advisory fallback: a titled advisory must not suppress an untitled advisory's CWE hint.
+	mixedWarnings := EvaluateBehaviorWarnings("1.0.0", "1.0.1", []AdvisoryContext{
+		{ID: "CVE-2026-1111", Title: "HTTP smuggling fix", CweIDs: []string{"CWE-444"}},
+		{ID: "CVE-2026-2222", CweIDs: []string{"CWE-347"}},
+	})
+	require.Len(t, mixedWarnings, 2)
+	assert.Equal(t, "advisory_summary", mixedWarnings[0].Evidence)
+	assert.Equal(t, "cwe_class_hint", mixedWarnings[1].Evidence)
+	assert.Equal(t, "CWE-347", mixedWarnings[1].CWE)
+}
+
+func TestBuildPatchPlanWithOptions_StdlibAndEmptyType(t *testing.T) {
+	manifest := &unversioned.UpdateManifest{
+		LangUpdates: unversioned.LangUpdatePackages{
+			{Name: "stdlib", Type: utils.GoBinary, Class: utils.LangPackages, InstalledVersion: "1.21.5", FixedVersion: "1.21.13", VulnerabilityID: "CVE-2024-0001"},
+			{Name: "mystery", Type: "", Class: utils.LangPackages, InstalledVersion: "1.0.0", FixedVersion: "1.0.1", VulnerabilityID: "CVE-2024-0002"},
+		},
+	}
+
+	planDefault := BuildPatchPlanWithOptions("img:1", "linux/amd64", manifest, "")
+	require.Len(t, planDefault.Entries, 2)
+	for _, e := range planDefault.Entries {
+		assert.Equal(t, "skipped", e.Status, "entry %s should be skipped by default", e.Name)
+		assert.Empty(t, e.TargetVersion)
+	}
+
+	planWithToolchain := BuildPatchPlanWithOptions("img:1", "linux/amd64", manifest, "patch")
+	require.Len(t, planWithToolchain.Entries, 2)
+	for _, e := range planWithToolchain.Entries {
+		if e.Name == "stdlib" {
+			assert.Equal(t, "planned", e.Status)
+			assert.Equal(t, "1.21.13", e.TargetVersion)
+		} else {
+			assert.Equal(t, "skipped", e.Status)
+		}
+	}
 }

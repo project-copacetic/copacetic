@@ -194,7 +194,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 	if langOnlyMode {
 		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
-		st := config.ImageState
+		st := *currentSuppliedImageState(config)
 		patchedImageState = &st
 	} else {
 		// Create package manager helper (requires OS metadata in the report)

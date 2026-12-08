@@ -173,6 +173,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			}
 
 			if hasConfig {
+				if ua.dryRun {
+					return errors.New("--dry-run cannot be used with --config")
+				}
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
 				}
@@ -186,6 +189,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			}
 
 			if hasChart {
+				if ua.dryRun {
+					return errors.New("--dry-run cannot be used with --chart")
+				}
 				if ua.chartVersion == "" || ua.chartRepo == "" {
 					return errors.New("--chart requires --chart-version and --chart-repo")
 				}
