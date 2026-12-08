@@ -486,7 +486,7 @@ func (nm *nodejsManager) upgradePackages(
 				log.Warnf("Path %s does not appear to be a valid Node.js project (missing package.json?), skipping.", appPath)
 				for i := range userAppUpdates {
 					u := &userAppUpdates[i]
-					if pkgDir := nodePackageDirFromPkgPath(u.PkgPath); pkgDir != "" && strings.HasPrefix(pkgDir, appPath+"/") {
+					if pkgDir := nodePackageDirFromPkgPath(u.PkgPath); pkgDir != "" && nodePkgDirOwnedByApp(pkgDir, appPath) {
 						nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("invalid Node.js project at %s", appPath))
 					}
 				}
@@ -576,6 +576,17 @@ func nodePackageDirFromPkgPath(pkgPath string) string {
 	return cleaned
 }
 
+// nodePkgDirOwnedByApp returns true when pkgDir resides inside appDir's own
+// node_modules tree (e.g. /app/node_modules/...), excluding separate child
+// projects like /app/admin/node_modules/... when appDir is /app.
+func nodePkgDirOwnedByApp(pkgDir, appDir string) bool {
+	if pkgDir == "" || appDir == "" {
+		return false
+	}
+	base := strings.TrimRight(appDir, "/")
+	return strings.HasPrefix(pkgDir, base+"/node_modules/")
+}
+
 // scopedNodeReplaceScript is a static POSIX sh script executed via llb.Args
 // (never interpolated with report data) to replace a single Node.js package
 // directory safely:
@@ -651,6 +662,11 @@ tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components
 rm -f "$TARBALL_FILE"
 
 if [ -n "$NESTED_BACKUP" ]; then
+  if [ -e "$PKG_DIR/node_modules" ]; then
+    echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies at $PKG_DIR" >&2
+    rm -rf "$NESTED_BACKUP"
+    exit 1
+  fi
   mv "$NESTED_BACKUP/node_modules" "$PKG_DIR/node_modules"
   rmdir "$NESTED_BACKUP"
 fi
@@ -735,6 +751,11 @@ while IFS= read -r dir; do
     rm -rf "$dir" && mkdir -p "$dir"
     tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$dir"
     if [ -n "$NESTED_BACKUP" ]; then
+      if [ -e "$dir/node_modules" ]; then
+        echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies in $dir" >&2
+        rm -rf "$NESTED_BACKUP" "$DIRS_FILE" "$TARBALL_FILE"
+        exit 1
+      fi
       mv "$NESTED_BACKUP/node_modules" "$dir/node_modules"
       rmdir "$NESTED_BACKUP"
     fi
@@ -870,8 +891,8 @@ func (nm *nodejsManager) installNodePackages(
 				log.Warnf("Skipping %s@%s: invalid PkgPath %q", u.Name, u.FixedVersion, u.PkgPath)
 				continue
 			}
-			// Only apply updates whose PkgPath belongs to this app directory.
-			if !strings.HasPrefix(pkgDir, workDir+"/") {
+			// Only apply updates whose PkgPath belongs to this app's own node_modules tree.
+			if !nodePkgDirOwnedByApp(pkgDir, workDir) {
 				continue
 			}
 			replaceArgs := buildScopedNodeReplaceArgs(pkgDir, u.Name, u.InstalledVersion, u.FixedVersion)
@@ -1104,7 +1125,7 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 					}
 					continue
 				}
-				if !strings.HasPrefix(pkgDir, pkgPath+"/") {
+				if !nodePkgDirOwnedByApp(pkgDir, pkgPath) {
 					continue
 				}
 			}
@@ -1166,9 +1187,13 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 		}
 
 		// Read back and verify every update belonging to this app before adopting
-		// candidate. If any verification fails, reject candidate (and fail unless
-		// --ignore-errors is set).
-		verifiedCount := 0
+		// candidate. If any verification fails, reject the whole candidate batch
+		// and invalidate its outcomes so unverified writes are never exported.
+		type verifiedResult struct {
+			update   *unversioned.UpdatePackage
+			observed string
+		}
+		var verified []verifiedResult
 		var verifyErr error
 		for i := range appUpdates {
 			u := &appUpdates[i]
@@ -1184,14 +1209,23 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 					verifyErr = fmt.Errorf("tooling Node.js verification failed: %s", reason)
 				}
 			} else {
-				nm.recordOutcome(u, observed, unversioned.TargetStatusVerified, "")
-				verifiedCount++
+				verified = append(verified, verifiedResult{update: u, observed: observed})
 			}
 		}
-		if verifyErr != nil && !ignoreErrors {
-			return currentState, verifyErr
+		if verifyErr != nil {
+			for _, v := range verified {
+				nm.recordOutcome(v.update, "", unversioned.TargetStatusFailed, "rolled back due to batch verification failure")
+			}
+			if !ignoreErrors {
+				return currentState, verifyErr
+			}
+			log.Warnf("Tooling Node.js verification failed in %s (ignored; discarding unverified candidate): %v", pkgPath, verifyErr)
+			continue
 		}
-		if verifiedCount > 0 {
+		for _, v := range verified {
+			nm.recordOutcome(v.update, v.observed, unversioned.TargetStatusVerified, "")
+		}
+		if len(verified) > 0 {
 			state = candidate
 		}
 	}
@@ -1338,7 +1372,7 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 					}
 					continue
 				}
-				if !strings.HasPrefix(pkgDir, pkgPath+"/") {
+				if !nodePkgDirOwnedByApp(pkgDir, pkgPath) {
 					continue
 				}
 			}

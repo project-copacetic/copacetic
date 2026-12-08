@@ -146,4 +146,34 @@ func TestAdvisorySatisfiedByVersion_PrereleaseDoesNotSatisfyStableFix(t *testing
 	assert.False(t, AdvisorySatisfiedByVersion("1.2.3.post1", "1.2.3.post1.dev1"))
 	selectedPost := SelectOptimalVersionForAdvisories("1.2.2", []string{"1.2.3", "1.2.3.post1"}, utils.PatchTypePatch)
 	assert.Equal(t, "1.2.3.post1", selectedPost)
+
+	// Exact-match must not bypass the highest-fix check on the same branch.
+	assert.False(t, AdvisorySatisfiedByVersion("1.2.4-beta.1, 1.2.4", "1.2.4-beta.1"))
+	assert.True(t, AdvisorySatisfiedByVersion("1.2.4-beta.1, 1.2.4", "1.2.4"))
+}
+
+func TestSelectOptimalVersionForAdvisories_MajorAndMinorPolicies(t *testing.T) {
+	// CoreDNS quic-go under minor: prefer same-minor backport 0.37.7 over 0.59.1.
+	gotQuic := SelectOptimalVersionForAdvisories(
+		"v0.37.4",
+		[]string{"0.42.0", "0.49.1, 0.54.1", "0.40.1, 0.39.4, 0.38.2, 0.37.7", "0.48.2", "0.57.0", "0.59.1"},
+		utils.PatchTypeMinor,
+	)
+	assert.Equal(t, "0.37.7", gotQuic)
+
+	// npm tar 7.5.11 under major with linear fixes: pick 8.0.2 to cover 8.x fixes too.
+	gotTar := SelectOptimalVersionForAdvisories(
+		"7.5.11",
+		[]string{"7.5.16", "7.5.24", "8.0.0", "8.0.2"},
+		utils.PatchTypeMajor,
+	)
+	assert.Equal(t, "8.0.2", gotTar)
+
+	// npm cross-spawn 7.0.3 under major with comma-separated branches: pick 7.1.1 covering all 3 advisories.
+	gotSpawn := SelectOptimalVersionForAdvisories(
+		"7.0.3",
+		[]string{"7.0.5, 6.0.6", "7.1.0, 6.0.7", "7.1.1, 6.0.8"},
+		utils.PatchTypeMajor,
+	)
+	assert.Equal(t, "7.1.1", gotSpawn)
 }

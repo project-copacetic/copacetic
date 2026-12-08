@@ -1404,7 +1404,7 @@ func (gm *golangManager) attemptBinaryRebuild(
 		}
 	}
 
-	if totalRebuilt < totalAttempted || missingReportedBinaries {
+	if totalRebuilt < totalAttempted || len(rebuildFailures) > 0 || missingReportedBinaries {
 		log.Warnf("Partial patch: %d/%d attempted binaries rebuilt (missingReported=%v). Failed: %v", totalRebuilt, totalAttempted, missingReportedBinaries, rebuildFailures)
 		// Any failed or undetected binary leaves its requested module/stdlib updates
 		// unverified at the image level; report package names so VEX does not claim fixed.

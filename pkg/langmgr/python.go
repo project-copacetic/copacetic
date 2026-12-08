@@ -137,6 +137,18 @@ const staleSitePackagesCleanupScript = `sp="$1"; shift; ` +
 // wheels write "python_dotenv-1.0.1.dist-info" and "jaraco.context-5.3.0.dist-info",
 // older installs keep the original case, and Trivy reports "python-dotenv".
 // The glob ignores case and treats any run of "-", "_" and "." as one separator,
+var pep503SeparatorRe = regexp.MustCompile(`[-_.]+`)
+
+// normalizePythonPackageName applies PEP 503 name normalization (lowercase,
+// collapsing runs of '-', '_', and '.' into a single '-') so METADATA names
+// like "PyYAML" or "typing_extensions" match scanner report names like "pyyaml"
+// or "typing-extensions".
+func normalizePythonPackageName(name string) string {
+	return pep503SeparatorRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
+}
+
+// distInfoNameGlob builds a shell glob matching PEP 503 equivalent distribution
+// names (case-insensitive, treating runs of '-', '_', and '.' as interchangeable)
 // following the PEP 503 normalization rules.
 func distInfoNameGlob(name string) string {
 	var b strings.Builder
@@ -534,28 +546,31 @@ func (pm *pythonManager) InstallUpdates(
 			}
 		} else {
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-			for i := range pkgs {
-				u := &pkgs[i]
-				if slices.Contains(failedValidationPkgs, u.Name) {
-					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
-				} else {
+			if len(failedValidationPkgs) > 0 || validationErr != nil {
+				// Reject the whole candidate batch whenever any target fails validation
+				// so unverified writes are never exported under --ignore-errors.
+				for i := range pkgs {
+					u := &pkgs[i]
+					reason := "post-install version validation failed"
+					if !slices.Contains(failedValidationPkgs, u.Name) {
+						reason = "rolled back due to batch validation failure"
+					}
+					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
+					if !slices.Contains(errPkgsReported, u.Name) {
+						errPkgsReported = append(errPkgsReported, u.Name)
+					}
+				}
+				if validationErr != nil {
+					log.Warnf("Explicit site-packages %s validation issues: %v", sitePkgsDir, validationErr)
+					if !ignoreErrors {
+						return workingState, errPkgsReported, fmt.Errorf("explicit site-packages %s validation failed: %w", sitePkgsDir, validationErr)
+					}
+				}
+			} else {
+				for i := range pkgs {
+					u := &pkgs[i]
 					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 				}
-			}
-			for _, pkgName := range failedValidationPkgs {
-				if !slices.Contains(errPkgsReported, pkgName) {
-					errPkgsReported = append(errPkgsReported, pkgName)
-				}
-			}
-			if validationErr != nil {
-				log.Warnf("Explicit site-packages %s validation issues: %v", sitePkgsDir, validationErr)
-				if !ignoreErrors {
-					return workingState, errPkgsReported, fmt.Errorf("explicit site-packages %s validation failed: %w", sitePkgsDir, validationErr)
-				}
-			}
-			// Only adopt updatedState when at least one package in this batch validated,
-			// or validation had no errors; if the entire batch failed validation, keep workingState.
-			if len(failedValidationPkgs) < len(pkgs) {
 				workingState = updatedState
 			}
 		}
@@ -578,26 +593,29 @@ func (pm *pythonManager) InstallUpdates(
 			log.Warnf("System Python package upgrade failed but errors are ignored.")
 		} else {
 			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, genericSystemPkgs, ignoreErrors)
-			for i := range genericSystemPkgs {
-				u := &genericSystemPkgs[i]
-				if slices.Contains(failedValidationPkgs, u.Name) {
-					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
-				} else {
+			if len(failedValidationPkgs) > 0 || validationErr != nil {
+				for i := range genericSystemPkgs {
+					u := &genericSystemPkgs[i]
+					reason := "post-install version validation failed"
+					if !slices.Contains(failedValidationPkgs, u.Name) {
+						reason = "rolled back due to batch validation failure"
+					}
+					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
+					if !slices.Contains(errPkgsReported, u.Name) {
+						errPkgsReported = append(errPkgsReported, u.Name)
+					}
+				}
+				if validationErr != nil {
+					log.Warnf("System Python package validation issues: %v", validationErr)
+					if !ignoreErrors {
+						return workingState, errPkgsReported, fmt.Errorf("python package validation failed: %w", validationErr)
+					}
+				}
+			} else {
+				for i := range genericSystemPkgs {
+					u := &genericSystemPkgs[i]
 					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 				}
-			}
-			for _, pkgName := range failedValidationPkgs {
-				if !slices.Contains(errPkgsReported, pkgName) {
-					errPkgsReported = append(errPkgsReported, pkgName)
-				}
-			}
-			if validationErr != nil {
-				log.Warnf("System Python package validation issues: %v", validationErr)
-				if !ignoreErrors {
-					return workingState, errPkgsReported, fmt.Errorf("python package validation failed: %w", validationErr)
-				}
-			}
-			if len(failedValidationPkgs) < len(genericSystemPkgs) {
 				workingState = updatedImageState
 			}
 		}
@@ -632,26 +650,29 @@ func (pm *pythonManager) InstallUpdates(
 		}
 
 		failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-		for i := range pkgs {
-			u := &pkgs[i]
-			if slices.Contains(failedValidationPkgs, u.Name) {
-				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, "post-install version validation failed")
-			} else {
+		if len(failedValidationPkgs) > 0 || validationErr != nil {
+			for i := range pkgs {
+				u := &pkgs[i]
+				reason := "post-install version validation failed"
+				if !slices.Contains(failedValidationPkgs, u.Name) {
+					reason = "rolled back due to batch validation failure"
+				}
+				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
+				if !slices.Contains(errPkgsReported, u.Name) {
+					errPkgsReported = append(errPkgsReported, u.Name)
+				}
+			}
+			if validationErr != nil {
+				log.Warnf("Venv %s package validation issues: %v", venvRoot, validationErr)
+				if !ignoreErrors {
+					return workingState, errPkgsReported, fmt.Errorf("venv %s package validation failed: %w", venvRoot, validationErr)
+				}
+			}
+		} else {
+			for i := range pkgs {
+				u := &pkgs[i]
 				pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 			}
-		}
-		for _, pkgName := range failedValidationPkgs {
-			if !slices.Contains(errPkgsReported, pkgName) {
-				errPkgsReported = append(errPkgsReported, pkgName)
-			}
-		}
-		if validationErr != nil {
-			log.Warnf("Venv %s package validation issues: %v", venvRoot, validationErr)
-			if !ignoreErrors {
-				return workingState, errPkgsReported, fmt.Errorf("venv %s package validation failed: %w", venvRoot, validationErr)
-			}
-		}
-		if len(failedValidationPkgs) < len(pkgs) {
 			workingState = updatedImageState
 		}
 	}
@@ -721,7 +742,7 @@ func (pm *pythonManager) validatePythonPackageVersions(
 
 		// Handle strict package==version format first
 		if parts := strings.SplitN(line, "==", 2); len(parts) == 2 {
-			pkgName := strings.TrimSpace(parts[0])
+			pkgName := normalizePythonPackageName(strings.TrimSpace(parts[0]))
 			version := strings.TrimSpace(parts[1])
 			installedPkgs[pkgName] = version
 		} else {
@@ -743,7 +764,7 @@ func (pm *pythonManager) validatePythonPackageVersions(
 	}
 
 	for _, expectedPkg := range expectedUpdates {
-		actualVersion, found := installedPkgs[expectedPkg.Name]
+		actualVersion, found := installedPkgs[normalizePythonPackageName(expectedPkg.Name)]
 		if !found {
 			errMsg := fmt.Sprintf("package %s was not found in pip freeze output after update attempt", expectedPkg.Name)
 			validationIssues = append(validationIssues, errMsg)

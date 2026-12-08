@@ -331,11 +331,15 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 	}
 
 	var nonEmptyAdvisories []string
+	hasCommaSeparated := false
 	for _, adv := range advisoryFixedVersions {
 		if strings.TrimSpace(adv) == "" {
 			continue
 		}
 		nonEmptyAdvisories = append(nonEmptyAdvisories, adv)
+		if strings.Contains(adv, ",") {
+			hasCommaSeparated = true
+		}
 		rest := adv
 		for {
 			part, next, found := strings.Cut(rest, ",")
@@ -350,12 +354,29 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		return ""
 	}
 
-	// Prefer the least-disruptive upgrade rank (patch < minor < major) that
-	// fixes at least one advisory, then maximize advisory coverage within that
-	// rank, then pick the lowest version. This prevents a single major-only
-	// advisory (e.g., quic-go 0.37.4 -> 0.59.1 or tar 7.5.x -> 8.0.2) from
-	// overriding a compatible patch/minor fix (e.g., quic-go 0.37.7) when
-	// --library-patch-level=major is used.
+	// Select the best candidate within libraryPatchLevel:
+	// - When libraryPatchLevel != "major" (i.e. patch or minor) OR when any
+	//   advisory lists comma-separated multi-branch fixes (e.g., quic-go
+	//   "0.40.1, 0.39.4, 0.38.2, 0.37.7" alongside minor/major-only advisories),
+	//   prefer the least-disruptive upgrade rank (patch < minor < major) first,
+	//   then maximize advisory coverage within that rank, then lowest version.
+	//   Wait: when a single advisory offers a comma-separated fix on the same
+	//   minor branch (e.g., cross-spawn "7.0.5, 6.0.6" alongside "7.1.0, 6.0.7"
+	//   and "7.1.1, 6.0.8"), staying on patch rank 7.0.5 would only fix 1 of 3
+	//   CVEs whereas 7.1.1 fixes all 3 within the same major line.
+	//   Therefore:
+	//   - Under "patch": only patch candidates exist anyway.
+	//   - Under "minor": prefer least-disruptive rank (patch < minor) first so
+	//     comma-separated same-minor backports (e.g. CoreDNS quic-go 0.37.7)
+	//     win over jumping 22 minor versions (0.59.1).
+	//   - Under "major": maximize advisory coverage first; break ties by least
+	//     disruptive rank (patch < minor < major) then lowest version. When all
+	//     advisories are single linear fixes (no comma-separated branches),
+	//     credit higher major versions as superseding earlier single-line fixes
+	//     so explicit --library-patch-level=major behaves like upstream (e.g.,
+	//     npm tar 6.2.1 -> 8.0.2 covering all 7.5.x + 8.0.x fixes).
+	preferLowerRankFirst := libraryPatchLevel != utils.PatchTypeMajor
+
 	bestIdx := -1
 	bestCoverage := -1
 	for i := range candidates {
@@ -364,15 +385,27 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		for _, adv := range nonEmptyAdvisories {
 			if AdvisorySatisfiedByVersion(adv, rc.cand.value) {
 				coverage++
+			} else if !preferLowerRankFirst && !hasCommaSeparated && isLinearSupersedingVersion(adv, &rc.cand) {
+				coverage++
 			}
 		}
 		if coverage == 0 {
 			continue
 		}
-		if bestIdx == -1 ||
-			rc.rank < candidates[bestIdx].rank ||
-			(rc.rank == candidates[bestIdx].rank && coverage > bestCoverage) ||
-			(rc.rank == candidates[bestIdx].rank && coverage == bestCoverage && compareVersionCandidates(&rc.cand, &candidates[bestIdx].cand) < 0) {
+		better := bestIdx == -1
+		if !better {
+			best := &candidates[bestIdx]
+			if preferLowerRankFirst {
+				better = rc.rank < best.rank ||
+					(rc.rank == best.rank && coverage > bestCoverage) ||
+					(rc.rank == best.rank && coverage == bestCoverage && compareVersionCandidates(&rc.cand, &best.cand) < 0)
+			} else {
+				better = coverage > bestCoverage ||
+					(coverage == bestCoverage && rc.rank < best.rank) ||
+					(coverage == bestCoverage && rc.rank == best.rank && compareVersionCandidates(&rc.cand, &best.cand) < 0)
+			}
+		}
+		if better {
 			bestIdx = i
 			bestCoverage = coverage
 		}
@@ -381,6 +414,20 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		return ""
 	}
 	return candidates[bestIdx].cand.value
+}
+
+// isLinearSupersedingVersion returns true when advisoryFixed is a single linear
+// fix version (no comma-separated release branches) and candidate is strictly
+// newer on a higher major line. This is used only for selecting the target
+// version under explicit --library-patch-level=major with linear advisories
+// (not for VEX attribution, which stays strictly same-major via
+// AdvisorySatisfiedByVersion).
+func isLinearSupersedingVersion(advisoryFixed string, candidate *versionCandidate) bool {
+	if candidate == nil || !candidate.comparable || strings.Contains(advisoryFixed, ",") {
+		return false
+	}
+	adv := newVersionCandidate(strings.TrimSpace(advisoryFixed))
+	return adv.comparable && candidate.major > adv.major
 }
 
 // AdvisorySatisfiedByVersion reports whether selectedVersion satisfies the
@@ -410,6 +457,8 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 		highestSameMinor versionCandidate
 		hasSameMajor     bool
 		highestSameMajor versionCandidate
+		exactMatch       bool
+		anyComparable    bool
 	)
 
 	rest := advisoryFixedVersions
@@ -418,19 +467,22 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 		part = strings.TrimSpace(part)
 		if part != "" {
 			if part == selectedVersion {
-				return true
+				exactMatch = true
 			}
 			cand := newVersionCandidate(part)
-			if cand.comparable && selected.comparable && selected.major == cand.major {
-				if cand.minor == selected.minor {
-					if !hasSameMinor || compareVersionCandidates(&cand, &highestSameMinor) > 0 {
-						highestSameMinor = cand
-						hasSameMinor = true
+			if cand.comparable && selected.comparable {
+				anyComparable = true
+				if selected.major == cand.major {
+					if cand.minor == selected.minor {
+						if !hasSameMinor || compareVersionCandidates(&cand, &highestSameMinor) > 0 {
+							highestSameMinor = cand
+							hasSameMinor = true
+						}
 					}
-				}
-				if !hasSameMajor || compareVersionCandidates(&cand, &highestSameMajor) > 0 {
-					highestSameMajor = cand
-					hasSameMajor = true
+					if !hasSameMajor || compareVersionCandidates(&cand, &highestSameMajor) > 0 {
+						highestSameMajor = cand
+						hasSameMajor = true
+					}
 				}
 			}
 		}
@@ -445,6 +497,11 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 	}
 	if hasSameMajor {
 		return compareVersionCandidates(&selected, &highestSameMajor) >= 0
+	}
+	// Reserve exact-match fallback for unparseable versions so comparable branch
+	// entries (e.g. "1.2.4-beta.1, 1.2.4") always enforce the highest branch fix.
+	if !anyComparable && exactMatch {
+		return true
 	}
 	return false
 }
@@ -858,24 +915,39 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				patchLevelToUse = specialPatchLevel
 			}
 
-			optimalVersion := SelectOptimalVersionForAdvisories(info.InstalledVersion, fixedVersionValues, patchLevelToUse)
-
-			// Deduplicate advisories by vulnerability ID while keeping each advisory's
-			// own fixed-version evidence so we never credit an advisory whose fix
-			// (e.g., 1.3.0) is not actually satisfied by optimalVersion (e.g., 1.2.4).
+			// Deduplicate advisories by vulnerability ID BEFORE version selection so
+			// duplicate scanner rows for the same CVE cannot skew coverage counts,
+			// while preserving each advisory's fixed-version evidence for attribution.
 			advisoriesByID := make(map[string]string)
 			var ids []string
+			var unidAdvisories []string
 			for _, adv := range langPackageAdvisories[key] {
 				if adv.vulnID == "" {
+					if adv.fixedVersion != "" {
+						unidAdvisories = append(unidAdvisories, adv.fixedVersion)
+					}
 					continue
 				}
 				if existing, seen := advisoriesByID[adv.vulnID]; !seen {
 					advisoriesByID[adv.vulnID] = adv.fixedVersion
 					ids = append(ids, adv.vulnID)
-				} else if existing != adv.fixedVersion {
+				} else if existing != adv.fixedVersion && adv.fixedVersion != "" {
 					advisoriesByID[adv.vulnID] = existing + ", " + adv.fixedVersion
 				}
 			}
+
+			dedupFixedValues := make([]string, 0, len(ids)+len(unidAdvisories))
+			for _, vid := range ids {
+				if fv := advisoriesByID[vid]; fv != "" {
+					dedupFixedValues = append(dedupFixedValues, fv)
+				}
+			}
+			dedupFixedValues = append(dedupFixedValues, unidAdvisories...)
+			if len(dedupFixedValues) == 0 {
+				dedupFixedValues = fixedVersionValues
+			}
+
+			optimalVersion := SelectOptimalVersionForAdvisories(info.InstalledVersion, dedupFixedValues, patchLevelToUse)
 
 			if len(ids) > 0 {
 				sort.Strings(ids)

@@ -68,12 +68,45 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 // comma-separated candidates are changed, using the default "patch", since such a
 // value can't be installed as is.
 func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel string) {
+	// Deduplicate advisories by vulnerability ID per package instance so
+	// duplicate scanner rows for the same CVE cannot skew coverage selection.
 	type pkgKey struct{ name, pkgType, installed, pkgPath string }
-	candidates := map[pkgKey][]string{}
+	type pkgAdvisories struct {
+		byID   map[string]string
+		ids    []string
+		unIDed []string
+	}
+	byPkg := make(map[pkgKey]*pkgAdvisories)
 	for i := range updates {
 		u := &updates[i]
+		if u.FixedVersion == "" {
+			continue
+		}
 		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
-		candidates[k] = append(candidates[k], u.FixedVersion)
+		pa := byPkg[k]
+		if pa == nil {
+			pa = &pkgAdvisories{byID: make(map[string]string)}
+			byPkg[k] = pa
+		}
+		if u.VulnerabilityID == "" {
+			pa.unIDed = append(pa.unIDed, u.FixedVersion)
+			continue
+		}
+		if existing, seen := pa.byID[u.VulnerabilityID]; !seen {
+			pa.byID[u.VulnerabilityID] = u.FixedVersion
+			pa.ids = append(pa.ids, u.VulnerabilityID)
+		} else if existing != u.FixedVersion {
+			pa.byID[u.VulnerabilityID] = existing + ", " + u.FixedVersion
+		}
+	}
+	candidates := make(map[pkgKey][]string, len(byPkg))
+	for k, pa := range byPkg {
+		list := make([]string, 0, len(pa.ids)+len(pa.unIDed))
+		for _, id := range pa.ids {
+			list = append(list, pa.byID[id])
+		}
+		list = append(list, pa.unIDed...)
+		candidates[k] = list
 	}
 
 	for i := range updates {

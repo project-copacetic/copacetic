@@ -327,14 +327,14 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 			[]string{"2.33.0", "2.33.0"},
 		},
 		{
-			"explicit major prefers less disruptive 2.x patch over 3.0.0 when coverage ties",
+			"explicit major chooses highest version when all advisories are single linear fixes",
 			row("requests", "2.31.1", "CVE-1") + "," + row("requests", "3.0.0", "CVE-2"), utils.PatchTypeMajor,
-			[]string{"2.31.1", ""},
+			[]string{"", "3.0.0"},
 		},
 		{
-			"explicit major prefers less disruptive 2.x patch over 3.0.0 even when 3.0.0 also covers another CVE",
+			"explicit major credits both rows when 2.x advisory also lists a 3.x fix",
 			row("requests", "2.31.1, 3.0.0", "CVE-1") + "," + row("requests", "3.0.0", "CVE-2"), utils.PatchTypeMajor,
-			[]string{"2.31.1", ""},
+			[]string{"3.0.0", "3.0.0"},
 		},
 		{
 			"packages are not grouped together",

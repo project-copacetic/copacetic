@@ -331,7 +331,7 @@ func (dnm *dotnetManager) upgradePackages(
 	var combinedResults []byte
 	for _, depsPath := range depsPaths {
 		group := byDepsPath[depsPath]
-		nextState, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
+		nextState, resolvedVersions, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
 		if err != nil {
 			for i := range group {
 				dnm.recordOutcome(&group[i], "", unversioned.TargetStatusFailed, err.Error())
@@ -346,7 +346,11 @@ func (dnm *dotnetManager) upgradePackages(
 		combinedResults = append(combinedResults, resBytes...)
 		for i := range group {
 			if group[i].FixedVersion != "" {
-				dnm.recordOutcome(&group[i], group[i].FixedVersion, unversioned.TargetStatusVerified, "")
+				observed := resolvedVersions[strings.ToLower(group[i].Name)]
+				if observed == "" {
+					observed = group[i].FixedVersion
+				}
+				dnm.recordOutcome(&group[i], observed, unversioned.TargetStatusVerified, "")
 			}
 		}
 	}
@@ -381,7 +385,7 @@ func (dnm *dotnetManager) patchRuntimeImage(
 	targetDepsPath string,
 	updates unversioned.LangUpdatePackages,
 	ignoreErrors bool,
-) (*llb.State, []byte, error) {
+) (*llb.State, map[string]string, []byte, error) {
 	log.Info("[EXPERIMENTAL] Runtime patching enabled - replacing DLLs in-place")
 	if ignoreErrors {
 		log.Debug("ignoreErrors=true: Will attempt to continue if individual package operations fail")
@@ -602,6 +606,7 @@ rm -f /tmp/framework_version
 	// Evaluate the final state now so any verification failure (e.g., missing
 	// planned DLL or native-only package) surfaces inside InstallUpdates where
 	// --ignore-errors can discard the failed candidate and preserve prior work.
+	resolvedVersions := make(map[string]string)
 	if dnm.config != nil && dnm.config.Client != nil {
 		var marshalOpts []llb.ConstraintsOpt
 		if dnm.config.Platform != nil {
@@ -609,17 +614,36 @@ rm -f /tmp/framework_version
 		}
 		def, marshalErr := finalState.Marshal(ctx, marshalOpts...)
 		if marshalErr != nil {
-			return nil, nil, fmt.Errorf("failed to marshal patched .NET state: %w", marshalErr)
+			return nil, nil, nil, fmt.Errorf("failed to marshal patched .NET state: %w", marshalErr)
 		}
 		if _, solveErr := dnm.config.Client.Solve(ctx, gwclient.SolveRequest{
 			Definition: def.ToPB(),
 			Evaluate:   true,
 		}); solveErr != nil {
-			return nil, nil, fmt.Errorf(".NET runtime patch verification failed: %w", solveErr)
+			return nil, nil, nil, fmt.Errorf(".NET runtime patch verification failed: %w", solveErr)
+		}
+		if resolvedBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &sdkWithDepsUpdate, "/output/.copa-resolved-versions"); readErr == nil {
+			resolvedVersions = parseDotnetResolvedVersions(resolvedBytes)
 		}
 	}
 
-	return &finalState, []byte("Runtime patching completed"), nil
+	return &finalState, resolvedVersions, []byte("Runtime patching completed"), nil
+}
+
+// parseDotnetResolvedVersions parses lines of "PackageName/ResolvedVersion"
+// written from the updated deps.json into a lowercase-name -> version map.
+func parseDotnetResolvedVersions(data []byte) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if name, ver, ok := strings.Cut(line, "/"); ok && name != "" && ver != "" {
+			out[strings.ToLower(name)] = ver
+		}
+	}
+	return out
 }
 
 // buildDotnetExtractPlannedAssetsScript runs in the SDK container to derive the
@@ -861,6 +885,7 @@ if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LI
 	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
 
 	printf '%%s\n' "$RESOLVED_KEY" >> /tmp/copa-resolved-keys
+	printf '%%s\n' "$RESOLVED_KEY" >> /output/.copa-resolved-versions
 	echo "  Updated %s to $RESOLVED_VERSION with correct metadata (sha512, hashPath, assemblyVersion, fileVersion)"
 else
 	echo "  ERROR: Could not find %s in generated deps.json (Trivy pin was %s)" >&2
@@ -892,15 +917,28 @@ if [ -s /tmp/copa-resolved-keys ]; then
 	while IFS= read -r RESOLVED_KEY; do
 		[ -z "$RESOLVED_KEY" ] && continue
 		MISSING_DEPS=$(jq -r --arg targetKey "$ORIG_TARGET_KEY" --arg newKey "$RESOLVED_KEY" '
-			def verparts: split("-")[0] | split("+")[0] | split(".") | map(tonumber? // 0);
-			def ver_lt($a; $b):
+			def strip_meta: split("+")[0];
+			def verparts: strip_meta | split("-")[0] | split(".") | map(tonumber? // 0);
+			def prerelease: strip_meta | if contains("-") then (split("-")[1:] | join("-")) else "" end;
+			def cmp_num($a; $b):
 				($a | verparts) as $pa | ($b | verparts) as $pb |
 				([($pa | length), ($pb | length)] | max) as $n |
 				(reduce range(0; $n) as $i (0;
 					if . != 0 then .
 					else (($pa[$i] // 0) - ($pb[$i] // 0))
 					end
-				)) < 0;
+				));
+			def ver_lt($a; $b):
+				cmp_num($a; $b) as $c |
+				if $c != 0 then $c < 0
+				else
+					($a | prerelease) as $pra | ($b | prerelease) as $prb |
+					if $pra == $prb then false
+					elif $pra == "" then false
+					elif $prb == "" then true
+					else ($pra | ascii_downcase) < ($prb | ascii_downcase)
+					end
+				end;
 			(.targets[$targetKey][$newKey].dependencies // {} | to_entries[]) as $dep |
 			([.targets[$targetKey] | keys[] | select(ascii_downcase | startswith(($dep.key | ascii_downcase) + "/")) | split("/")[1]] | .[0]) as $instVer |
 			select($instVer == null or ver_lt($instVer; $dep.value)) |
