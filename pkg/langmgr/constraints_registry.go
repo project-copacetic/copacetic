@@ -381,6 +381,12 @@ func findNextHealthyPatch[V any](
 	return best
 }
 
+// DefaultMetadataCheckBudget caps the total time spent across all optional
+// upstream release-health lookups in a single ResolveHealthyTargetVersions call
+// so unreachable public registries in air-gapped or private-mirror environments
+// never exhaust the overall patch timeout.
+const DefaultMetadataCheckBudget = 15 * time.Second
+
 // ResolveHealthyTargetVersions checks each planned update against upstream
 // registry metadata (PyPI yanked, npm deprecated, NuGet unlisted/deprecated)
 // and same-major.minor patch maturity. It advances u.FixedVersion when:
@@ -398,6 +404,9 @@ func ResolveHealthyTargetVersions(
 	if checker == nil || len(updates) == 0 {
 		return nil
 	}
+	checkCtx, cancel := context.WithTimeout(ctx, DefaultMetadataCheckBudget)
+	defer cancel()
+
 	type cacheKey struct{ name, ver string }
 	cache := make(map[cacheKey]*ReleaseStatus)
 	var notes []string
@@ -410,8 +419,12 @@ func ResolveHealthyTargetVersions(
 		k := cacheKey{u.Name, u.FixedVersion}
 		status, cached := cache[k]
 		if !cached {
+			if checkCtx.Err() != nil {
+				log.Debugf("Skipping remaining release-health checks for %s: metadata check budget elapsed", pkgType)
+				break
+			}
 			var err error
-			status, err = checker.CheckReleaseStatus(ctx, pkgType, u.Name, u.FixedVersion)
+			status, err = checker.CheckReleaseStatus(checkCtx, pkgType, u.Name, u.FixedVersion)
 			if err != nil {
 				log.Debugf("Skipping release-health check for %s@%s (%s): %v", u.Name, u.FixedVersion, pkgType, err)
 				cache[k] = nil

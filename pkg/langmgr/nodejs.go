@@ -679,7 +679,7 @@ ORIG_MODE=$(stat -c '%a' "$PKG_DIR" 2>/dev/null || stat -f '%OLp' "$PKG_DIR" 2>/
 STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
 chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
 tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
-OLD_NATIVE=$(find "$PKG_DIR" -path "$PKG_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$PKG_DIR/||" | sort)
+OLD_NATIVE=$(find -H "$PKG_DIR" -path "$PKG_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$PKG_DIR/||" | sort)
 if [ -n "$OLD_NATIVE" ]; then
   NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
   MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
@@ -790,7 +790,7 @@ while IFS= read -r dir; do
     STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
     chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
     tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
-    OLD_NATIVE=$(find "$dir" -path "$dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$dir/||" | sort)
+    OLD_NATIVE=$(find -H "$dir" -path "$dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$dir/||" | sort)
     if [ -n "$OLD_NATIVE" ]; then
       NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
       MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
