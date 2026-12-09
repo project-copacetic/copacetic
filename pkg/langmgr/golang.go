@@ -302,10 +302,10 @@ func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfi
 	return nil
 }
 
-// verifyGoModInventoryNoCollateralChanges checks that go.mod only changed
-// planned modules (never downgrading any module or mutating unrelated modules
-// unexpectedly).
-func verifyGoModInventoryNoCollateralChanges(beforeGoMod, afterGoMod []byte, planned unversioned.LangUpdatePackages) error {
+// verifyGoModNoDowngrades checks that no module in go.mod was downgraded.
+// Go MVS legitimately raises indirect transitive dependencies when a fix
+// requires a higher minimum version, whereas a downgrade is always unauthorized.
+func verifyGoModNoDowngrades(beforeGoMod, afterGoMod []byte) error {
 	beforeInv, err := ParseGoModInventory(beforeGoMod)
 	if err != nil {
 		return fmt.Errorf("failed to parse pre-update go.mod inventory: %w", err)
@@ -315,10 +315,7 @@ func verifyGoModInventoryNoCollateralChanges(beforeGoMod, afterGoMod []byte, pla
 		return fmt.Errorf("failed to parse post-update go.mod inventory: %w", err)
 	}
 	goCmp := VersionComparer{isValidGoVersion, isLessThanGoVersion}
-	violations := DiffPackageInventory(beforeInv, afterInv, allowedNamesFromUpdates(planned), goCmp, nil)
-	// Filter to downgrades: Go MVS legitimately raises indirect transitive
-	// dependencies when a direct/indirect fix requires a higher minimum version,
-	// whereas a downgrade is always unauthorized.
+	violations := DiffPackageInventory(beforeInv, afterInv, nil, goCmp, nil)
 	var downgrades []InventoryViolation
 	for _, v := range violations {
 		if v.Kind == ViolationDowngrade {
@@ -1660,7 +1657,7 @@ func (gm *golangManager) updateGoModule(
 		if dirErr := verifyGoDirectivePreserved(target.beforeGoModData, goModBytes); dirErr != nil {
 			return state, unverifiedUpdateNames(updates, pendingProofs), nil, fmt.Errorf("go module update verification failed for %s: %w", target.goModPath, dirErr)
 		}
-		if invErr := verifyGoModInventoryNoCollateralChanges(target.beforeGoModData, goModBytes, target.updates); invErr != nil {
+		if invErr := verifyGoModNoDowngrades(target.beforeGoModData, goModBytes); invErr != nil {
 			return state, unverifiedUpdateNames(updates, pendingProofs), nil, fmt.Errorf("go module update verification failed for %s: %w", target.goModPath, invErr)
 		}
 		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, target.workReplaces, target.updates); verifyErr != nil {
@@ -1841,7 +1838,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		if dirErr := verifyGoDirectivePreserved(beforeGoModByPath[modPath], goModBytes); dirErr != nil {
 			return currentState, getPackageNames(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
 		}
-		if invErr := verifyGoModInventoryNoCollateralChanges(beforeGoModByPath[modPath], goModBytes, moduleUpdates); invErr != nil {
+		if invErr := verifyGoModNoDowngrades(beforeGoModByPath[modPath], goModBytes); invErr != nil {
 			return currentState, getPackageNames(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, invErr)
 		}
 		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, nil, moduleUpdates); verifyErr != nil {

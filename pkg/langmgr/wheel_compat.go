@@ -34,21 +34,6 @@ var legacyManylinuxFloor = map[string][2]int{
 	"manylinux2014": {2, 17},
 }
 
-// ParsePythonWheelTags extracts all "Tag:" values from a dist-info WHEEL file.
-func ParsePythonWheelTags(wheelContent []byte) []string {
-	var tags []string
-	for _, raw := range strings.Split(string(wheelContent), "\n") {
-		line := strings.TrimSpace(raw)
-		if after, ok := strings.CutPrefix(line, "Tag:"); ok {
-			tag := strings.TrimSpace(after)
-			if tag != "" {
-				tags = append(tags, tag)
-			}
-		}
-	}
-	return tags
-}
-
 // ValidatePythonWheelTags checks whether at least one Tag in wheelTags is
 // compatible with targetABI. Pure-Python wheels ("*-none-any") always pass.
 // Platform-specific wheels must satisfy the target's libc family and version

@@ -965,32 +965,10 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for explicit site-packages path %s", toolingImage, sitePkgsDir)
 
-	// Install into /copa-pkgs in the tooling container.
-	pipInstallArgs := []string{
-		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", "--no-deps",
-		"--target", "/copa-pkgs",
+	merged, err := pm.installAndCopyWithTooling(ctx, currentState, toolingImage, sitePkgsDir, installPkgSpecs)
+	if err != nil {
+		return nil, nil, err
 	}
-	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Args(pipInstallArgs),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	// Validate staged candidate wheel tags against the target image's libc ABI
-	// before copying into the target image (prevents copying e.g. manylinux_2_34
-	// wheels onto RHEL8 glibc 2.28, Debian bullseye 2.31, or Alpine musl).
-	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
-		return nil, nil, abiErr
-	}
-
-	// Remove old package dir and dist-info, then copy in the new files.
-	// sitePkgsDir and package names are passed as args — no shell interpolation.
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsDir, installPkgSpecs))).Root()
-
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsDir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
 
 	// Capture pre-update inventory from the exact target site-packages directory
 	// so we can enforce the before/after package-inventory diff invariant.
@@ -998,7 +976,7 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	if beforeErr != nil {
 		return nil, nil, fmt.Errorf("failed to capture pre-update Python inventory in %s: %w", sitePkgsDir, beforeErr)
 	}
-	beforeInv, parseBeforeErr := ParsePipFreezeInventoryStrict(beforeBytes)
+	beforeInv, parseBeforeErr := ParsePipFreezeInventory(beforeBytes)
 	if parseBeforeErr != nil {
 		return nil, nil, fmt.Errorf("failed to parse pre-update Python inventory in %s: %w", sitePkgsDir, parseBeforeErr)
 	}
@@ -1017,7 +995,7 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 				allowed[name] = true
 			}
 		}
-		afterInv, parseAfterErr := ParsePipFreezeInventoryStrict(resultsBytes)
+		afterInv, parseAfterErr := ParsePipFreezeInventory(resultsBytes)
 		if parseAfterErr != nil {
 			return nil, nil, fmt.Errorf("failed to parse post-update Python inventory in %s: %w", sitePkgsDir, parseAfterErr)
 		}
@@ -1027,6 +1005,42 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 		}
 	}
 	return &merged, resultsBytes, nil
+}
+
+// installAndCopyWithTooling stages installPkgSpecs in toolingImage via
+// `pip install --no-deps --target /copa-pkgs`, validates staged wheel ABI tags
+// against currentState, removes stale dist-info/package directories in
+// targetSitePkgsDir, and copies the staged files into targetSitePkgsDir.
+func (pm *pythonManager) installAndCopyWithTooling(
+	ctx context.Context,
+	currentState *llb.State,
+	toolingImage string,
+	targetSitePkgsDir string,
+	installPkgSpecs []string,
+) (llb.State, error) {
+	pipInstallArgs := []string{
+		"pip", "install",
+		"--no-cache-dir", "--disable-pip-version-check", "--no-deps",
+		"--target", "/copa-pkgs",
+	}
+	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
+	toolingState := llb.Image(toolingImage).Run(
+		llb.Args(pipInstallArgs),
+		llb.WithProxy(utils.GetProxy()),
+	).Root()
+
+	// Validate staged candidate wheel tags against the target image's libc ABI
+	// before copying into the target image (prevents copying e.g. manylinux_2_34
+	// wheels onto RHEL8 glibc 2.28, Debian bullseye 2.31, or Alpine musl).
+	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
+		return llb.State{}, abiErr
+	}
+
+	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(targetSitePkgsDir, installPkgSpecs))).Root()
+	merged := cleaned.File(
+		llb.Copy(toolingState, "/copa-pkgs/", targetSitePkgsDir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
+	)
+	return merged, nil
 }
 
 // detectPythonMinorVersion queries the interpreter owning sitePkgsDir (e.g.
@@ -1288,29 +1302,10 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for venv %s", toolingImage, venvRoot)
 
-	// Use llb.Args to avoid shell interpolation of package specs.
-	pipInstallArgs := []string{
-		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", "--no-deps",
-		"--target", "/copa-pkgs",
+	merged, err := pm.installAndCopyWithTooling(ctx, currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	if err != nil {
+		return nil, nil, err
 	}
-	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Args(pipInstallArgs),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
-		return nil, nil, abiErr
-	}
-
-	// Clean old package directories then copy the new ones in. sitePkgsPath and package
-	// names are passed as positional args so neither is interpolated into the shell command.
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
-
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
 
 	// Read back actual installed Name==Version metadata from the venv's
 	// site-packages directory in the merged image instead of synthesizing results.
@@ -1402,24 +1397,10 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for Python package operations", toolingImage)
 
-	// Build install command in tooling image
-	toolingInstallCmd := fmt.Sprintf("sh -c 'pip install --no-cache-dir --disable-pip-version-check --no-deps --target /copa-pkgs %s'", strings.Join(installPkgSpecs, " "))
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Shlex(toolingInstallCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	if abiErr := pm.validateToolingStagedWheels(ctx, currentState, &toolingState); abiErr != nil {
-		return nil, nil, abiErr
+	merged, err := pm.installAndCopyWithTooling(ctx, currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// Clean old versions of these packages in the detected site-packages path before copying new ones
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
-
-	// Copy installed packages into target site-packages path after cleanup
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
 
 	// Read back actual installed Name==Version metadata from the detected
 	// site-packages directory in the merged image instead of synthesizing results.

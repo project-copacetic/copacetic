@@ -608,6 +608,95 @@ func nodePkgDirOwnedByApp(pkgDir, appDir string) bool {
 	return strings.HasPrefix(pkgDir, base+"/node_modules/")
 }
 
+// scopedNodeCommonHelpers provides shared POSIX sh functions for downloading
+// and validating an npm tarball and atomically replacing a single package
+// directory while preserving directory mode, nested node_modules, and compiled
+// native addons (*.node). Callers own cleanup of TARBALL_FILE.
+const scopedNodeCommonHelpers = `download_and_verify_tarball() {
+  _url="$1"
+  _file="$2"
+  node -e '
+const h=require("https"),f=require("fs");
+function dl(u){
+  h.get(u,function(r){
+    if(r.statusCode>300&&r.statusCode<400&&r.headers.location){dl(r.headers.location);}
+    else if(r.statusCode!==200){console.error("HTTP "+r.statusCode+" for "+u);process.exit(1);}
+    else{r.pipe(f.createWriteStream(process.argv[2])).on("finish",function(){process.exit(0);});}
+  }).on("error",function(e){console.error(e);process.exit(1);});
+}
+dl(process.argv[1]);
+' "$_url" "$_file"
+
+  tar -tzf "$_file" | while IFS= read -r entry; do
+    entry="${entry#./}"
+    [ -z "$entry" ] && continue
+    case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac
+  done
+  if ! tar -tzvf "$_file" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
+    echo "ERROR: tarball contains symlink/hardlink entries" >&2
+    exit 1
+  fi
+}
+
+replace_pkg_dir() {
+  _dir="$1"
+  _name="$2"
+  _fixed="$3"
+  _tar="$4"
+
+  # Guard against silently wiping or partially dropping package-owned compiled
+  # native addons (*.node). Exclude nested node_modules so companion packages are
+  # not confused with this package's own native bindings.
+  ORIG_MODE=$(stat -c '%a' "$_dir" 2>/dev/null || stat -f '%OLp' "$_dir" 2>/dev/null || echo 755)
+  STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
+  chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
+  tar xzf "$_tar" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
+  OLD_NATIVE=$(find -H "$_dir" -path "$_dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$_dir/||" | sort)
+  if [ -n "$OLD_NATIVE" ]; then
+    NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
+    MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
+      [ -z "$rel" ] && continue
+      if ! printf '%s\n' "$NEW_NATIVE" | grep -Fxq "$rel"; then
+        printf '%s\n' "$rel"
+      fi
+    done)
+    if [ -n "$MISSING_NATIVE" ]; then
+      echo "ERROR: refusing tarball replacement for $_name at $_dir: installed native addon(s) would be removed without a replacement binary in the tarball: $MISSING_NATIVE" >&2
+      rm -rf "$STAGE_DIR"
+      return 1
+    fi
+  fi
+
+  NESTED_BACKUP=""
+  if [ -d "$_dir/node_modules" ]; then
+    NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
+    mv "$_dir/node_modules" "$NESTED_BACKUP/node_modules"
+  fi
+
+  rm -rf "$_dir" && mv "$STAGE_DIR" "$_dir"
+
+  if [ -n "$NESTED_BACKUP" ]; then
+    if [ -e "$_dir/node_modules" ]; then
+      echo "ERROR: replacement tarball for $_name includes bundled node_modules colliding with preserved nested dependencies at $_dir" >&2
+      rm -rf "$NESTED_BACKUP"
+      return 1
+    fi
+    mv "$NESTED_BACKUP/node_modules" "$_dir/node_modules"
+    rmdir "$NESTED_BACKUP"
+  fi
+
+  if [ ! -f "$_dir/package.json" ]; then
+    echo "ERROR: extraction failed for $_name at $_dir" >&2
+    return 1
+  fi
+  NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$_dir/package.json")
+  if [ "$NEW_VER" != "$_fixed" ]; then
+    echo "ERROR: post-extract version mismatch at $_dir: found $NEW_VER, expected $_fixed" >&2
+    return 1
+  fi
+}
+`
+
 // scopedNodeReplaceScript is a static POSIX sh script executed via llb.Args
 // (never interpolated with report data) to replace a single Node.js package
 // directory safely:
@@ -630,7 +719,7 @@ EXPECTED_VER="$3"
 FIXED_VER="$4"
 TARBALL_URL="$5"
 TARBALL_FILE="$6"
-
+` + scopedNodeCommonHelpers + `
 if [ ! -f "$PKG_DIR/package.json" ]; then
   echo "ERROR: $PKG_NAME not found at $PKG_DIR" >&2
   exit 1
@@ -650,79 +739,9 @@ if [ -n "$EXPECTED_VER" ]; then
   fi
 fi
 
-node -e '
-const h=require("https"),f=require("fs");
-function dl(u){
-  h.get(u,function(r){
-    if(r.statusCode>300&&r.statusCode<400&&r.headers.location){dl(r.headers.location);}
-    else if(r.statusCode!==200){console.error("HTTP "+r.statusCode+" for "+u);process.exit(1);}
-    else{r.pipe(f.createWriteStream(process.argv[2])).on("finish",function(){process.exit(0);});}
-  }).on("error",function(e){console.error(e);process.exit(1);});
-}
-dl(process.argv[1]);
-' "$TARBALL_URL" "$TARBALL_FILE"
-
-tar -tzf "$TARBALL_FILE" | while IFS= read -r entry; do
-  entry="${entry#./}"
-  [ -z "$entry" ] && continue
-  case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac
-done
-if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
-  echo "ERROR: tarball contains symlink/hardlink entries" >&2
-  exit 1
-fi
-
-# Guard against silently wiping or partially dropping package-owned compiled
-# native addons (*.node). Exclude nested node_modules so companion packages are
-# not confused with this package's own native bindings.
-ORIG_MODE=$(stat -c '%a' "$PKG_DIR" 2>/dev/null || stat -f '%OLp' "$PKG_DIR" 2>/dev/null || echo 755)
-STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
-chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
-tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
-OLD_NATIVE=$(find -H "$PKG_DIR" -path "$PKG_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$PKG_DIR/||" | sort)
-if [ -n "$OLD_NATIVE" ]; then
-  NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
-  MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    if ! printf '%s\n' "$NEW_NATIVE" | grep -Fxq "$rel"; then
-      printf '%s\n' "$rel"
-    fi
-  done)
-  if [ -n "$MISSING_NATIVE" ]; then
-    echo "ERROR: refusing tarball replacement for $PKG_NAME at $PKG_DIR: installed native addon(s) would be removed without a replacement binary in the tarball: $MISSING_NATIVE" >&2
-    rm -rf "$STAGE_DIR" "$TARBALL_FILE"
-    exit 1
-  fi
-fi
-
-NESTED_BACKUP=""
-if [ -d "$PKG_DIR/node_modules" ]; then
-  NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
-  mv "$PKG_DIR/node_modules" "$NESTED_BACKUP/node_modules"
-fi
-
-rm -rf "$PKG_DIR" && mv "$STAGE_DIR" "$PKG_DIR"
-rm -f "$TARBALL_FILE"
-
-if [ -n "$NESTED_BACKUP" ]; then
-  if [ -e "$PKG_DIR/node_modules" ]; then
-    echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies at $PKG_DIR" >&2
-    rm -rf "$NESTED_BACKUP"
-    exit 1
-  fi
-  mv "$NESTED_BACKUP/node_modules" "$PKG_DIR/node_modules"
-  rmdir "$NESTED_BACKUP"
-fi
-
-if [ ! -f "$PKG_DIR/package.json" ]; then
-  echo "ERROR: extraction failed for $PKG_NAME at $PKG_DIR" >&2
-  exit 1
-fi
-NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$PKG_DIR/package.json")
-if [ "$NEW_VER" != "$FIXED_VER" ]; then
-  echo "ERROR: post-extract version mismatch at $PKG_DIR: found $NEW_VER, expected $FIXED_VER" >&2
-  exit 1
-fi`
+trap 'rm -f "$TARBALL_FILE"' EXIT
+download_and_verify_tarball "$TARBALL_URL" "$TARBALL_FILE"
+replace_pkg_dir "$PKG_DIR" "$PKG_NAME" "$FIXED_VER" "$TARBALL_FILE"`
 
 // buildScopedNodeReplaceArgs returns an llb.Args-safe argv for replacing a
 // single Node.js package directory without shell interpolation of report data.
@@ -745,32 +764,13 @@ EXPECTED_VER="$3"
 FIXED_VER="$4"
 TARBALL_URL="$5"
 TARBALL_FILE="$6"
-
+` + scopedNodeCommonHelpers + `
 cd -- "$WORK_DIR"
-node -e '
-const h=require("https"),f=require("fs");
-function dl(u){
-  h.get(u,function(r){
-    if(r.statusCode>300&&r.statusCode<400&&r.headers.location){dl(r.headers.location);}
-    else if(r.statusCode!==200){console.error("HTTP "+r.statusCode+" for "+u);process.exit(1);}
-    else{r.pipe(f.createWriteStream(process.argv[2])).on("finish",function(){process.exit(0);});}
-  }).on("error",function(e){console.error(e);process.exit(1);});
-}
-dl(process.argv[1]);
-' "$TARBALL_URL" "$TARBALL_FILE"
-
-tar -tzf "$TARBALL_FILE" | while IFS= read -r entry; do
-  entry="${entry#./}"
-  [ -z "$entry" ] && continue
-  case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac
-done
-if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
-  echo "ERROR: tarball contains symlink/hardlink entries" >&2
-  exit 1
-fi
+DIRS_FILE=$(mktemp /tmp/copa-node-dirs.XXXXXX)
+trap 'rm -f "$DIRS_FILE" "$TARBALL_FILE"' EXIT
+download_and_verify_tarball "$TARBALL_URL" "$TARBALL_FILE"
 
 FOUND=0
-DIRS_FILE=$(mktemp /tmp/copa-node-dirs.XXXXXX)
 printf '%s\n' "node_modules/$PKG_NAME" > "$DIRS_FILE"
 find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null >> "$DIRS_FILE" || true
 while IFS= read -r dir; do
@@ -786,55 +786,10 @@ while IFS= read -r dir; do
         continue
       fi
     fi
-    ORIG_MODE=$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%OLp' "$dir" 2>/dev/null || echo 755)
-    STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
-    chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
-    tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
-    OLD_NATIVE=$(find -H "$dir" -path "$dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$dir/||" | sort)
-    if [ -n "$OLD_NATIVE" ]; then
-      NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
-      MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do
-        [ -z "$rel" ] && continue
-        if ! printf '%s\n' "$NEW_NATIVE" | grep -Fxq "$rel"; then
-          printf '%s\n' "$rel"
-        fi
-      done)
-      if [ -n "$MISSING_NATIVE" ]; then
-        echo "ERROR: refusing tarball replacement for $PKG_NAME in $dir: installed native addon(s) would be removed without a replacement binary in the tarball: $MISSING_NATIVE" >&2
-        rm -rf "$STAGE_DIR" "$DIRS_FILE" "$TARBALL_FILE"
-        exit 1
-      fi
-    fi
-    NESTED_BACKUP=""
-    if [ -d "$dir/node_modules" ]; then
-      NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
-      mv "$dir/node_modules" "$NESTED_BACKUP/node_modules"
-    fi
-    rm -rf "$dir" && mv "$STAGE_DIR" "$dir"
-    if [ -n "$NESTED_BACKUP" ]; then
-      if [ -e "$dir/node_modules" ]; then
-        echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies in $dir" >&2
-        rm -rf "$NESTED_BACKUP" "$DIRS_FILE" "$TARBALL_FILE"
-        exit 1
-      fi
-      mv "$NESTED_BACKUP/node_modules" "$dir/node_modules"
-      rmdir "$NESTED_BACKUP"
-    fi
-    if [ ! -f "$dir/package.json" ]; then
-      echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2
-      rm -f "$DIRS_FILE" "$TARBALL_FILE"
-      exit 1
-    fi
-    NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$dir/package.json")
-    if [ "$NEW_VER" != "$FIXED_VER" ]; then
-      echo "ERROR: post-extract version mismatch in $dir: found $NEW_VER, expected $FIXED_VER" >&2
-      rm -f "$DIRS_FILE" "$TARBALL_FILE"
-      exit 1
-    fi
+    replace_pkg_dir "$dir" "$PKG_NAME" "$FIXED_VER" "$TARBALL_FILE"
     FOUND=$((FOUND+1))
   fi
 done < "$DIRS_FILE"
-rm -f "$DIRS_FILE" "$TARBALL_FILE"
 if [ "$FOUND" -eq 0 ]; then
   echo "ERROR: $PKG_NAME not found in node_modules with expected version" >&2
   exit 1

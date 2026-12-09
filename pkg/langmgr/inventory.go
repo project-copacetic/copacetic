@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"golang.org/x/mod/modfile"
 )
 
@@ -152,18 +151,11 @@ func FormatInventoryViolations(ecosystem string, violations []InventoryViolation
 	return fmt.Errorf("%s inventory diff detected unauthorized changes: %s", ecosystem, strings.Join(parts, "; "))
 }
 
-// ParsePipFreezeInventory parses `pip freeze --all` or synthesized dist-info
-// "Name==Version" lines into a normalized package->version map.
-func ParsePipFreezeInventory(data []byte) map[string]string {
-	inv, _ := ParsePipFreezeInventoryStrict(data)
-	return inv
-}
-
-// ParsePipFreezeInventoryStrict parses `pip freeze --all` or dist-info
+// ParsePipFreezeInventory parses `pip freeze --all` or dist-info
 // "Name==Version" lines into a normalized package->version map, returning an
 // error on scanner failures or malformed lines (lines containing "==" with an
 // empty name or version).
-func ParsePipFreezeInventoryStrict(data []byte) (map[string]string, error) {
+func ParsePipFreezeInventory(data []byte) (map[string]string, error) {
 	inv := make(map[string]string)
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	for scanner.Scan() {
@@ -253,15 +245,4 @@ func ParseDotnetDepsInventory(data []byte) (map[string]string, error) {
 		}
 	}
 	return inv, nil
-}
-
-// allowedNamesFromUpdates builds an allowlist map from planned updates.
-func allowedNamesFromUpdates(updates unversioned.LangUpdatePackages) map[string]bool {
-	allowed := make(map[string]bool, len(updates))
-	for _, u := range updates {
-		if u.Name != "" && u.FixedVersion != "" {
-			allowed[u.Name] = true
-		}
-	}
-	return allowed
 }

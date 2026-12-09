@@ -219,6 +219,11 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Debugf("Found %d .NET packages to process: %v", len(dotnetUpdates), dotnetUpdates)
 
+	// Preserve packages explicitly skipped/excluded per deps.json (all rows had
+	// FixedVersion == "") before GetUniqueLatestUpdates filters them out, so
+	// lockstep expansion never silently re-adds an excluded sibling.
+	excludedByDeps := collectExcludedDotnetNamesByDepsPath(dotnetUpdates)
+
 	dotnetComparer := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(dotnetUpdates, dotnetComparer, ignoreErrors)
 	if err != nil {
@@ -237,7 +242,7 @@ func (dnm *dotnetManager) InstallUpdates(
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
 	// Perform the upgrade.
-	updatedImageState, resultsBytes, upgradeErr := dnm.upgradePackages(ctx, imageState, updatesToAttempt, ignoreErrors)
+	updatedImageState, resultsBytes, upgradeErr := dnm.upgradePackages(ctx, imageState, updatesToAttempt, excludedByDeps, ignoreErrors)
 	if upgradeErr != nil {
 		log.Errorf("Failed to upgrade .NET packages: %v. Cannot proceed to validation.", upgradeErr)
 		if !ignoreErrors {
@@ -290,10 +295,65 @@ func isDotnetSystemToolPath(p string) bool {
 		strings.HasPrefix(p, "/tmp/")
 }
 
+// normalizeDotnetDepsPathKey normalizes a reported .NET PkgPath into the map
+// key used to partition updates and exclusions per *.deps.json manifest.
+func normalizeDotnetDepsPathKey(pkgPath string) string {
+	if pkgPath == "" || !strings.HasSuffix(pkgPath, ".deps.json") {
+		return ""
+	}
+	if !strings.HasPrefix(pkgPath, "/") {
+		return "/" + pkgPath
+	}
+	return pkgPath
+}
+
+// collectExcludedDotnetNamesByDepsPath returns, per normalized *.deps.json path
+// (or "" for pathless rows), the lowercase names of .NET packages whose report
+// rows were all skipped/excluded (FixedVersion == "") and therefore dropped by
+// GetUniqueLatestUpdates. A package that also has a planned row for the same
+// deps.json is not considered excluded.
+func collectExcludedDotnetNamesByDepsPath(rawUpdates unversioned.LangUpdatePackages) map[string]map[string]bool {
+	planned := make(map[string]map[string]bool)
+	skipped := make(map[string]map[string]bool)
+	for i := range rawUpdates {
+		u := &rawUpdates[i]
+		if u.Name == "" {
+			continue
+		}
+		key := normalizeDotnetDepsPathKey(u.PkgPath)
+		lower := strings.ToLower(u.Name)
+		if u.FixedVersion != "" {
+			if planned[key] == nil {
+				planned[key] = make(map[string]bool)
+			}
+			planned[key][lower] = true
+		} else {
+			if skipped[key] == nil {
+				skipped[key] = make(map[string]bool)
+			}
+			skipped[key][lower] = true
+		}
+	}
+	excluded := make(map[string]map[string]bool)
+	for key, names := range skipped {
+		for lower := range names {
+			if planned[key][lower] {
+				continue
+			}
+			if excluded[key] == nil {
+				excluded[key] = make(map[string]bool)
+			}
+			excluded[key][lower] = true
+		}
+	}
+	return excluded
+}
+
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
 	imageState *llb.State,
 	updates unversioned.LangUpdatePackages,
+	excludedByDeps map[string]map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, []byte, error) {
 	if len(updates) == 0 {
@@ -341,7 +401,18 @@ func (dnm *dotnetManager) upgradePackages(
 	var combinedResults []byte
 	for _, depsPath := range depsPaths {
 		group := byDepsPath[depsPath]
-		nextState, resolvedVersions, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
+		// Combine manifest-specific exclusions with any pathless exclusions.
+		var excludedNames map[string]bool
+		if len(excludedByDeps[depsPath]) > 0 || len(excludedByDeps[""]) > 0 {
+			excludedNames = make(map[string]bool)
+			for n := range excludedByDeps[""] {
+				excludedNames[n] = true
+			}
+			for n := range excludedByDeps[depsPath] {
+				excludedNames[n] = true
+			}
+		}
+		nextState, resolvedVersions, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, excludedNames, ignoreErrors)
 		if err != nil {
 			for i := range group {
 				dnm.recordOutcome(&group[i], "", unversioned.TargetStatusFailed, err.Error())
@@ -394,6 +465,7 @@ func (dnm *dotnetManager) patchRuntimeImage(
 	imageState *llb.State,
 	targetDepsPath string,
 	updates unversioned.LangUpdatePackages,
+	excludedNames map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, map[string]string, []byte, error) {
 	log.Info("[EXPERIMENTAL] Runtime patching enabled - replacing DLLs in-place")
@@ -456,7 +528,7 @@ fi`
 			if origDepsBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, imageState, origDepsPath); readErr == nil {
 				if installedInv, parseErr := ParseDotnetDepsInventory(origDepsBytes); parseErr == nil {
 					dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
-					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, nil, dnCmp)
+					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, excludedNames, dnCmp)
 					if lockErr != nil {
 						return nil, nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
 					}

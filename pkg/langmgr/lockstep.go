@@ -75,49 +75,51 @@ func versionMajorLine(v string) string {
 }
 
 // ExpandLockstepFamilies inspects planned updates against the installed
-// inventory (and optional declared exact-pin edges: pkg -> []exactSibling) to
-// identify lockstep families.
+// inventory to keep curated lockstep families aligned on the same version.
 //
 // Rules:
 //   - Only curated loose-metadata families (such as Microsoft.IdentityModel.*)
-//     and explicitly declared exact-pin sibling edges trigger expansion—never
-//     blind prefix matching.
-//   - If two updates in the same family request different target versions,
-//     return an error rather than creating a mixed-version runtime crash.
+//     trigger expansion—never blind prefix matching.
+//   - If two updates in the same family and major line request different target
+//     versions, return an error rather than creating a mixed-version runtime crash.
 //   - If a sibling installed in the environment shares the same major version
 //     line as the planned update and is missing from the update list (and not
-//     explicitly skipped with FixedVersion == ""), add it to ExpandedUpdates at
-//     the family's target version so the family moves together.
+//     explicitly excluded via excludedNames or FixedVersion == ""), add it to
+//     ExpandedUpdates at the family's target version so the family moves together.
 //   - If a sibling is already at a higher version than the planned target,
 //     refuse with a clear error instead of downgrading it.
 func ExpandLockstepFamilies(
 	pkgType string,
 	updates unversioned.LangUpdatePackages,
 	installed map[string]string,
-	exactEdges map[string][]string,
+	excludedNames map[string]bool,
 	cmp VersionComparer,
 ) (*LockstepPlanResult, error) {
 	if len(updates) == 0 {
 		return &LockstepPlanResult{}, nil
 	}
 
-	plannedByName := make(map[string]unversioned.UpdatePackage, len(updates))
-	skippedNames := make(map[string]bool)
+	plannedByName := make(map[string]bool, len(updates))
+	skippedNames := make(map[string]bool, len(excludedNames))
+	for name, excluded := range excludedNames {
+		if excluded {
+			skippedNames[strings.ToLower(name)] = true
+		}
+	}
 	expanded := make(unversioned.LangUpdatePackages, 0, len(updates))
 	for i := range updates {
 		u := &updates[i]
 		expanded = append(expanded, *u)
 		if u.FixedVersion != "" {
-			plannedByName[u.Name] = *u
+			plannedByName[u.Name] = true
 		} else {
 			skippedNames[strings.ToLower(u.Name)] = true
 		}
 	}
 
 	var addedSiblings []string
-	addedSet := make(map[string]bool)
 
-	// 1. Curated loose-metadata lockstep families (tracked per major line so
+	// Curated loose-metadata lockstep families (tracked per major line so
 	// unrelated major lines in the same prefix family do not conflict).
 	for i := range curatedLockstepFamilies {
 		fam := &curatedLockstepFamilies[i]
@@ -166,7 +168,7 @@ func ExpandLockstepFamilies(
 				if !fam.matches(pkgType, sibName) {
 					continue
 				}
-				if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
+				if plannedByName[sibName] {
 					continue
 				}
 				if skippedNames[strings.ToLower(sibName)] {
@@ -200,51 +202,7 @@ func ExpandLockstepFamilies(
 					PkgPath:          familySource.PkgPath,
 				}
 				expanded = append(expanded, sibUpdate)
-				plannedByName[sibName] = sibUpdate
-				if !addedSet[sibName] {
-					addedSet[sibName] = true
-					addedSiblings = append(addedSiblings, sibName)
-				}
-			}
-		}
-	}
-
-	// 2. Metadata-declared exact-pin edges (e.g. A declares exact pin to B).
-	for i := range updates {
-		u := &updates[i]
-		if u.FixedVersion == "" {
-			continue
-		}
-		siblings := exactEdges[u.Name]
-		for _, sibName := range siblings {
-			if _, alreadyPlanned := plannedByName[sibName]; alreadyPlanned {
-				continue
-			}
-			if skippedNames[strings.ToLower(sibName)] {
-				continue
-			}
-			sibInstalled, ok := installed[sibName]
-			if !ok || sibInstalled == u.FixedVersion {
-				continue
-			}
-			if cmp.IsValid != nil && cmp.LessThan != nil &&
-				cmp.IsValid(sibInstalled) && cmp.IsValid(u.FixedVersion) &&
-				cmp.LessThan(u.FixedVersion, sibInstalled) {
-				return nil, fmt.Errorf("lockstep exact-pin edge %s -> %s: refusing to downgrade sibling from %s to %s",
-					u.Name, sibName, sibInstalled, u.FixedVersion)
-			}
-			sibUpdate := unversioned.UpdatePackage{
-				Name:             sibName,
-				InstalledVersion: sibInstalled,
-				FixedVersion:     u.FixedVersion,
-				Type:             pkgType,
-				Class:            utils.LangPackages,
-				PkgPath:          u.PkgPath,
-			}
-			expanded = append(expanded, sibUpdate)
-			plannedByName[sibName] = sibUpdate
-			if !addedSet[sibName] {
-				addedSet[sibName] = true
+				plannedByName[sibName] = true
 				addedSiblings = append(addedSiblings, sibName)
 			}
 		}

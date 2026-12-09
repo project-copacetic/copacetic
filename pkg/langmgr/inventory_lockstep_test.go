@@ -56,9 +56,13 @@ func TestDiffPackageInventory_AllowsPlannedUpgradesCleanly(t *testing.T) {
 }
 
 func TestParseNativeInventories(t *testing.T) {
-	pipInv := ParsePipFreezeInventory([]byte("Requests==2.32.3\npython_dotenv==1.0.1\n# comment\n"))
+	pipInv, err := ParsePipFreezeInventory([]byte("Requests==2.32.3\npython_dotenv==1.0.1\n# comment\n"))
+	require.NoError(t, err)
 	assert.Equal(t, "2.32.3", pipInv["requests"])
 	assert.Equal(t, "1.0.1", pipInv["python-dotenv"])
+
+	_, err = ParsePipFreezeInventory([]byte("==1.0.0\n"))
+	require.Error(t, err)
 
 	goInv, err := ParseGoModInventory([]byte("module example.com/app\n\ngo 1.22\n\nrequire golang.org/x/net v0.23.0\n"))
 	require.NoError(t, err)
@@ -140,6 +144,21 @@ func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
 	res, err = ExpandLockstepFamilies(utils.DotNetPackages, withExcluded, installed, nil, dnCmp)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+
+	// Production path: GetUniqueLatestUpdates strips FixedVersion == "" rows,
+	// so collectExcludedDotnetNamesByDepsPath must preserve exclusions per
+	// deps.json and prevent ExpandLockstepFamilies from re-adding them.
+	rawDotnetUpdates := unversioned.LangUpdatePackages{
+		{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.0.3", FixedVersion: "7.1.2", Type: utils.DotNetPackages, PkgPath: "app/MyApp.deps.json"},
+		{Name: "Microsoft.IdentityModel.Logging", InstalledVersion: "7.0.3", FixedVersion: "", Type: utils.DotNetPackages, PkgPath: "app/MyApp.deps.json"},
+	}
+	excludedByDeps := collectExcludedDotnetNamesByDepsPath(rawDotnetUpdates)
+	uniqueUpdates, err := GetUniqueLatestUpdates(rawDotnetUpdates, dnCmp, false)
+	require.NoError(t, err)
+	require.Len(t, uniqueUpdates, 1, "GetUniqueLatestUpdates drops empty-FixedVersion rows")
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, uniqueUpdates, installed, excludedByDeps["/app/MyApp.deps.json"], dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings, "excluded sibling must stay excluded after GetUniqueLatestUpdates")
 
 	// Separate major lines updated together in the same prefix family must not conflict.
 	multiMajorUpdates := unversioned.LangUpdatePackages{

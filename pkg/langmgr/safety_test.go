@@ -79,12 +79,17 @@ func TestBuildScopedNodeReplaceArgs_UsesPositionalArgsAndValidShellSyntax(t *tes
 	assert.Equal(t, hostileDir, args[4])
 	assert.Equal(t, "3.0.4$(id)", args[6])
 
-	// Verify the static shell script itself parses cleanly under sh -n.
+	// Verify both static shell scripts parse cleanly under sh -n.
 	if shPath, err := exec.LookPath("sh"); err == nil {
-		cmd := exec.Command(shPath, "-n")
-		cmd.Stdin = strings.NewReader(script)
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "scopedNodeReplaceScript failed sh -n: %s", string(out))
+		for name, s := range map[string]string{
+			"scopedNodeReplaceScript":           script,
+			"scopedNodeTransitiveReplaceScript": buildScopedNodeTransitiveReplaceArgs("/app", "minimatch", "3.0.4$(id)", "3.0.5")[2],
+		} {
+			cmd := exec.Command(shPath, "-n")
+			cmd.Stdin = strings.NewReader(s)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s failed sh -n: %s", name, string(out))
+		}
 	}
 }
 
