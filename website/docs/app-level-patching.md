@@ -696,11 +696,10 @@ copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan
       "advisories": ["CVE-2023-43804"],
       "behaviorWarnings": [
         {
-          "advisoryID": "CVE-2023-43804",
-          "cwe": "CWE-200",
-          "evidence": "advisory_title",
+          "evidence": "advisory_summary",
+          "advisoryId": "CVE-2023-43804",
           "summary": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
-          "rolloutHint": "Review authentication, cookie, and cross-origin redirect flows before rollout.",
+          "rolloutHint": "Watch 401/403 auth or downstream integration errors after redirects/forwards.",
           "upstreamReference": "https://avd.aquasec.com/nvd/cve-2023-43804"
         }
       ]
@@ -717,7 +716,7 @@ Copa separates two responsibilities:
 1. **Mutation, provenance truth & built-in guardrails (Copa):**
    - Scope updates to exact reported package paths and enforce before/after inventory checks (Python site-packages and Go `go.mod`) plus `.NET` lockstep alignment (`Microsoft.IdentityModel.*` on the same major line).
    - Check upstream registry release health (best-effort): when registry metadata is reachable, advance PyPI yanked and npm deprecated minimum patches onto a healthy same-`major.minor` patch, and also advance healthy PyPI/npm targets onto a newer same-`major.minor` patch once it has baked ≥ 7 days (retaining the requested target if no replacement exists or the lookup fails/times out), and warn when a NuGet target is unlisted.
-   - Verify rebuilt Go binaries for critical build settings (`CGO_ENABLED`, `-tags`, `-buildmode`, `-ldflags`, `GOEXPERIMENT`, `GOAMD64`/`GOARM`/`GOARM64`) and warn on `DefaultGODEBUG` behavioral drift.
+   - Verify rebuilt Go binaries for critical build settings (`CGO_ENABLED`, `-tags`, `-buildmode`, `-ldflags`, `GOEXPERIMENT`, `GO386`/`GOAMD64`/`GOARM`/`GOARM64`) and warn on `DefaultGODEBUG` behavioral drift.
    - Surface advisory-driven `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` plans. Note that `--dry-run` is an offline report preview — live PyPI/npm release-health advancement and `.NET` lockstep sibling expansion run during patching itself, so final installed versions or lockstep siblings can differ from the preview.
    - Only emit OpenVEX `fixed` statements for positively verified advisories.
 2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
