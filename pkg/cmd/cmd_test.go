@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -68,6 +74,12 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input", "--oci-dir", "./output", "--push"},
 			expectValidationError: true,
 			expectedErrorContains: "--input-oci-layout cannot be used with --push",
+		},
+		{
+			name:                  "FAIL: Dry-run rejects --config",
+			args:                  []string{"--config", "config.yaml", "--dry-run"},
+			expectValidationError: true,
+			expectedErrorContains: "--dry-run cannot be used with --config",
 		},
 		{
 			name:                  "FAIL: OCI input rejects daemon loader",
@@ -199,4 +211,151 @@ func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
 			assert.Equal(t, tt.want, got.LibraryPatchLevel)
 		})
 	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	defer func() {
+		os.Stdout = origStdout
+	}()
+
+	runErr := fn()
+	require.NoError(t, w.Close())
+	var buf bytes.Buffer
+	_, copyErr := io.Copy(&buf, r)
+	require.NoError(t, copyErr)
+	require.NoError(t, r.Close())
+	return buf.String(), runErr
+}
+
+// TestNewPatchCmdDryRun_EndToEndCLI exercises the full `copa patch --dry-run`
+// Cobra -> patch.Patch -> WritePatchPlan pipeline for both a single report file
+// (JSON object on non-TTY stdout) and a report directory (JSON array), plus
+// flag-conflict validation (--chart, missing --report), without requiring BuildKit.
+func TestNewPatchCmdDryRun_EndToEndCLI(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+
+	const sampleReport = `{
+  "SchemaVersion": 2,
+  "ArtifactName": "example.io/app:1.0",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {"Family": "debian", "Name": "12"},
+    "ImageConfig": {"architecture": "amd64", "os": "linux"}
+  },
+  "Results": [
+    {
+      "Target": "example.io/app:1.0 (debian 12)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-0001",
+          "PkgName": "openssl",
+          "InstalledVersion": "3.0.11-1",
+          "FixedVersion": "3.0.13-1"
+        }
+      ]
+    },
+    {
+      "Target": "Python",
+      "Class": "lang-pkgs",
+      "Type": "python-pkg",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-43804",
+          "PkgName": "urllib3",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+          "InstalledVersion": "1.26.16",
+          "FixedVersion": "1.26.17",
+          "Title": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-43804",
+          "CweIDs": ["CWE-200"]
+        }
+      ]
+    }
+  ]
+}`
+
+	dir := t.TempDir()
+	singleReportPath := filepath.Join(dir, "trivy.json")
+	require.NoError(t, os.WriteFile(singleReportPath, []byte(sampleReport), 0o600))
+
+	t.Run("single report emits JSON object with OS, library, and behaviorWarnings", func(t *testing.T) {
+		out, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/app:1.0",
+				"-r", singleReportPath,
+				"--pkg-types", "os,library",
+				"--library-patch-level", "patch",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+
+		var plan patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(out), &plan), "stdout must be valid PatchPlan JSON:\n%s", out)
+		assert.Equal(t, "example.io/app:1.0", plan.Image)
+		assert.Equal(t, "linux/amd64", plan.Platform)
+		require.Len(t, plan.Entries, 2)
+
+		var foundOS, foundPy bool
+		for _, e := range plan.Entries {
+			switch e.Name {
+			case "openssl":
+				foundOS = true
+				assert.Equal(t, "planned", e.Status)
+				assert.Equal(t, "3.0.13-1", e.TargetVersion)
+			case "urllib3":
+				foundPy = true
+				assert.Equal(t, "planned", e.Status)
+				assert.Equal(t, "1.26.17", e.TargetVersion)
+				assert.NotEmpty(t, e.BehaviorWarnings, "expected behavioral change warning from advisory metadata")
+			}
+		}
+		assert.True(t, foundOS, "expected openssl OS entry in plan")
+		assert.True(t, foundPy, "expected urllib3 library entry in plan")
+	})
+
+	t.Run("report directory emits JSON array even for a single platform", func(t *testing.T) {
+		reportDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.MkdirAll(reportDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(reportDir, "amd64.json"), []byte(sampleReport), 0o600))
+
+		out, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/app:1.0",
+				"-r", reportDir,
+				"--pkg-types", "os,library",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+
+		var plans []patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(out), &plans), "stdout must be valid JSON array of PatchPlan:\n%s", out)
+		require.Len(t, plans, 1)
+		assert.Equal(t, "linux/amd64", plans[0].Platform)
+		require.Len(t, plans[0].Entries, 2)
+	})
+
+	t.Run("rejects --dry-run without --report", func(t *testing.T) {
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"-i", "example.io/app:1.0", "--dry-run"})
+		assert.ErrorContains(t, cmd.Execute(), "--dry-run requires a vulnerability report")
+	})
+
+	t.Run("rejects --dry-run with --chart", func(t *testing.T) {
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"--chart", "reloader", "--dry-run"})
+		assert.ErrorContains(t, cmd.Execute(), "--dry-run cannot be used with --chart")
+	})
 }
