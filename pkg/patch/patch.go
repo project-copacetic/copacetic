@@ -401,7 +401,7 @@ func dryRunSingleReport(opts *types.Options, patchPlatform *types.PatchPlatform,
 	if prepErr != nil {
 		return prepErr
 	}
-	plan := BuildPatchPlanWithOptions(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared, opts.ToolchainPatchLevel)
+	plan := BuildPatchPlan(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared, opts.ToolchainPatchLevel)
 	return WritePatchPlan(os.Stdout, plan)
 }
 
@@ -422,7 +422,7 @@ func dryRunReportDir(opts *types.Options, reportDir string) error {
 		if prepErr != nil {
 			return prepErr
 		}
-		plans = append(plans, BuildPatchPlanWithOptions(opts.Image, buildkit.FormatPlatform(p.Platform), prepared, opts.ToolchainPatchLevel))
+		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(p.Platform), prepared, opts.ToolchainPatchLevel))
 	}
 	return WritePatchPlans(os.Stdout, plans)
 }

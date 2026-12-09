@@ -45,7 +45,7 @@ func TestBuildPatchPlan_EmitsPlannedSkippedAndBehaviorWarnings(t *testing.T) {
 		},
 	}
 
-	plan := BuildPatchPlan("example.io/app:1.0", "linux/amd64", manifest)
+	plan := BuildPatchPlan("example.io/app:1.0", "linux/amd64", manifest, "")
 	var buf bytes.Buffer
 	require.NoError(t, WritePatchPlan(&buf, plan))
 
@@ -116,7 +116,7 @@ func TestEvaluateBehaviorWarnings_ArbitraryPackageAdvisoryAndCWEFallback(t *test
 	assert.Equal(t, "CWE-347", mixedWarnings[1].CWE)
 }
 
-func TestBuildPatchPlanWithOptions_StdlibAndEmptyType(t *testing.T) {
+func TestBuildPatchPlan_StdlibAndEmptyType(t *testing.T) {
 	manifest := &unversioned.UpdateManifest{
 		LangUpdates: unversioned.LangUpdatePackages{
 			{Name: "stdlib", Type: utils.GoBinary, Class: utils.LangPackages, InstalledVersion: "1.21.5", FixedVersion: "1.21.13", VulnerabilityID: "CVE-2024-0001"},
@@ -124,14 +124,14 @@ func TestBuildPatchPlanWithOptions_StdlibAndEmptyType(t *testing.T) {
 		},
 	}
 
-	planDefault := BuildPatchPlanWithOptions("img:1", "linux/amd64", manifest, "")
+	planDefault := BuildPatchPlan("img:1", "linux/amd64", manifest, "")
 	require.Len(t, planDefault.Entries, 2)
 	for _, e := range planDefault.Entries {
 		assert.Equal(t, "skipped", e.Status, "entry %s should be skipped by default", e.Name)
 		assert.Empty(t, e.TargetVersion)
 	}
 
-	planWithToolchain := BuildPatchPlanWithOptions("img:1", "linux/amd64", manifest, "patch")
+	planWithToolchain := BuildPatchPlan("img:1", "linux/amd64", manifest, "patch")
 	require.Len(t, planWithToolchain.Entries, 2)
 	for _, e := range planWithToolchain.Entries {
 		if e.Name == "stdlib" {

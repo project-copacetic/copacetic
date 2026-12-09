@@ -241,7 +241,6 @@ type DryRunWarning struct {
 
 // DryRunEntry represents a single planned or skipped package row in a dry-run plan.
 type DryRunEntry struct {
-	Class            string
 	Type             string
 	Name             string
 	PkgPath          string

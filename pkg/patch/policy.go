@@ -35,15 +35,10 @@ type PatchPlan struct {
 }
 
 // BuildPatchPlan converts a parsed UpdateManifest into a deterministic,
-// machine-readable PatchPlan grouped by (class, type, name, pkgPath).
-func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest) *PatchPlan {
-	return BuildPatchPlanWithOptions(image, platform, manifest, "")
-}
-
-// BuildPatchPlanWithOptions builds a dry-run patch plan reflecting runtime
-// policy such as toolchainPatchLevel (Go stdlib updates are skipped unless
-// toolchainPatchLevel is explicitly set).
-func BuildPatchPlanWithOptions(image, platform string, manifest *unversioned.UpdateManifest, toolchainPatchLevel string) *PatchPlan {
+// machine-readable PatchPlan grouped by (class, type, name, pkgPath,
+// installedVersion), reflecting runtime policy such as toolchainPatchLevel
+// (Go stdlib updates are skipped unless toolchainPatchLevel is explicitly set).
+func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest, toolchainPatchLevel string) *PatchPlan {
 	plan := &PatchPlan{
 		Image:    image,
 		Platform: platform,
@@ -170,7 +165,6 @@ func toTUIDryRunEntries(entries []PatchPlanEntry) []tui.DryRunEntry {
 			})
 		}
 		out = append(out, tui.DryRunEntry{
-			Class:            e.Class,
 			Type:             e.Type,
 			Name:             e.Name,
 			PkgPath:          e.PkgPath,
@@ -228,11 +222,11 @@ func WritePatchPlans(w io.Writer, plans []*PatchPlan) error {
 // DisplayBehaviorWarnings prints a compact behavior-notes block to stderr
 // during normal (non-dry-run) patching whenever planned library updates carry
 // advisory or CWE behavioral notes.
-func DisplayBehaviorWarnings(image, platform string, manifest *unversioned.UpdateManifest, toolchainPatchLevel string) {
+func DisplayBehaviorWarnings(manifest *unversioned.UpdateManifest, toolchainPatchLevel string) {
 	if manifest == nil || len(manifest.LangUpdates) == 0 {
 		return
 	}
-	plan := BuildPatchPlanWithOptions(image, platform, manifest, toolchainPatchLevel)
+	plan := BuildPatchPlan("", "", manifest, toolchainPatchLevel)
 	if rendered := tui.RenderBehaviorWarningsBlock(toTUIDryRunEntries(plan.Entries)); rendered != "" {
 		fmt.Fprint(os.Stderr, rendered)
 	}
