@@ -1219,16 +1219,16 @@ func populateValidatedManifest(
 		}
 	}
 
-	type targetKey struct{ pkgType, name, pkgPath string }
+	type targetKey struct{ pkgType, name, pkgPath, installed string }
 	outcomeByTarget := make(map[targetKey]unversioned.TargetOutcome, len(outcomes))
 	reportedTypes := make(map[string]bool, len(outcomePackageTypes))
 	for _, t := range outcomePackageTypes {
 		reportedTypes[t] = true
 	}
 	for _, o := range outcomes {
-		k := targetKey{o.Type, o.Name, o.PkgPath}
+		k := targetKey{o.Type, o.Name, o.PkgPath, o.InstalledVersion}
 		// Never let a later verified outcome overwrite a prior failure/skip for
-		// the same (type, name, pkgPath) key (e.g. pathless outcomes across two apps).
+		// the same (type, name, pkgPath, installed) key (e.g. pathless outcomes across two apps).
 		if existing, exists := outcomeByTarget[k]; exists && existing.Status != unversioned.TargetStatusVerified {
 			continue
 		}
@@ -1268,7 +1268,11 @@ func populateValidatedManifest(
 			// Advisory was not satisfied by the selected version (e.g. patch-level cap).
 			rowOK = false
 		case reportedTypes[u.Type]:
-			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath}]
+			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, u.InstalledVersion}]
+			if !hasOutcome && u.InstalledVersion != "" {
+				// Fall back to outcomes recorded without InstalledVersion (e.g. synthetic test fixtures).
+				outcome, hasOutcome = outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]
+			}
 			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
 				observed := outcome.ObservedVersion
 				if observed == "" {
