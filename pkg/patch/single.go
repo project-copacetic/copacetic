@@ -1128,22 +1128,13 @@ func executePatchBuild(
 		// Update validation data for VEX document generation
 		pkgType = result.PackageType
 
-		// Build validated manifest (exclude errored packages) using original updates + result.ErroredPackages
+		// Build validated manifest using positive per-target outcomes when available,
+		// falling back to report-minus-errored-names for managers that don't report
+		// structured outcomes. When multiple paths share an image-level VEX identity
+		// (type, name, installedVersion, vulnerabilityID) and any path failed or
+		// remained unresolved, suppress the aggregate VEX fixed claim for that identity.
 		if validatedManifest != nil && updates != nil {
-			errored := map[string]struct{}{}
-			for _, e := range result.ErroredPackages {
-				errored[e] = struct{}{}
-			}
-			for _, u := range updates.OSUpdates {
-				if _, bad := errored[u.Name]; !bad {
-					validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
-				}
-			}
-			for _, u := range updates.LangUpdates {
-				if _, bad := errored[u.Name]; !bad {
-					validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, u)
-				}
-			}
+			populateValidatedManifest(validatedManifest, updates, result.ErroredPackages, result.LangTargetOutcomes, result.LangOutcomePackageTypes)
 		}
 
 		return result.Result, nil
@@ -1194,6 +1185,134 @@ func executePatchBuild(
 // shouldIncludeOSUpdates returns true if OS updates should be included based on package types.
 func shouldIncludeOSUpdates(pkgTypes []string) bool {
 	return slices.Contains(pkgTypes, utils.PkgTypeOS)
+}
+
+// populateValidatedManifest fills validatedManifest with updates that were
+// positively verified and eligible for image-level VEX reporting.
+//
+// For language packages:
+//   - If structured TargetOutcomes were reported for a (Type, Name, PkgPath) instance,
+//     the instance is considered remediated only when Status == TargetStatusVerified
+//     and ObservedVersion satisfies the advisory.
+//   - If an advisory affects multiple paths of the same logical component
+//     (Type, Name, InstalledVersion, VulnerabilityID) and ANY path is unpatched,
+//     skipped, or failed, the aggregate VEX fixed claim for that component+advisory
+//     is suppressed so OpenVEX never overstates remediation.
+func populateValidatedManifest(
+	validatedManifest *unversioned.UpdateManifest,
+	updates *unversioned.UpdateManifest,
+	erroredPackages []string,
+	outcomes []unversioned.TargetOutcome,
+	outcomePackageTypes []string,
+) {
+	if validatedManifest == nil || updates == nil {
+		return
+	}
+
+	errored := make(map[string]struct{}, len(erroredPackages))
+	for _, e := range erroredPackages {
+		errored[e] = struct{}{}
+	}
+	for _, u := range updates.OSUpdates {
+		if _, bad := errored[u.Name]; !bad {
+			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
+		}
+	}
+
+	type targetKey struct{ pkgType, name, pkgPath, installed string }
+	outcomeByTarget := make(map[targetKey]unversioned.TargetOutcome, len(outcomes))
+	reportedTypes := make(map[string]bool, len(outcomePackageTypes))
+	for _, t := range outcomePackageTypes {
+		reportedTypes[t] = true
+	}
+	for _, o := range outcomes {
+		k := targetKey{o.Type, o.Name, o.PkgPath, o.InstalledVersion}
+		// Never let a later verified outcome overwrite a prior failure/skip for
+		// the same (type, name, pkgPath, installed) key (e.g. pathless outcomes across two apps).
+		if existing, exists := outcomeByTarget[k]; exists && existing.Status != unversioned.TargetStatusVerified {
+			continue
+		}
+		outcomeByTarget[k] = o
+		reportedTypes[o.Type] = true
+	}
+
+	// Only known supported language package types can use the legacy
+	// error-list fallback; unsupported plugin package types have no manager and
+	// must NEVER be credited as fixed.
+	supportedLangTypes := map[string]bool{
+		utils.PythonPackages: true,
+		utils.NodePackages:   true,
+		utils.GoModules:      true,
+		utils.GoBinary:       true,
+		utils.DotNetPackages: true,
+	}
+
+	type vexAggKey struct{ pkgType, name, installed, vulnID string }
+	blockedAgg := make(map[vexAggKey]bool)
+
+	type candidateRow struct {
+		update unversioned.UpdatePackage
+		aggKey vexAggKey
+		ok     bool
+	}
+	candidates := make([]candidateRow, 0, len(updates.LangUpdates))
+
+	for i := range updates.LangUpdates {
+		u := &updates.LangUpdates[i]
+		aggKey := vexAggKey{u.Type, u.Name, u.InstalledVersion, u.VulnerabilityID}
+		rowOK := false
+		outUpdate := *u
+
+		switch {
+		case u.FixedVersion == "":
+			// Advisory was not satisfied by the selected version (e.g. patch-level cap).
+			rowOK = false
+		case reportedTypes[u.Type]:
+			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, u.InstalledVersion}]
+			if !hasOutcome && u.InstalledVersion != "" {
+				// Fall back to outcomes recorded without InstalledVersion (e.g. synthetic test fixtures).
+				outcome, hasOutcome = outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]
+			}
+			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
+				observed := outcome.ObservedVersion
+				if observed == "" {
+					observed = outcome.SelectedVersion
+				}
+				if observed != "" {
+					outUpdate.FixedVersion = observed
+					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, observed) {
+						rowOK = true
+					}
+				}
+			}
+		case supportedLangTypes[u.Type]:
+			_, bad := errored[u.Name]
+			rowOK = !bad
+		default:
+			// Unsupported language type: no manager ran, so never claim fixed.
+			rowOK = false
+		}
+
+		if !rowOK && u.VulnerabilityID != "" {
+			blockedAgg[aggKey] = true
+		}
+		candidates = append(candidates, candidateRow{
+			update: outUpdate,
+			aggKey: aggKey,
+			ok:     rowOK,
+		})
+	}
+
+	for i := range candidates {
+		c := &candidates[i]
+		if !c.ok {
+			continue
+		}
+		if c.update.VulnerabilityID != "" && blockedAgg[c.aggKey] {
+			continue
+		}
+		validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, c.update)
+	}
 }
 
 // shouldIncludeLibraryUpdates returns true if library updates should be included based on package types.

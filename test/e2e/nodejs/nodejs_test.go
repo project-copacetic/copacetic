@@ -87,6 +87,17 @@ var knownIntroducedCVEs = map[string]string{
 	// TODO(#1753): remove this entry once copa avoids installing fixed
 	// versions with known advisories.
 	"CVE-2026-141514": "minimatch 11.0.8 (report's fixed version) is affected; fix exists in 11.0.10",
+	// follow-redirects 1.16.0 is the fixed version Trivy reports for
+	// follow-redirects 1.15.9 (CVE-2026-40895), but 1.16.0 itself introduced
+	// CVE-2026-111755, CVE-2026-111756 (fixed in 1.16.1), and CVE-2026-116689
+	// (fixed in 1.16.2). Trivy does not report these against 1.15.9, and
+	// scoping Node.js patching to each reported package path now patches
+	// nested follow-redirects copies that previously were skipped.
+	// TODO(#1753): remove these entries once copa avoids installing fixed
+	// versions with known advisories.
+	"CVE-2026-111755": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.1",
+	"CVE-2026-111756": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.1",
+	"CVE-2026-116689": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.2",
 }
 
 // assertNoNewVulnerabilities verifies that every CVE present after

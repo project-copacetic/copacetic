@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -29,8 +31,32 @@ const (
 )
 
 type nodejsManager struct {
-	config        *buildkit.Config
-	workingFolder string
+	config         *buildkit.Config
+	workingFolder  string
+	targetOutcomes []unversioned.TargetOutcome
+}
+
+func (nm *nodejsManager) LastTargetOutcomes() []unversioned.TargetOutcome {
+	out := make([]unversioned.TargetOutcome, len(nm.targetOutcomes))
+	copy(out, nm.targetOutcomes)
+	return out
+}
+
+func (nm *nodejsManager) HandledPackageTypes() []string {
+	return []string{utils.NodePackages}
+}
+
+func (nm *nodejsManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+	nm.targetOutcomes = append(nm.targetOutcomes, unversioned.TargetOutcome{
+		Type:             u.Type,
+		Name:             u.Name,
+		PkgPath:          u.PkgPath,
+		InstalledVersion: u.InstalledVersion,
+		SelectedVersion:  u.FixedVersion,
+		ObservedVersion:  observed,
+		Status:           status,
+		Reason:           reason,
+	})
 }
 
 // validNodePackageNamePattern defines the regex pattern for valid npm package names
@@ -56,41 +82,6 @@ func getNpmTarballURL(name, version string) string {
 		encodedName = strings.Replace(name, "/", "%2F", 1)
 	}
 	return fmt.Sprintf("https://registry.npmjs.org/%s/-/%s-%s.tgz", encodedName, getPackageBaseName(name), version)
-}
-
-// nodeDownloadScript returns a shell snippet that uses Node.js to download a URL to a file.
-// This is used instead of wget/curl which may not be available in all images.
-// Uses the same '\”...'\” quoting pattern as the rest of the codebase for single quotes
-// inside sh -c '...' commands. Returns non-zero exit code on download failure.
-func nodeDownloadScript(url, destFile string) string {
-	return fmt.Sprintf(
-		`node -e "var h=require('\''https'\''),f=require('\''fs'\'');`+
-			`function dl(u){h.get(u,function(r){`+
-			`if(r.statusCode>300&&r.statusCode<400){dl(r.headers.location)}`+
-			`else if(r.statusCode!==200){console.error('\''HTTP '\''+r.statusCode+'\'' for '\''+u);process.exit(1)}`+
-			`else{r.pipe(f.createWriteStream('\''%s'\'')).on('\''finish'\'',function(){process.exit(0)})}`+
-			`}).on('\''error'\'',function(e){console.error(e);process.exit(1)})}`+
-			`dl('\''%s'\'')"`,
-		destFile, url,
-	)
-}
-
-// safeTarExtractScript returns a shell snippet that validates and extracts an npm tarball safely.
-// It rejects absolute paths, path traversal entries, and symlink/hardlink members before extraction.
-func safeTarExtractScript(tarballFile, targetDir string) string {
-	return fmt.Sprintf(
-		`tar -tzf %s | while IFS= read -r entry; do `+
-			`entry="${entry#./}"; `+
-			`[ -z "$entry" ] && continue; `+
-			`case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac; `+
-			`done && `+
-			`if tar -tzvf %s | awk '\''substr($1,1,1) ~ /[lh]/ { exit 1 }'\''; then :; else echo "ERROR: tarball contains symlink/hardlink entries" >&2; exit 1; fi && `+
-			`tar xzf %s --no-same-owner --no-same-permissions --strip-components=1 -C %s`,
-		tarballFile,
-		tarballFile,
-		tarballFile,
-		targetDir,
-	)
 }
 
 // validateNodePackageName validates that a package name is safe for use in shell commands.
@@ -306,19 +297,15 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 			continue
 		}
 
-		if strings.Count(u.PkgPath, "/node_modules/") > 1 {
-			// This is likely a dependency of a global package, not a user app.
-			// Let the upgradeGlobalPackages function handle it.
-			continue
-		}
-
 		// Ensure leading slash
 		pkgPath := u.PkgPath
 		if !strings.HasPrefix(pkgPath, "/") {
 			pkgPath = "/" + pkgPath
 		}
 
-		// Find node_modules in path and extract everything before it
+		// Find first node_modules in path and extract everything before it so
+		// nested app dependencies (e.g. /app/node_modules/a/node_modules/b/package.json)
+		// still resolve to their owning app directory (/app).
 		if idx := strings.Index(pkgPath, "/node_modules/"); idx != -1 {
 			appPath := pkgPath[:idx]
 			pathMap[appPath] = true
@@ -350,6 +337,7 @@ func (nm *nodejsManager) InstallUpdates(
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
+	nm.targetOutcomes = nil
 	var errPkgsReported []string
 
 	// Filter for Node.js packages only
@@ -378,17 +366,24 @@ func (nm *nodejsManager) InstallUpdates(
 	updatedImageState, upgradeErr := nm.upgradePackages(ctx, currentState, &manifest.Metadata, updatesToAttempt, ignoreErrors)
 	if upgradeErr != nil {
 		log.Errorf("Failed to upgrade Node.js packages: %v", upgradeErr)
-		if !ignoreErrors {
-			for _, u := range updatesToAttempt {
+		for _, u := range updatesToAttempt {
+			if !slices.Contains(errPkgsReported, u.Name) {
 				errPkgsReported = append(errPkgsReported, u.Name)
 			}
+		}
+		if !ignoreErrors {
 			return currentState, errPkgsReported, fmt.Errorf("nodejs package upgrade operation failed: %w", upgradeErr)
 		}
 		log.Warnf("Node.js package upgrade operation failed but errors are ignored.")
-		for _, u := range updatesToAttempt {
-			errPkgsReported = append(errPkgsReported, u.Name)
-		}
 		return currentState, errPkgsReported, nil
+	}
+
+	// Surface any individual failed/skipped target outcomes as errored packages
+	// so callers that fall back to name-based filtering also exclude them.
+	for _, o := range nm.targetOutcomes {
+		if o.Status != unversioned.TargetStatusVerified && !slices.Contains(errPkgsReported, o.Name) {
+			errPkgsReported = append(errPkgsReported, o.Name)
+		}
 	}
 
 	if len(errPkgsReported) > 0 {
@@ -407,10 +402,14 @@ func (nm *nodejsManager) upgradePackages(
 	updates unversioned.LangUpdatePackages,
 	ignoreErrors bool,
 ) (*llb.State, error) {
-	// Validate all package names and versions first
-	for _, u := range updates {
+	// Validate and filter all package names and versions first so rejected
+	// updates are never passed to downstream commands or tooling containers.
+	validUpdates := make(unversioned.LangUpdatePackages, 0, len(updates))
+	for i := range updates {
+		u := &updates[i]
 		if err := validateNodePackageName(u.Name); err != nil {
 			log.Errorf("Invalid package name %s: %v", u.Name, err)
+			nm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
 			if !ignoreErrors {
 				return nil, fmt.Errorf("package name validation failed for %s: %w", u.Name, err)
 			}
@@ -420,12 +419,18 @@ func (nm *nodejsManager) upgradePackages(
 		if u.FixedVersion != "" {
 			if err := validateNodeVersion(u.FixedVersion); err != nil {
 				log.Errorf("Invalid version %s for package %s: %v", u.FixedVersion, u.Name, err)
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
 				if !ignoreErrors {
 					return nil, fmt.Errorf("version validation failed for %s: %w", u.Name, err)
 				}
 				continue
 			}
 		}
+		validUpdates = append(validUpdates, *u)
+	}
+	updates = validUpdates
+	if len(updates) == 0 {
+		return currentState, nil
 	}
 
 	// Detect if npm exists in the target image
@@ -473,18 +478,37 @@ func (nm *nodejsManager) upgradePackages(
 	updatedState := *currentState
 
 	appPaths := extractAppPathsFromUpdates(userAppUpdates)
-	if len(appPaths) > 0 {
+	switch {
+	case len(appPaths) > 0:
 		log.Infof("Detected Node.js application paths from vulnerability report: %v", appPaths)
 		for _, appPath := range appPaths {
 			if _, err := getDirectDependencies(ctx, nm.config.Client, &updatedState, appPath); err != nil {
 				log.Warnf("Path %s does not appear to be a valid Node.js project (missing package.json?), skipping.", appPath)
+				for i := range userAppUpdates {
+					u := &userAppUpdates[i]
+					if pkgDir := nodePackageDirFromPkgPath(u.PkgPath); pkgDir != "" && nodePkgDirOwnedByApp(pkgDir, appPath) {
+						nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("invalid Node.js project at %s", appPath))
+					}
+				}
 				continue
 			}
 			log.Infof("Updating packages in %s", appPath)
 			// Pass ONLY the user app updates to the installer.
-			updatedState = nm.installNodePackages(ctx, &updatedState, appPath, userAppUpdates)
+			nextState, installErr := nm.installNodePackages(ctx, &updatedState, appPath, userAppUpdates, ignoreErrors)
+			if installErr != nil {
+				if !ignoreErrors {
+					return nil, installErr
+				}
+				log.Warnf("Some Node.js updates failed in %s (ignored): %v", appPath, installErr)
+			}
+			updatedState = nextState
 		}
-	} else {
+	case len(userAppUpdates) > 0:
+		log.Warn("No Node.js application paths could be derived from user app updates; marking targets as skipped.")
+		for i := range userAppUpdates {
+			nm.recordOutcome(&userAppUpdates[i], "", unversioned.TargetStatusSkipped, "no owning Node.js application path found")
+		}
+	default:
 		log.Debug("No user application vulnerabilities found to patch.")
 	}
 
@@ -530,16 +554,299 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
+// nodePackageDirFromPkgPath resolves the exact package directory from a Trivy
+// PkgPath (e.g. "app/node_modules/a/node_modules/minimatch/package.json" ->
+// "/app/node_modules/a/node_modules/minimatch"). Returns "" when pkgPath does
+// not point to a concrete, normalized package directory under node_modules
+// (rejecting path traversal segments that escape node_modules).
+func nodePackageDirFromPkgPath(pkgPath string) string {
+	if pkgPath == "" {
+		return ""
+	}
+	p := pkgPath
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimSuffix(p, "/package.json")
+	cleaned := filepath.Clean(p)
+	// Verify containment AFTER cleaning so "../" traversal cannot escape node_modules.
+	if !strings.Contains(cleaned, "/node_modules/") || strings.HasSuffix(cleaned, "/node_modules") {
+		return ""
+	}
+	return cleaned
+}
+
+// nodePkgDirOwnedByApp returns true when pkgDir resides inside appDir's own
+// node_modules tree (e.g. /app/node_modules/...), excluding separate child
+// projects like /app/admin/node_modules/... when appDir is /app.
+func nodePkgDirOwnedByApp(pkgDir, appDir string) bool {
+	if pkgDir == "" || appDir == "" {
+		return false
+	}
+	base := strings.TrimRight(appDir, "/")
+	return strings.HasPrefix(pkgDir, base+"/node_modules/")
+}
+
+// scopedNodeReplaceScript is a static POSIX sh script executed via llb.Args
+// (never interpolated with report data) to replace a single Node.js package
+// directory safely:
+//
+//	$1 = pkgDir (absolute path to package directory)
+//	$2 = package name
+//	$3 = expected installed version (empty skips version pre-check)
+//	$4 = fixed version
+//	$5 = tarball URL
+//	$6 = temp tarball file path
+//
+// It verifies package.json exists and matches $3 (when non-empty), preserves
+// any nested node_modules/ directory instead of deleting it, downloads and
+// safely extracts the tarball (rejecting traversal/symlinks), and verifies the
+// extracted package.json version equals $4.
+const scopedNodeReplaceScript = `set -eu
+PKG_DIR="$1"
+PKG_NAME="$2"
+EXPECTED_VER="$3"
+FIXED_VER="$4"
+TARBALL_URL="$5"
+TARBALL_FILE="$6"
+
+if [ ! -f "$PKG_DIR/package.json" ]; then
+  echo "ERROR: $PKG_NAME not found at $PKG_DIR" >&2
+  exit 1
+fi
+
+ACTUAL_NAME=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.name||""))}catch(e){process.exit(1)}' "$PKG_DIR/package.json")
+if [ "$ACTUAL_NAME" != "$PKG_NAME" ]; then
+  echo "ERROR: package name mismatch at $PKG_DIR: found $ACTUAL_NAME, expected $PKG_NAME" >&2
+  exit 1
+fi
+
+if [ -n "$EXPECTED_VER" ]; then
+  ACTUAL_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$PKG_DIR/package.json")
+  if [ "$ACTUAL_VER" != "$EXPECTED_VER" ]; then
+    echo "ERROR: version mismatch at $PKG_DIR: found $ACTUAL_VER, expected $EXPECTED_VER" >&2
+    exit 1
+  fi
+fi
+
+node -e '
+const h=require("https"),f=require("fs");
+function dl(u){
+  h.get(u,function(r){
+    if(r.statusCode>300&&r.statusCode<400&&r.headers.location){dl(r.headers.location);}
+    else if(r.statusCode!==200){console.error("HTTP "+r.statusCode+" for "+u);process.exit(1);}
+    else{r.pipe(f.createWriteStream(process.argv[2])).on("finish",function(){process.exit(0);});}
+  }).on("error",function(e){console.error(e);process.exit(1);});
+}
+dl(process.argv[1]);
+' "$TARBALL_URL" "$TARBALL_FILE"
+
+tar -tzf "$TARBALL_FILE" | while IFS= read -r entry; do
+  entry="${entry#./}"
+  [ -z "$entry" ] && continue
+  case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac
+done
+if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
+  echo "ERROR: tarball contains symlink/hardlink entries" >&2
+  exit 1
+fi
+
+NESTED_BACKUP=""
+if [ -d "$PKG_DIR/node_modules" ]; then
+  NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
+  mv "$PKG_DIR/node_modules" "$NESTED_BACKUP/node_modules"
+fi
+
+rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR"
+tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$PKG_DIR"
+rm -f "$TARBALL_FILE"
+
+if [ -n "$NESTED_BACKUP" ]; then
+  if [ -e "$PKG_DIR/node_modules" ]; then
+    echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies at $PKG_DIR" >&2
+    rm -rf "$NESTED_BACKUP"
+    exit 1
+  fi
+  mv "$NESTED_BACKUP/node_modules" "$PKG_DIR/node_modules"
+  rmdir "$NESTED_BACKUP"
+fi
+
+if [ ! -f "$PKG_DIR/package.json" ]; then
+  echo "ERROR: extraction failed for $PKG_NAME at $PKG_DIR" >&2
+  exit 1
+fi
+NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$PKG_DIR/package.json")
+if [ "$NEW_VER" != "$FIXED_VER" ]; then
+  echo "ERROR: post-extract version mismatch at $PKG_DIR: found $NEW_VER, expected $FIXED_VER" >&2
+  exit 1
+fi`
+
+// buildScopedNodeReplaceArgs returns an llb.Args-safe argv for replacing a
+// single Node.js package directory without shell interpolation of report data.
+func buildScopedNodeReplaceArgs(pkgDir, name, expectedInstalled, fixedVersion string) []string {
+	tarballURL := getNpmTarballURL(name, fixedVersion)
+	tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(name), fixedVersion)
+	return []string{
+		"sh", "-c", scopedNodeReplaceScript, "copa-node-replace",
+		pkgDir, name, expectedInstalled, fixedVersion, tarballURL, tarballFile,
+	}
+}
+
+// scopedNodeTransitiveReplaceScript replaces transitive copies matching
+// expectedInstalled when a report omitted PkgPath. All report data is passed
+// as positional arguments ($1..$6) via llb.Args.
+const scopedNodeTransitiveReplaceScript = `set -eu
+WORK_DIR="$1"
+PKG_NAME="$2"
+EXPECTED_VER="$3"
+FIXED_VER="$4"
+TARBALL_URL="$5"
+TARBALL_FILE="$6"
+
+cd -- "$WORK_DIR"
+node -e '
+const h=require("https"),f=require("fs");
+function dl(u){
+  h.get(u,function(r){
+    if(r.statusCode>300&&r.statusCode<400&&r.headers.location){dl(r.headers.location);}
+    else if(r.statusCode!==200){console.error("HTTP "+r.statusCode+" for "+u);process.exit(1);}
+    else{r.pipe(f.createWriteStream(process.argv[2])).on("finish",function(){process.exit(0);});}
+  }).on("error",function(e){console.error(e);process.exit(1);});
+}
+dl(process.argv[1]);
+' "$TARBALL_URL" "$TARBALL_FILE"
+
+tar -tzf "$TARBALL_FILE" | while IFS= read -r entry; do
+  entry="${entry#./}"
+  [ -z "$entry" ] && continue
+  case "$entry" in /*|..|../*|*/..|*/../*) echo "ERROR: unsafe tar entry: $entry" >&2; exit 1;; esac
+done
+if ! tar -tzvf "$TARBALL_FILE" | awk 'substr($1,1,1) ~ /[lh]/ { exit 1 }'; then
+  echo "ERROR: tarball contains symlink/hardlink entries" >&2
+  exit 1
+fi
+
+FOUND=0
+DIRS_FILE=$(mktemp /tmp/copa-node-dirs.XXXXXX)
+printf '%s\n' "node_modules/$PKG_NAME" > "$DIRS_FILE"
+find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null >> "$DIRS_FILE" || true
+while IFS= read -r dir; do
+  [ -z "$dir" ] && continue
+  if [ -f "$dir/package.json" ]; then
+    ACTUAL_NAME=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.name||""))}catch(e){}' "$dir/package.json")
+    if [ "$ACTUAL_NAME" != "$PKG_NAME" ]; then
+      continue
+    fi
+    if [ -n "$EXPECTED_VER" ]; then
+      ACTUAL_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){}' "$dir/package.json")
+      if [ "$ACTUAL_VER" != "$EXPECTED_VER" ]; then
+        continue
+      fi
+    fi
+    NESTED_BACKUP=""
+    if [ -d "$dir/node_modules" ]; then
+      NESTED_BACKUP=$(mktemp -d /tmp/copa-nested-nm.XXXXXX)
+      mv "$dir/node_modules" "$NESTED_BACKUP/node_modules"
+    fi
+    rm -rf "$dir" && mkdir -p "$dir"
+    tar xzf "$TARBALL_FILE" --no-same-owner --no-same-permissions --strip-components=1 -C "$dir"
+    if [ -n "$NESTED_BACKUP" ]; then
+      if [ -e "$dir/node_modules" ]; then
+        echo "ERROR: replacement tarball for $PKG_NAME includes bundled node_modules colliding with preserved nested dependencies in $dir" >&2
+        rm -rf "$NESTED_BACKUP" "$DIRS_FILE" "$TARBALL_FILE"
+        exit 1
+      fi
+      mv "$NESTED_BACKUP/node_modules" "$dir/node_modules"
+      rmdir "$NESTED_BACKUP"
+    fi
+    if [ ! -f "$dir/package.json" ]; then
+      echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2
+      rm -f "$DIRS_FILE" "$TARBALL_FILE"
+      exit 1
+    fi
+    NEW_VER=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(p.version||""))}catch(e){process.exit(1)}' "$dir/package.json")
+    if [ "$NEW_VER" != "$FIXED_VER" ]; then
+      echo "ERROR: post-extract version mismatch in $dir: found $NEW_VER, expected $FIXED_VER" >&2
+      rm -f "$DIRS_FILE" "$TARBALL_FILE"
+      exit 1
+    fi
+    FOUND=$((FOUND+1))
+  fi
+done < "$DIRS_FILE"
+rm -f "$DIRS_FILE" "$TARBALL_FILE"
+if [ "$FOUND" -eq 0 ]; then
+  echo "ERROR: $PKG_NAME not found in node_modules with expected version" >&2
+  exit 1
+fi`
+
+func buildScopedNodeTransitiveReplaceArgs(workDir, name, expectedInstalled, fixedVersion string) []string {
+	tarballURL := getNpmTarballURL(name, fixedVersion)
+	tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(name), fixedVersion)
+	return []string{
+		"sh", "-c", scopedNodeTransitiveReplaceScript, "copa-node-transitive-replace",
+		workDir, name, expectedInstalled, fixedVersion, tarballURL, tarballFile,
+	}
+}
+
+// readInstalledNodePackageVersion reads package.json at pkgDir from state and
+// verifies its name matches expectedName, returning the observed version.
+func (nm *nodejsManager) readInstalledNodePackageVersion(ctx context.Context, st *llb.State, pkgDir, expectedName string) (string, error) {
+	if nm.config == nil || nm.config.Client == nil {
+		return "", fmt.Errorf("buildkit client is nil")
+	}
+	data, err := buildkit.ExtractFileFromState(ctx, nm.config.Client, st, filepath.Join(pkgDir, "package.json"))
+	if err != nil {
+		return "", err
+	}
+	var pkg struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return "", err
+	}
+	if expectedName != "" && pkg.Name != expectedName {
+		return "", fmt.Errorf("package name mismatch at %s: got %q want %q", pkgDir, pkg.Name, expectedName)
+	}
+	return pkg.Version, nil
+}
+
+// evaluateState forces BuildKit to execute state so failures surface
+// immediately during per-package installation rather than aborting the final
+// image export when --ignore-errors is set.
+func (nm *nodejsManager) evaluateState(ctx context.Context, st *llb.State) error {
+	if nm.config == nil || nm.config.Client == nil {
+		return nil
+	}
+	var marshalOpts []llb.ConstraintsOpt
+	if nm.config.Platform != nil {
+		marshalOpts = append(marshalOpts, llb.Platform(*nm.config.Platform))
+	}
+	def, err := st.Marshal(ctx, marshalOpts...)
+	if err != nil {
+		return err
+	}
+	_, err = nm.config.Client.Solve(ctx, gwclient.SolveRequest{
+		Definition: def.ToPB(),
+		Evaluate:   true,
+	})
+	return err
+}
+
 // installNodePackages updates both direct and transitive dependencies.
-// It uses npm install for direct dependencies and npm overrides for transitive dependencies.
+// Each update is scoped to its exact package directory when PkgPath is present,
+// verifies the installed version before writing, preserves nested node_modules,
+// and evaluates each candidate step so a failed update never corrupts the
+// exported state under --ignore-errors.
 func (nm *nodejsManager) installNodePackages(
 	ctx context.Context,
 	currentState *llb.State,
 	workDir string,
 	updates unversioned.LangUpdatePackages,
-) llb.State {
+	ignoreErrors bool,
+) (llb.State, error) {
 	if len(updates) == 0 {
-		return *currentState
+		return *currentState, nil
 	}
 
 	// Get the direct dependencies from the app's package.json
@@ -563,121 +870,114 @@ func (nm *nodejsManager) installNodePackages(
 
 	var transitiveUpdates unversioned.LangUpdatePackages
 
-	// == Step 1: Replace Direct Dependencies via Tarball Download ==
+	// == Step 1: Replace Direct / Path-Scoped Dependencies via Tarball Download ==
 	// Use direct tarball replacement instead of npm install to avoid
 	// re-resolving the dependency tree and introducing new vulnerabilities.
 	log.Infof("Processing direct dependency updates for %s...", workDir)
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
+		if u.FixedVersion == "" {
+			continue
+		}
+		if u.PkgPath != "" {
+			// Skip root application manifests (e.g. var/lib/ghost/versions/6.60.0/package.json)
+			// that are not dependencies under node_modules/: Copa patches dependencies
+			// inside node_modules, not the top-level application itself.
+			if !strings.Contains("/"+strings.TrimPrefix(u.PkgPath, "/"), "/node_modules/") {
+				nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("application manifest %q is outside node_modules", u.PkgPath))
+				log.Warnf("Skipping %s@%s: PkgPath %q is not under node_modules (application root cannot be tarball-swapped)", u.Name, u.FixedVersion, u.PkgPath)
+				continue
+			}
+			pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
+			if pkgDir == "" {
+				// A non-empty PkgPath under node_modules that failed validation/normalization
+				// (e.g. traversal or vendored subpath) must NEVER fall back to name-based discovery.
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid or out-of-scope Node.js PkgPath %q", u.PkgPath))
+				if !ignoreErrors {
+					return state, fmt.Errorf("invalid Node.js package path %q for %s", u.PkgPath, u.Name)
+				}
+				log.Warnf("Skipping %s@%s: invalid PkgPath %q", u.Name, u.FixedVersion, u.PkgPath)
+				continue
+			}
+			// Only apply updates whose PkgPath belongs to this app's own node_modules tree.
+			if !nodePkgDirOwnedByApp(pkgDir, workDir) {
+				continue
+			}
+			replaceArgs := buildScopedNodeReplaceArgs(pkgDir, u.Name, u.InstalledVersion, u.FixedVersion)
+			log.Infof("Replacing %s@%s -> %s at %s", u.Name, u.InstalledVersion, u.FixedVersion, pkgDir)
+			candidate := state.Run(
+				llb.Args(replaceArgs),
+				llb.WithProxy(utils.GetProxy()),
+			).Root()
+			if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, evalErr.Error())
+				if !ignoreErrors {
+					return state, fmt.Errorf("failed to replace %s@%s at %s: %w", u.Name, u.FixedVersion, pkgDir, evalErr)
+				}
+				log.Warnf("Failed to replace %s@%s at %s (ignored; keeping prior state): %v", u.Name, u.FixedVersion, pkgDir, evalErr)
+				continue
+			}
+			state = candidate
+			nm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+			continue
+		}
 		if directDeps[u.Name] {
-			if u.FixedVersion == "" {
-				continue
-			}
-
-			tarballURL := getNpmTarballURL(u.Name, u.FixedVersion)
-			tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(u.Name), u.FixedVersion)
-			downloadScript := nodeDownloadScript(tarballURL, tarballFile)
-			safeExtractScript := safeTarExtractScript(tarballFile, "\"$PKG_DIR\"")
-
-			replaceCmd := fmt.Sprintf(
-				`sh -c 'cd -- "$1" && `+
-					`PKG_DIR="node_modules/%s" && `+
-					`if [ -d "$PKG_DIR" ]; then `+
-					`  echo "INFO: Replacing direct dependency %s with version %s" && `+
-					`  if %s; then `+
-					`    rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR" && `+
-					`    %s && `+
-					`    rm -f %s && `+
-					`    if [ ! -f "$PKG_DIR/package.json" ]; then echo "ERROR: extraction failed for %s" >&2; exit 1; fi; `+
-					`  else `+
-					`    echo "WARN: failed to download %s@%s, skipping"; `+
-					`  fi; `+
-					`else `+
-					`  echo "WARN: %s not found in node_modules, skipping"; `+
-					`fi' -- %s`,
-				u.Name,
-				u.Name, u.FixedVersion,
-				downloadScript,
-				safeExtractScript,
-				tarballFile,
-				u.Name,
-				u.Name, u.FixedVersion,
-				u.Name,
-				shellQuote(workDir),
-			)
-
+			pkgDir := filepath.Join(workDir, "node_modules", u.Name)
+			replaceArgs := buildScopedNodeReplaceArgs(pkgDir, u.Name, u.InstalledVersion, u.FixedVersion)
 			log.Infof("Replacing direct dependency %s@%s in %s", u.Name, u.FixedVersion, workDir)
-			state = state.Run(
-				llb.Shlex(replaceCmd),
+			candidate := state.Run(
+				llb.Args(replaceArgs),
 				llb.WithProxy(utils.GetProxy()),
 			).Root()
+			if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, evalErr.Error())
+				if !ignoreErrors {
+					return state, fmt.Errorf("failed to replace direct dependency %s@%s in %s: %w", u.Name, u.FixedVersion, workDir, evalErr)
+				}
+				log.Warnf("Failed to replace direct dependency %s@%s in %s (ignored; keeping prior state): %v", u.Name, u.FixedVersion, workDir, evalErr)
+				continue
+			}
+			state = candidate
+			nm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 		} else {
-			transitiveUpdates = append(transitiveUpdates, u)
+			transitiveUpdates = append(transitiveUpdates, *u)
 		}
 	}
 
-	// == Step 2: Replace Transitive Dependencies via Direct Tarball Download ==
-	// Instead of using npm overrides + npm install (which re-resolves the entire
-	// dependency tree and can introduce new vulnerabilities), we directly download
-	// and extract package tarballs from the npm registry into node_modules.
+	// == Step 2: Replace Transitive Dependencies without explicit PkgPath ==
+	// Only reached when the scanner report omitted PkgPath; checks the installed
+	// version before replacing and preserves nested node_modules.
 	if len(transitiveUpdates) > 0 {
-		log.Infof("Processing %d transitive dependency update(s) for %s via direct tarball replacement...", len(transitiveUpdates), workDir)
+		log.Infof("Processing %d transitive dependency update(s) without explicit PkgPath for %s...", len(transitiveUpdates), workDir)
 
-		for _, u := range transitiveUpdates {
+		for i := range transitiveUpdates {
+			u := &transitiveUpdates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
-
-			// Download the tarball once, then find and replace all instances of this
-			// package in the node_modules tree.
-			// Use -path (not -name) to correctly handle scoped packages like @babel/core.
-			tarballURL := getNpmTarballURL(u.Name, u.FixedVersion)
-			tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(u.Name), u.FixedVersion)
-			downloadScript := nodeDownloadScript(tarballURL, tarballFile)
-			safeExtractScript := safeTarExtractScript(tarballFile, "\"$dir\"")
-
-			replaceCmd := fmt.Sprintf(
-				`sh -c 'cd -- "$1" && `+
-					`if %s; then `+
-					`  PKG_NAME="%s" && `+
-					`  FOUND=0 && `+
-					`  for dir in $(find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null); do `+
-					`    if [ -f "$dir/package.json" ]; then `+
-					`      echo "INFO: Replacing $PKG_NAME in $dir with version %s" && `+
-					`      rm -rf "$dir" && mkdir -p "$dir" && `+
-					`      %s && `+
-					`      if [ ! -f "$dir/package.json" ]; then echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2; exit 1; fi && `+
-					`      FOUND=$((FOUND+1)); `+
-					`    fi; `+
-					`  done && `+
-					`  rm -f %s && `+
-					`  if [ "$FOUND" -eq 0 ]; then echo "WARN: %s not found in node_modules"; fi; `+
-					`else `+
-					`  echo "WARN: failed to download %s@%s, skipping"; `+
-					`fi' -- %s`,
-				downloadScript,
-				u.Name,
-				u.FixedVersion,
-				safeExtractScript,
-				tarballFile,
-				u.Name,
-				u.Name, u.FixedVersion,
-				shellQuote(workDir),
-			)
-
+			replaceArgs := buildScopedNodeTransitiveReplaceArgs(workDir, u.Name, u.InstalledVersion, u.FixedVersion)
 			log.Infof("Replacing transitive dependency %s@%s in %s", u.Name, u.FixedVersion, workDir)
-			state = state.Run(
-				llb.Shlex(replaceCmd),
+			candidate := state.Run(
+				llb.Args(replaceArgs),
 				llb.WithProxy(utils.GetProxy()),
 			).Root()
+			if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, evalErr.Error())
+				if !ignoreErrors {
+					return state, fmt.Errorf("failed to replace transitive dependency %s@%s in %s: %w", u.Name, u.FixedVersion, workDir, evalErr)
+				}
+				log.Warnf("Failed to replace transitive dependency %s@%s in %s (ignored; keeping prior state): %v", u.Name, u.FixedVersion, workDir, evalErr)
+				continue
+			}
+			state = candidate
+			nm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 		}
 	}
 
-	// == Step 3: Final Cleanup ==
-	log.Infof("Running final cleanup for %s...", workDir)
+	// == Step 3: Cache Cleanup (without tree-wide npm prune/dedupe mutations) ==
+	log.Infof("Cleaning npm caches for %s...", workDir)
 	cleanupCmd := fmt.Sprintf(
 		`sh -c 'cd -- "$1" && `+
-			`npm prune --omit=dev --legacy-peer-deps 2>&1 | grep -v "^npm warn" || true && `+
-			`npm dedupe --omit=dev --legacy-peer-deps 2>&1 | grep -v "^npm warn" || true && `+
 			`(rm -rf /root/.npm ~/.npm /home/*/.npm /tmp/npm-* 2>&1 || echo "WARN: Cache cleanup failed")' -- %s`,
 		shellQuote(workDir),
 	)
@@ -686,7 +986,7 @@ func (nm *nodejsManager) installNodePackages(
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
-	return state
+	return state, nil
 }
 
 // detectNpm checks if npm exists in the target image.
@@ -812,50 +1112,134 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 
 	state := *currentState
 
-	// For each package.json location, use a tooling container to update packages
+	// For each package.json location, use a tooling container to update only
+	// packages belonging to that app (never falling back from a rejected PkgPath).
 	for _, pkgPath := range pkgJSONPaths {
 		log.Infof("Attempting to update packages in %s using tooling container", pkgPath)
 
-		// Build install command in tooling container
+		var appUpdates unversioned.LangUpdatePackages
 		var pkgSpecs []string
-		for _, u := range updates {
-			if u.FixedVersion != "" {
-				pkgSpecs = append(pkgSpecs, fmt.Sprintf("%s@%s", u.Name, u.FixedVersion))
+		for i := range updates {
+			u := &updates[i]
+			if u.FixedVersion == "" {
+				continue
 			}
+			if u.PkgPath != "" {
+				if !strings.Contains("/"+strings.TrimPrefix(u.PkgPath, "/"), "/node_modules/") {
+					nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("application manifest %q is outside node_modules", u.PkgPath))
+					continue
+				}
+				pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
+				if pkgDir == "" {
+					nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid Node.js PkgPath %q", u.PkgPath))
+					if !ignoreErrors {
+						return currentState, fmt.Errorf("invalid Node.js package path %q for %s", u.PkgPath, u.Name)
+					}
+					continue
+				}
+				if !nodePkgDirOwnedByApp(pkgDir, pkgPath) {
+					continue
+				}
+			}
+			appUpdates = append(appUpdates, *u)
+			pkgSpecs = append(pkgSpecs, fmt.Sprintf("%s@%s", u.Name, u.FixedVersion))
 		}
 
 		if len(pkgSpecs) == 0 {
 			continue
 		}
 
-		// Copy package.json and package-lock.json to tooling container, install, then copy back
-		toolingInstallCmd := fmt.Sprintf(
-			`sh -c 'npm install --save --save-exact --no-audit --timeout=%d %s && npm install --package-lock-only --no-audit'`,
-			npmInstallTimeoutSeconds, strings.Join(pkgSpecs, " "))
+		// Pass package specs via llb.Args positional parameters (no shell interpolation).
+		installArgs := []string{
+			"sh", "-c",
+			fmt.Sprintf(`npm install --save --save-exact --no-audit --timeout=%d "$@" && npm install --package-lock-only --no-audit`, npmInstallTimeoutSeconds),
+			"copa-npm-tooling",
+		}
+		installArgs = append(installArgs, pkgSpecs...)
 
-		// Create a tooling state that copies the package files, installs, and we copy back
+		// Create a tooling state that copies package.json (and package-lock.json
+		// only if it exists in the target image), installs, and copies back.
 		toolingState := llb.Image(toolingImage)
 		toolingState = toolingState.File(
-			llb.Copy(state, pkgPath+"/package.json", "/app/package.json", &llb.CopyInfo{}),
+			llb.Copy(state, pkgPath+"/package.json", "/app/package.json", &llb.CopyInfo{CreateDestPath: true}),
 		)
-		toolingState = toolingState.File(
-			llb.Copy(state, pkgPath+"/package-lock.json", "/app/package-lock.json", &llb.CopyInfo{}),
-		)
+		hasLockfile, _ := common.StateFileExists(ctx, nm.config.Client, &state, nm.config.Platform, pkgPath+"/package-lock.json")
+		if hasLockfile {
+			toolingState = toolingState.File(
+				llb.Copy(state, pkgPath+"/package-lock.json", "/app/package-lock.json", &llb.CopyInfo{}),
+			)
+		}
 		toolingState = toolingState.Dir("/app").Run(
-			llb.Shlex(toolingInstallCmd),
+			llb.Args(installArgs),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 
-		// Copy the updated node_modules and package files back
-		state = state.File(
-			llb.Copy(toolingState, "/app/node_modules", pkgPath+"/node_modules", &llb.CopyInfo{CopyDirContentsOnly: false, CreateDestPath: true}),
+		// Use CopyDirContentsOnly: true so BuildKit overwrites into
+		// pkgPath/node_modules rather than nesting node_modules/node_modules.
+		candidate := state.File(
+			llb.Copy(toolingState, "/app/node_modules/", pkgPath+"/node_modules/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
 		)
-		state = state.File(
+		candidate = candidate.File(
 			llb.Copy(toolingState, "/app/package.json", pkgPath+"/package.json", &llb.CopyInfo{}),
 		)
-		state = state.File(
-			llb.Copy(toolingState, "/app/package-lock.json", pkgPath+"/package-lock.json", &llb.CopyInfo{}),
-		)
+		if hasLockfile {
+			candidate = candidate.File(
+				llb.Copy(toolingState, "/app/package-lock.json", pkgPath+"/package-lock.json", &llb.CopyInfo{}),
+			)
+		}
+		if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
+			for i := range appUpdates {
+				nm.recordOutcome(&appUpdates[i], "", unversioned.TargetStatusFailed, evalErr.Error())
+			}
+			if !ignoreErrors {
+				return currentState, fmt.Errorf("tooling Node.js upgrade failed in %s: %w", pkgPath, evalErr)
+			}
+			log.Warnf("Tooling Node.js upgrade failed in %s (ignored; keeping prior state): %v", pkgPath, evalErr)
+			continue
+		}
+
+		// Read back and verify every update belonging to this app before adopting
+		// candidate. If any verification fails, reject the whole candidate batch
+		// and invalidate its outcomes so unverified writes are never exported.
+		type verifiedResult struct {
+			update   *unversioned.UpdatePackage
+			observed string
+		}
+		var verified []verifiedResult
+		var verifyErr error
+		for i := range appUpdates {
+			u := &appUpdates[i]
+			pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
+			if pkgDir == "" {
+				pkgDir = filepath.Join(pkgPath, "node_modules", u.Name)
+			}
+			observed, readErr := nm.readInstalledNodePackageVersion(ctx, &candidate, pkgDir, u.Name)
+			if readErr != nil || observed != u.FixedVersion {
+				reason := fmt.Sprintf("expected %s@%s at %s, observed %q (err=%v)", u.Name, u.FixedVersion, pkgDir, observed, readErr)
+				nm.recordOutcome(u, observed, unversioned.TargetStatusFailed, reason)
+				if verifyErr == nil {
+					verifyErr = fmt.Errorf("tooling Node.js verification failed: %s", reason)
+				}
+			} else {
+				verified = append(verified, verifiedResult{update: u, observed: observed})
+			}
+		}
+		if verifyErr != nil {
+			for _, v := range verified {
+				nm.recordOutcome(v.update, "", unversioned.TargetStatusFailed, "rolled back due to batch verification failure")
+			}
+			if !ignoreErrors {
+				return currentState, verifyErr
+			}
+			log.Warnf("Tooling Node.js verification failed in %s (ignored; discarding unverified candidate): %v", pkgPath, verifyErr)
+			continue
+		}
+		for _, v := range verified {
+			nm.recordOutcome(v.update, v.observed, unversioned.TargetStatusVerified, "")
+		}
+		if len(verified) > 0 {
+			state = candidate
+		}
 	}
 
 	return &state, nil
@@ -894,52 +1278,39 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 			}
 		}
 
-		// Replace vulnerable packages within npm's node_modules
-		for _, u := range npmUpdates {
+		// Replace vulnerable packages within npm's node_modules using strict
+		// evaluation and positive per-target outcomes so silent download/missing
+		// failures never produce fixed VEX claims.
+		for i := range npmUpdates {
+			u := &npmUpdates[i]
 			if u.FixedVersion == "" {
 				continue
 			}
 
-			// Download tarball, then find and replace all instances within npm's
-			// node_modules. Use -path (not -name) for scoped packages.
-			tarballURL := getNpmTarballURL(u.Name, u.FixedVersion)
-			tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(u.Name), u.FixedVersion)
-			downloadScript := nodeDownloadScript(tarballURL, tarballFile)
-			safeExtractScript := safeTarExtractScript(tarballFile, "\"$dir\"")
-
-			replaceCmd := fmt.Sprintf(
-				`sh -c 'NPM_ROOT=$(npm root -g) && `+
-					`if %s; then `+
-					`  PKG_NAME="%s" && `+
-					`  FOUND=0 && `+
-					`  for dir in $(find "$NPM_ROOT/npm" -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null); do `+
-					`    if [ -f "$dir/package.json" ]; then `+
-					`      echo "INFO: Replacing $PKG_NAME in $dir with version %s" && `+
-					`      rm -rf "$dir" && mkdir -p "$dir" && `+
-					`      %s && `+
-					`      if [ ! -f "$dir/package.json" ]; then echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2; exit 1; fi && `+
-					`      FOUND=$((FOUND+1)); `+
-					`    fi; `+
-					`  done && `+
-					`  rm -f %s && `+
-					`  if [ "$FOUND" -eq 0 ]; then echo "WARN: %s not found in npm node_modules"; fi; `+
-					`else `+
-					`  echo "WARN: failed to download %s@%s, skipping"; `+
-					`fi'`,
-				downloadScript,
-				u.Name,
-				u.FixedVersion,
-				safeExtractScript,
-				tarballFile,
-				u.Name,
-				u.Name, u.FixedVersion,
-			)
-
-			log.Infof("Replacing %s@%s within npm's node_modules", u.Name, u.FixedVersion)
-			state = state.Run(
-				llb.Shlex(replaceCmd),
+			pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
+			if pkgDir == "" {
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid npm internal PkgPath %q", u.PkgPath))
+				if !ignoreErrors {
+					return currentState, fmt.Errorf("invalid npm internal package path %q for %s", u.PkgPath, u.Name)
+				}
+				continue
+			}
+			replaceArgs := buildScopedNodeReplaceArgs(pkgDir, u.Name, u.InstalledVersion, u.FixedVersion)
+			log.Infof("Replacing %s@%s within npm's node_modules at %s", u.Name, u.FixedVersion, pkgDir)
+			candidate := state.Run(
+				llb.Args(replaceArgs),
 				llb.WithProxy(utils.GetProxy()),
 			).Root()
+			if evalErr := nm.evaluateState(ctx, &candidate); evalErr != nil {
+				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, evalErr.Error())
+				if !ignoreErrors {
+					return currentState, fmt.Errorf("failed to replace npm dependency %s@%s at %s: %w", u.Name, u.FixedVersion, pkgDir, evalErr)
+				}
+				log.Warnf("Failed to replace npm dependency %s@%s at %s (ignored; keeping prior state): %v", u.Name, u.FixedVersion, pkgDir, evalErr)
+				continue
+			}
+			state = candidate
+			nm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
 		}
 
 		updates = nonNpmUpdates
@@ -955,6 +1326,9 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 	globalPkgPaths, err := nm.detectGlobalNodeModules(ctx, &state)
 	if err != nil || len(globalPkgPaths) == 0 {
 		log.Debug("No global Node.js packages detected, skipping global patching")
+		for i := range updates {
+			nm.recordOutcome(&updates[i], "", unversioned.TargetStatusSkipped, "no global node_modules packages detected")
+		}
 		return &state, nil
 	}
 
@@ -971,6 +1345,9 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 	}
 	if len(filteredGlobalPkgPaths) == 0 {
 		log.Debug("No user-installed global packages to patch.")
+		for i := range updates {
+			nm.recordOutcome(&updates[i], "", unversioned.TargetStatusSkipped, "no user-installed global packages detected")
+		}
 		return &state, nil
 	}
 
@@ -985,150 +1362,48 @@ func (nm *nodejsManager) upgradeGlobalPackages(
 		return &state, nil
 	}
 
-	// For each globally installed package, handle both direct and transitive dependencies
+	// For each globally installed package, apply ONLY updates belonging to that
+	// global package (by PkgPath prefix, or verified version match when PkgPath
+	// is empty) using the same strict scoped replacement + BuildKit evaluation
+	// so one CLI's patch never downgrades another CLI's dependency or wipes its
+	// nested node_modules.
 	for _, pkgPath := range filteredGlobalPkgPaths {
-		pkgName := ""
-		if idx := strings.LastIndex(pkgPath, "/"); idx != -1 {
-			pkgName = pkgPath[idx+1:]
-		}
-
-		log.Infof("Updating vulnerable dependencies in global package: %s at %s", pkgName, pkgPath)
-
-		// Get direct dependencies for this specific global package
-		directDeps, err := getDirectDependencies(ctx, nm.config.Client, &state, pkgPath)
-		if err != nil {
-			log.Warnf("Could not determine direct dependencies for global package %s, proceeding without filtering.", pkgName)
-		}
-
-		// Remove devDependencies from package.json to prevent them from being installed
-		// This ensures global packages don't include development dependencies
-		log.Debugf("Removing devDependencies from package.json for global package %s", pkgName)
-		removeDevDepsCmd := fmt.Sprintf(
-			`sh -c 'cd -- "$1" && `+
-				`node -e "const fs=require('\''fs'\''); const pkg=JSON.parse(fs.readFileSync('\''package.json'\'')); `+
-				`delete pkg.devDependencies; fs.writeFileSync('\''package.json'\'', JSON.stringify(pkg, null, 2));"' -- %s`,
-			shellQuote(pkgPath),
-		)
-		state = state.Run(llb.Shlex(removeDevDepsCmd), llb.WithProxy(utils.GetProxy())).Root()
-
-		// Separate into direct and transitive updates
-		var directUpdates unversioned.LangUpdatePackages
-		var transitiveUpdates unversioned.LangUpdatePackages
-
-		for _, u := range uniqueUpdates {
-			if directDeps[u.Name] {
-				directUpdates = append(directUpdates, u)
-			} else {
-				transitiveUpdates = append(transitiveUpdates, u)
+		pkgName := filepath.Base(pkgPath)
+		var scopedGlobalUpdates unversioned.LangUpdatePackages
+		for i := range uniqueUpdates {
+			u := &uniqueUpdates[i]
+			if u.FixedVersion == "" {
+				continue
 			}
-		}
-
-		// First, replace direct dependency updates for global package via tarball download
-		if len(directUpdates) > 0 {
-			log.Infof("Replacing %d direct dependency update(s) for global package '%s' via tarball download", len(directUpdates), pkgName)
-
-			for _, u := range directUpdates {
-				if u.FixedVersion == "" {
+			if u.PkgPath != "" {
+				pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
+				if pkgDir == "" {
+					nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid global Node.js PkgPath %q", u.PkgPath))
+					if !ignoreErrors {
+						return currentState, fmt.Errorf("invalid global Node.js package path %q for %s", u.PkgPath, u.Name)
+					}
 					continue
 				}
-
-				tarballURL := getNpmTarballURL(u.Name, u.FixedVersion)
-				tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(u.Name), u.FixedVersion)
-				downloadScript := nodeDownloadScript(tarballURL, tarballFile)
-				safeExtractScript := safeTarExtractScript(tarballFile, "\"$PKG_DIR\"")
-
-				replaceCmd := fmt.Sprintf(
-					`sh -c 'cd -- "$1" && `+
-						`PKG_DIR="node_modules/%s" && `+
-						`if [ -d "$PKG_DIR" ]; then `+
-						`  echo "INFO: Replacing direct dependency %s with version %s" && `+
-						`  if %s; then `+
-						`    rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR" && `+
-						`    %s && `+
-						`    rm -f %s && `+
-						`    if [ ! -f "$PKG_DIR/package.json" ]; then echo "ERROR: extraction failed for %s" >&2; exit 1; fi; `+
-						`  else `+
-						`    echo "WARN: failed to download %s@%s, skipping"; `+
-						`  fi; `+
-						`else `+
-						`  echo "WARN: %s not found in node_modules, skipping"; `+
-						`fi' -- %s`,
-					u.Name,
-					u.Name, u.FixedVersion,
-					downloadScript,
-					safeExtractScript,
-					tarballFile,
-					u.Name,
-					u.Name, u.FixedVersion,
-					u.Name,
-					shellQuote(pkgPath),
-				)
-
-				log.Infof("Replacing direct dependency %s@%s in global package %s", u.Name, u.FixedVersion, pkgName)
-				state = state.Run(
-					llb.Shlex(replaceCmd),
-					llb.WithProxy(utils.GetProxy()),
-				).Root()
-			}
-		}
-
-		// Then, replace transitive dependencies via direct tarball download
-		// instead of using npm overrides which re-resolves the entire tree
-		if len(transitiveUpdates) > 0 {
-			log.Infof("Replacing %d transitive dependency(ies) in global package '%s' via direct tarball download...", len(transitiveUpdates), pkgName)
-
-			for _, u := range transitiveUpdates {
-				if u.FixedVersion == "" {
+				if !nodePkgDirOwnedByApp(pkgDir, pkgPath) {
 					continue
 				}
-
-				tarballURL := getNpmTarballURL(u.Name, u.FixedVersion)
-				tarballFile := fmt.Sprintf("/tmp/%s-%s.tgz", getPackageBaseName(u.Name), u.FixedVersion)
-				downloadScript := nodeDownloadScript(tarballURL, tarballFile)
-				safeExtractScript := safeTarExtractScript(tarballFile, "\"$dir\"")
-
-				replaceCmd := fmt.Sprintf(
-					`sh -c 'cd -- "$1" && `+
-						`if %s; then `+
-						`  PKG_NAME="%s" && `+
-						`  FOUND=0 && `+
-						`  for dir in $(find node_modules -type d -path "*/node_modules/$PKG_NAME" 2>/dev/null); do `+
-						`    if [ -f "$dir/package.json" ]; then `+
-						`      echo "INFO: Replacing $PKG_NAME in $dir with version %s" && `+
-						`      rm -rf "$dir" && mkdir -p "$dir" && `+
-						`      %s && `+
-						`      if [ ! -f "$dir/package.json" ]; then echo "ERROR: extraction failed for $PKG_NAME in $dir" >&2; exit 1; fi && `+
-						`      FOUND=$((FOUND+1)); `+
-						`    fi; `+
-						`  done && `+
-						`  rm -f %s && `+
-						`  if [ "$FOUND" -eq 0 ]; then echo "WARN: %s not found in node_modules"; fi; `+
-						`else `+
-						`  echo "WARN: failed to download %s@%s, skipping"; `+
-						`fi' -- %s`,
-					downloadScript,
-					u.Name,
-					u.FixedVersion,
-					safeExtractScript,
-					tarballFile,
-					u.Name,
-					u.Name, u.FixedVersion,
-					shellQuote(pkgPath),
-				)
-
-				log.Infof("Replacing transitive dependency %s@%s in global package %s", u.Name, u.FixedVersion, pkgName)
-				state = state.Run(
-					llb.Shlex(replaceCmd),
-					llb.WithProxy(utils.GetProxy()),
-				).Root()
 			}
+			scopedGlobalUpdates = append(scopedGlobalUpdates, *u)
+		}
+		if len(scopedGlobalUpdates) == 0 {
+			continue
 		}
 
-		if len(directUpdates) > 0 || len(transitiveUpdates) > 0 {
-			log.Infof("Successfully updated dependencies in global package: %s", pkgName)
-		} else {
-			log.Infof("No applicable dependency updates for global package '%s'", pkgName)
+		log.Infof("Updating %d vulnerable dependency(ies) in global package: %s at %s", len(scopedGlobalUpdates), pkgName, pkgPath)
+		nextState, installErr := nm.installNodePackages(ctx, &state, pkgPath, scopedGlobalUpdates, ignoreErrors)
+		if installErr != nil {
+			if !ignoreErrors {
+				return currentState, fmt.Errorf("failed to patch global package %s: %w", pkgName, installErr)
+			}
+			log.Warnf("Failed to patch global package %s (ignored; keeping prior state): %v", pkgName, installErr)
+			continue
 		}
+		state = nextState
 	}
 
 	return &state, nil
