@@ -355,26 +355,17 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 	}
 
 	// Select the best candidate within libraryPatchLevel:
-	// - When libraryPatchLevel != "major" (i.e. patch or minor) OR when any
-	//   advisory lists comma-separated multi-branch fixes (e.g., quic-go
-	//   "0.40.1, 0.39.4, 0.38.2, 0.37.7" alongside minor/major-only advisories),
-	//   prefer the least-disruptive upgrade rank (patch < minor < major) first,
-	//   then maximize advisory coverage within that rank, then lowest version.
-	//   Wait: when a single advisory offers a comma-separated fix on the same
-	//   minor branch (e.g., cross-spawn "7.0.5, 6.0.6" alongside "7.1.0, 6.0.7"
-	//   and "7.1.1, 6.0.8"), staying on patch rank 7.0.5 would only fix 1 of 3
-	//   CVEs whereas 7.1.1 fixes all 3 within the same major line.
-	//   Therefore:
-	//   - Under "patch": only patch candidates exist anyway.
-	//   - Under "minor": prefer least-disruptive rank (patch < minor) first so
-	//     comma-separated same-minor backports (e.g. CoreDNS quic-go 0.37.7)
-	//     win over jumping 22 minor versions (0.59.1).
-	//   - Under "major": maximize advisory coverage first; break ties by least
-	//     disruptive rank (patch < minor < major) then lowest version. When all
-	//     advisories are single linear fixes (no comma-separated branches),
-	//     credit higher major versions as superseding earlier single-line fixes
-	//     so explicit --library-patch-level=major behaves like upstream (e.g.,
-	//     npm tar 6.2.1 -> 8.0.2 covering all 7.5.x + 8.0.x fixes).
+	// - Under "patch": only patch-level candidates exist.
+	// - Under "minor": prefer the least-disruptive upgrade rank (patch < minor)
+	//   first so comma-separated same-minor backports (e.g. CoreDNS quic-go 0.37.7)
+	//   win over jumping many minor versions (0.59.1), then maximize coverage, then
+	//   lowest version.
+	// - Under "major": maximize advisory coverage first, breaking ties by least-
+	//   disruptive rank (patch < minor < major) then lowest version. When all
+	//   advisories are single linear fixes (no comma-separated branches), credit
+	//   higher major versions as superseding earlier single-line fixes so explicit
+	//   --library-patch-level=major covers cumulative cross-major fixes (e.g. npm
+	//   tar 6.2.1 -> 8.0.2).
 	preferLowerRankFirst := libraryPatchLevel != utils.PatchTypeMajor
 
 	bestIdx := -1

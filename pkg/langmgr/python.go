@@ -26,8 +26,6 @@ const (
 	sitePackagesDetectFile          = "/copa-site-packages-path"
 	defaultToolingPythonTag         = "3-slim" // fallback tooling image tag if version can't be inferred
 	toolingImageTemplate            = "docker.io/library/python:%s"
-	pyErrValidationFailed           = "post-install version validation failed"
-	pyErrBatchRolledBack            = "rolled back due to batch validation failure"
 )
 
 type pythonManager struct {
@@ -349,42 +347,10 @@ func explicitSitePackagesTargetDir(pkgPath string) string {
 	return ""
 }
 
-// extractSitePackagesDir returns the site-packages directory that contains pkgPath,
-// but only when pkgPath has a component AFTER site-packages/ (i.e. it is a dist-info
-// or package sub-path, not the site-packages directory itself).
-//
-// Examples:
-//
-//	"usr/local/lib/python3.14/site-packages/pip-25.3.dist-info/METADATA" → "/usr/local/lib/python3.14/site-packages"
-//	"app/.venv/lib/python3.14/site-packages/pip-25.3.dist-info/METADATA" → "/app/.venv/lib/python3.14/site-packages"
-//	"usr/lib/python3.12/site-packages"                                    → "" (IS the dir, no subpath)
-//	""                                                                     → ""
-func extractSitePackagesDir(pkgPath string) string {
-	if pkgPath == "" {
-		return ""
-	}
-	p := pkgPath
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	const suffix = "/site-packages"
-	idx := strings.Index(p, suffix)
-	if idx == -1 {
-		return ""
-	}
-	// Only return a directory when there IS a subpath after site-packages/.
-	rest := strings.TrimPrefix(p[idx+len(suffix):], "/")
-	if rest == "" {
-		return ""
-	}
-	return p[:idx+len(suffix)]
-}
-
 // groupPackagesByEnv separates packages into those belonging to the system Python
 // installation and those residing in virtual environments.
 // Packages whose PkgPath points inside another package's directory (vendored
-// copies) are skipped with a warning — pip cannot patch them independently;
-// upgradeVendorParents handles those as a best-effort follow-up step.
+// copies) are skipped with a warning — pip cannot patch them independently.
 // Returns:
 //   - system: packages with no PkgPath or a system site-packages PkgPath
 //   - venvs: map from venv root (e.g. "/opt/venv") to the packages found there
@@ -395,13 +361,13 @@ func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 	venvs = make(map[string]unversioned.LangUpdatePackages)
 	for _, pkg := range updates {
 		if isNestedSitePackage(pkg.PkgPath) {
-			parentMsg := "will attempt to upgrade the parent package"
+			parentMsg := "skipping unbounded parent upgrade"
 			if parent := extractVendorParent(pkg.PkgPath); parent != "" {
-				parentMsg = fmt.Sprintf("will attempt to upgrade parent package %q", parent)
+				parentMsg = fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", parent)
 			}
 			log.Warnf(
 				"Skipping direct pip install for %s@%s: path %q is inside another package's directory — "+
-					"vendored copies cannot be independently patched via pip; %s",
+					"vendored copies cannot be independently patched via pip (%s)",
 				pkg.Name, pkg.InstalledVersion, pkg.PkgPath, parentMsg,
 			)
 			continue
@@ -414,27 +380,6 @@ func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 		}
 	}
 	return system, venvs
-}
-
-// collectVendorParentNames scans updates for vendored packages and returns the
-// set of parent package names to upgrade, keyed by their environment root.
-// The empty string key ("") represents the system Python installation.
-func collectVendorParentNames(updates unversioned.LangUpdatePackages) map[string][]string {
-	parents := make(map[string][]string)
-	for _, pkg := range updates {
-		if !isNestedSitePackage(pkg.PkgPath) {
-			continue
-		}
-		parent := extractVendorParent(pkg.PkgPath)
-		if parent == "" {
-			continue
-		}
-		root := deriveVenvRoot(pkg.PkgPath)
-		if !slices.Contains(parents[root], parent) {
-			parents[root] = append(parents[root], parent)
-		}
-	}
-	return parents
 }
 
 // filterPythonPackages returns only the packages that are Python packages.
@@ -547,33 +492,13 @@ func (pm *pythonManager) InstallUpdates(
 				return workingState, errPkgsReported, fmt.Errorf("explicit site-packages upgrade failed for %s: %w", sitePkgsDir, upgradeErr)
 			}
 		} else {
-			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-			if len(failedValidationPkgs) > 0 || validationErr != nil {
-				// Reject the whole candidate batch whenever any target fails validation
-				// so unverified writes are never exported under --ignore-errors.
-				for i := range pkgs {
-					u := &pkgs[i]
-					reason := pyErrValidationFailed
-					if !slices.Contains(failedValidationPkgs, u.Name) {
-						reason = pyErrBatchRolledBack
-					}
-					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
-					if !slices.Contains(errPkgsReported, u.Name) {
-						errPkgsReported = append(errPkgsReported, u.Name)
-					}
-				}
-				if validationErr != nil {
-					log.Warnf("Explicit site-packages %s validation issues: %v", sitePkgsDir, validationErr)
-					if !ignoreErrors {
-						return workingState, errPkgsReported, fmt.Errorf("explicit site-packages %s validation failed: %w", sitePkgsDir, validationErr)
-					}
-				}
-			} else {
-				for i := range pkgs {
-					u := &pkgs[i]
-					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
-				}
-				workingState = updatedState
+			var err error
+			workingState, errPkgsReported, err = pm.applyValidatedPythonBatch(
+				ctx, workingState, updatedState, resultsBytes, pkgs, errPkgsReported, ignoreErrors,
+				fmt.Sprintf("explicit site-packages %s", sitePkgsDir),
+			)
+			if err != nil {
+				return workingState, errPkgsReported, err
 			}
 		}
 	}
@@ -594,31 +519,13 @@ func (pm *pythonManager) InstallUpdates(
 			}
 			log.Warnf("System Python package upgrade failed but errors are ignored.")
 		} else {
-			failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, genericSystemPkgs, ignoreErrors)
-			if len(failedValidationPkgs) > 0 || validationErr != nil {
-				for i := range genericSystemPkgs {
-					u := &genericSystemPkgs[i]
-					reason := pyErrValidationFailed
-					if !slices.Contains(failedValidationPkgs, u.Name) {
-						reason = pyErrBatchRolledBack
-					}
-					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
-					if !slices.Contains(errPkgsReported, u.Name) {
-						errPkgsReported = append(errPkgsReported, u.Name)
-					}
-				}
-				if validationErr != nil {
-					log.Warnf("System Python package validation issues: %v", validationErr)
-					if !ignoreErrors {
-						return workingState, errPkgsReported, fmt.Errorf("python package validation failed: %w", validationErr)
-					}
-				}
-			} else {
-				for i := range genericSystemPkgs {
-					u := &genericSystemPkgs[i]
-					pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
-				}
-				workingState = updatedImageState
+			var err error
+			workingState, errPkgsReported, err = pm.applyValidatedPythonBatch(
+				ctx, workingState, updatedImageState, resultsBytes, genericSystemPkgs, errPkgsReported, ignoreErrors,
+				"python package",
+			)
+			if err != nil {
+				return workingState, errPkgsReported, err
 			}
 		}
 	}
@@ -651,31 +558,13 @@ func (pm *pythonManager) InstallUpdates(
 			continue
 		}
 
-		failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
-		if len(failedValidationPkgs) > 0 || validationErr != nil {
-			for i := range pkgs {
-				u := &pkgs[i]
-				reason := pyErrValidationFailed
-				if !slices.Contains(failedValidationPkgs, u.Name) {
-					reason = pyErrBatchRolledBack
-				}
-				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
-				if !slices.Contains(errPkgsReported, u.Name) {
-					errPkgsReported = append(errPkgsReported, u.Name)
-				}
-			}
-			if validationErr != nil {
-				log.Warnf("Venv %s package validation issues: %v", venvRoot, validationErr)
-				if !ignoreErrors {
-					return workingState, errPkgsReported, fmt.Errorf("venv %s package validation failed: %w", venvRoot, validationErr)
-				}
-			}
-		} else {
-			for i := range pkgs {
-				u := &pkgs[i]
-				pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
-			}
-			workingState = updatedImageState
+		var err error
+		workingState, errPkgsReported, err = pm.applyValidatedPythonBatch(
+			ctx, workingState, updatedImageState, resultsBytes, pkgs, errPkgsReported, ignoreErrors,
+			fmt.Sprintf("venv %s package", venvRoot),
+		)
+		if err != nil {
+			return workingState, errPkgsReported, err
 		}
 	}
 
@@ -703,6 +592,49 @@ func (pm *pythonManager) InstallUpdates(
 	}
 
 	return workingState, errPkgsReported, nil
+}
+
+// applyValidatedPythonBatch validates a candidate batch state and promotes
+// workingState only when both failedValidationPkgs is empty and validationErr
+// is nil. Under --ignore-errors a failed target can yield a nil validationErr,
+// so checking both prevents unverified writes from being exported.
+func (pm *pythonManager) applyValidatedPythonBatch(
+	ctx context.Context,
+	workingState *llb.State,
+	candidateState *llb.State,
+	resultsBytes []byte,
+	pkgs unversioned.LangUpdatePackages,
+	errPkgsReported []string,
+	ignoreErrors bool,
+	scopeLabel string,
+) (*llb.State, []string, error) {
+	failedValidationPkgs, validationErr := pm.validatePythonPackageVersions(ctx, resultsBytes, pkgs, ignoreErrors)
+	if len(failedValidationPkgs) > 0 || validationErr != nil {
+		for i := range pkgs {
+			u := &pkgs[i]
+			reason := "post-install version validation failed"
+			if !slices.Contains(failedValidationPkgs, u.Name) {
+				reason = "rolled back due to batch validation failure"
+			}
+			pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
+			if !slices.Contains(errPkgsReported, u.Name) {
+				errPkgsReported = append(errPkgsReported, u.Name)
+			}
+		}
+		if validationErr != nil {
+			log.Warnf("%s validation issues: %v", scopeLabel, validationErr)
+			if !ignoreErrors {
+				return workingState, errPkgsReported, fmt.Errorf("%s validation failed: %w", scopeLabel, validationErr)
+			}
+		}
+		return workingState, errPkgsReported, nil
+	}
+
+	for i := range pkgs {
+		u := &pkgs[i]
+		pm.recordOutcome(u, u.FixedVersion, unversioned.TargetStatusVerified, "")
+	}
+	return candidateState, errPkgsReported, nil
 }
 
 // validatePythonPackageVersions checks if the installed packages match the expected versions.
