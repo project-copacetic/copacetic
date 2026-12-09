@@ -241,6 +241,17 @@ func patchPreparedMultiPlatformImage(
 	// Display styled patching plan before starting
 	plan := buildPatchingPlan(opts, platforms)
 	fmt.Fprintln(os.Stderr, tui.RenderPatchingPlan(plan))
+	if !opts.DryRun {
+		for _, p := range platforms {
+			if p.ShouldPreserve {
+				continue
+			}
+			input := patchInputs[buildkit.PlatformKey(p.Platform)]
+			if input.reportErr == nil && input.updates != nil {
+				DisplayBehaviorWarnings(input.updates, opts.ToolchainPatchLevel)
+			}
+		}
+	}
 
 	// Create a shared progress channel for unified TUI display.
 	// Buffered to prevent backpressure from the display blocking BuildKit.

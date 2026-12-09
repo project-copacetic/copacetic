@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -406,23 +407,56 @@ func dryRunSingleReport(opts *types.Options, patchPlatform *types.PatchPlatform,
 }
 
 func dryRunReportDir(opts *types.Options, reportDir string) error {
-	reportPlatforms, err := buildkit.DiscoverPlatformsFromReportStrict(reportDir, opts.Scanner)
+	pkgTypes := opts.PkgTypes
+	if pkgTypes == "" {
+		pkgTypes = utils.PkgTypeOS
+	}
+	pkgTypesList, err := parsePkgTypes(pkgTypes)
+	if err != nil {
+		return fmt.Errorf("invalid package types: %w", err)
+	}
+	includeOS := shouldIncludeOSUpdates(pkgTypesList)
+
+	entries, err := os.ReadDir(reportDir)
 	if err != nil {
 		return err
 	}
-	if len(reportPlatforms) == 0 {
-		return fmt.Errorf("no vulnerability reports found in directory %s", reportDir)
-	}
-	plans := make([]*PatchPlan, 0, len(reportPlatforms))
-	for i := range reportPlatforms {
-		p := reportPlatforms[i]
+
+	plans := make([]*PatchPlan, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		filePath := filepath.Join(reportDir, entry.Name())
+		parsedUpdates, parseErr := report.TryParseScanReport(filePath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel)
+		if parseErr != nil {
+			return fmt.Errorf("error parsing report %s: %w", filePath, parseErr)
+		}
+		// Require a supported OS family when OS patching is enabled, or when an
+		// OS family is explicitly specified in the report; allow OS-less scratch
+		// reports when previewing library-only updates.
+		osType := ""
+		if parsedUpdates != nil {
+			osType = strings.TrimSpace(parsedUpdates.Metadata.OS.Type)
+		}
+		if (includeOS || osType != "") && !buildkit.IsSupportedOSType(osType) {
+			return fmt.Errorf("unsupported scan report OS %q in report %s", osType, filePath)
+		}
+		patchPlatform, platErr := resolveSingleReportPlatformWithUpdates(nil, parsedUpdates)
+		if platErr != nil {
+			return fmt.Errorf("report %s: %w", filePath, platErr)
+		}
+		patchPlatform.ReportFile = filePath
 		pOpts := *opts
-		pOpts.Report = p.ReportFile
-		prepared, prepErr := preparePatchUpdates(&pOpts, &p, nil)
+		pOpts.Report = filePath
+		prepared, prepErr := preparePatchUpdates(&pOpts, &patchPlatform, parsedUpdates)
 		if prepErr != nil {
 			return prepErr
 		}
-		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(p.Platform), prepared, opts.ToolchainPatchLevel))
+		plans = append(plans, BuildPatchPlan(opts.Image, buildkit.FormatPlatform(patchPlatform.Platform), prepared, opts.ToolchainPatchLevel))
+	}
+	if len(plans) == 0 {
+		return fmt.Errorf("no vulnerability reports found in directory %s", reportDir)
 	}
 	return WritePatchPlans(os.Stdout, plans)
 }

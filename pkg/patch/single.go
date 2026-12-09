@@ -191,6 +191,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
+	if !multiPlatform && !opts.DryRun {
+		DisplayBehaviorWarnings(updates, opts.ToolchainPatchLevel)
+	}
 
 	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
 
@@ -510,9 +513,6 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 			updates.LangUpdates = []unversioned.UpdatePackage{}
 		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
-		if !opts.DryRun && targetPlatform != nil {
-			DisplayBehaviorWarnings(updates, opts.ToolchainPatchLevel)
-		}
 	}
 	return updates, nil
 }

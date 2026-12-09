@@ -114,6 +114,19 @@ func TestEvaluateBehaviorWarnings_ArbitraryPackageAdvisoryAndCWEFallback(t *test
 	assert.Equal(t, "advisory_summary", mixedWarnings[0].Evidence)
 	assert.Equal(t, "cwe_class_hint", mixedWarnings[1].Evidence)
 	assert.Equal(t, "CWE-347", mixedWarnings[1].CWE)
+
+	// Distinct CVEs sharing the same title retain both warnings (distinct hints/references),
+	// while duplicate rows for the same CVE+title still deduplicate.
+	sharedTitle := EvaluateBehaviorWarnings("1.0.0", "1.0.1", []AdvisoryContext{
+		{ID: "CVE-2026-3001", Title: "Improper verification", PrimaryURL: "https://example.org/3001", CweIDs: []string{"CWE-444"}},
+		{ID: "CVE-2026-3001", Title: "Improper verification", PrimaryURL: "https://example.org/3001", CweIDs: []string{"CWE-444"}},
+		{ID: "CVE-2026-3002", Title: "Improper verification", PrimaryURL: "https://example.org/3002", CweIDs: []string{"CWE-347"}},
+	})
+	require.Len(t, sharedTitle, 2)
+	assert.Equal(t, "CVE-2026-3001", sharedTitle[0].AdvisoryID)
+	assert.Contains(t, sharedTitle[0].RolloutHint, "400 Bad Request")
+	assert.Equal(t, "CVE-2026-3002", sharedTitle[1].AdvisoryID)
+	assert.Contains(t, sharedTitle[1].RolloutHint, "token verification")
 }
 
 func TestBuildPatchPlan_StdlibAndEmptyType(t *testing.T) {
@@ -141,4 +154,68 @@ func TestBuildPatchPlan_StdlibAndEmptyType(t *testing.T) {
 			assert.Equal(t, "skipped", e.Status)
 		}
 	}
+}
+
+func TestBuildPatchPlan_SkipsIneligibleDotnetPaths(t *testing.T) {
+	manifest := &unversioned.UpdateManifest{
+		LangUpdates: unversioned.LangUpdatePackages{
+			{
+				Name:             "Newtonsoft.Json",
+				Type:             utils.DotNetPackages,
+				Class:            utils.LangPackages,
+				PkgPath:          "app/MySingleFileApp",
+				InstalledVersion: "12.0.1",
+				FixedVersion:     "13.0.1",
+				VulnerabilityID:  "CVE-2024-21907",
+				AdvisoryTitle:    "Improper Handling of Exceptional Conditions",
+				CweIDs:           []string{"CWE-20"},
+			},
+			{
+				Name:             "System.Text.Json",
+				Type:             utils.DotNetPackages,
+				Class:            utils.LangPackages,
+				PkgPath:          "usr/share/dotnet/sdk/8.0.100/dotnet.deps.json",
+				InstalledVersion: "8.0.0",
+				FixedVersion:     "8.0.5",
+				VulnerabilityID:  "CVE-2024-43485",
+			},
+			{
+				Name:             "System.Text.Json",
+				Type:             utils.DotNetPackages,
+				Class:            utils.LangPackages,
+				PkgPath:          "app/MyApp.deps.json",
+				InstalledVersion: "8.0.0",
+				FixedVersion:     "8.0.5",
+				VulnerabilityID:  "CVE-2024-43485",
+			},
+			{
+				Name:             "Microsoft.IdentityModel.Tokens",
+				Type:             utils.DotNetPackages,
+				Class:            utils.LangPackages,
+				PkgPath:          "",
+				InstalledVersion: "7.0.3",
+				FixedVersion:     "7.1.2",
+				VulnerabilityID:  "CVE-2024-21319",
+			},
+		},
+	}
+
+	plan := BuildPatchPlan("img:1", "linux/amd64", manifest, "")
+	require.Len(t, plan.Entries, 4)
+	statusByPath := make(map[string]PatchPlanEntry)
+	for _, e := range plan.Entries {
+		statusByPath[e.PkgPath] = e
+	}
+	assert.Equal(t, "skipped", statusByPath["app/MySingleFileApp"].Status)
+	assert.Empty(t, statusByPath["app/MySingleFileApp"].TargetVersion)
+	assert.Empty(t, statusByPath["app/MySingleFileApp"].BehaviorWarnings)
+
+	assert.Equal(t, "skipped", statusByPath["usr/share/dotnet/sdk/8.0.100/dotnet.deps.json"].Status)
+	assert.Empty(t, statusByPath["usr/share/dotnet/sdk/8.0.100/dotnet.deps.json"].TargetVersion)
+
+	assert.Equal(t, "planned", statusByPath["app/MyApp.deps.json"].Status)
+	assert.Equal(t, "8.0.5", statusByPath["app/MyApp.deps.json"].TargetVersion)
+
+	assert.Equal(t, "planned", statusByPath[""].Status)
+	assert.Equal(t, "7.1.2", statusByPath[""].TargetVersion)
 }

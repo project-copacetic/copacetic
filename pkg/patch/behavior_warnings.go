@@ -78,7 +78,11 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 	}
 
 	var warnings []BehaviorWarning
-	seenTitle := make(map[string]bool)
+	type titleKey struct {
+		advisoryID string
+		title      string
+	}
+	seenTitle := make(map[titleKey]bool)
 
 	// Sort advisories deterministically by ID.
 	sortedAdv := make([]AdvisoryContext, len(advisories))
@@ -92,8 +96,9 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 	for _, adv := range sortedAdv {
 		title := strings.TrimSpace(adv.Title)
 		if title != "" {
-			if !seenTitle[title] {
-				seenTitle[title] = true
+			tk := titleKey{advisoryID: strings.TrimSpace(adv.ID), title: title}
+			if !seenTitle[tk] {
+				seenTitle[tk] = true
 				// Attach the first matching CWE's rollout hint if this advisory carries one.
 				var rolloutHint string
 				for _, rawCWE := range adv.CweIDs {

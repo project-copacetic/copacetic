@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 
+	"github.com/project-copacetic/copacetic/pkg/langmgr"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -85,6 +86,11 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 				// Go stdlib patching requires explicit --toolchain-patch-level opt-in.
 				status = planStatusSkipped
 				target = ""
+			case c == utils.LangPackages && u.Type == utils.DotNetPackages:
+				if _, eligible, _ := langmgr.ClassifyDotnetPkgPath(u.PkgPath); !eligible {
+					status = planStatusSkipped
+					target = ""
+				}
 			}
 			k := planKey{c, u.Type, u.Name, u.PkgPath, u.InstalledVersion, target}
 			entry, exists := byKey[k]

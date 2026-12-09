@@ -347,6 +347,73 @@ func TestNewPatchCmdDryRun_EndToEndCLI(t *testing.T) {
 		require.Len(t, plans[0].Entries, 2)
 	})
 
+	t.Run("OS-less scratch Go report works identically as file and in report directory", func(t *testing.T) {
+		const scratchGoReport = `{
+  "SchemaVersion": 2,
+  "ArtifactName": "example.io/scratch-go:1.0",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageConfig": {"architecture": "arm64", "os": "linux"}
+  },
+  "Results": [
+    {
+      "Target": "usr/local/bin/app",
+      "Class": "lang-pkgs",
+      "Type": "gobinary",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-24786",
+          "PkgName": "google.golang.org/protobuf",
+          "PkgPath": "usr/local/bin/app",
+          "InstalledVersion": "v1.32.0",
+          "FixedVersion": "v1.33.0"
+        }
+      ]
+    }
+  ]
+}`
+		scratchFile := filepath.Join(dir, "scratch-go.json")
+		require.NoError(t, os.WriteFile(scratchFile, []byte(scratchGoReport), 0o600))
+		scratchDir := filepath.Join(dir, "scratch-reports")
+		require.NoError(t, os.MkdirAll(scratchDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(scratchDir, "arm64.json"), []byte(scratchGoReport), 0o600))
+
+		singleOut, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/scratch-go:1.0",
+				"-r", scratchFile,
+				"--pkg-types", "library",
+				"--library-patch-level", "minor",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+		var singlePlan patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(singleOut), &singlePlan))
+		assert.Equal(t, "linux/arm64", singlePlan.Platform)
+		require.Len(t, singlePlan.Entries, 1)
+		assert.Equal(t, "planned", singlePlan.Entries[0].Status)
+
+		dirOut, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/scratch-go:1.0",
+				"-r", scratchDir,
+				"--pkg-types", "library",
+				"--library-patch-level", "minor",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+		var dirPlans []patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(dirOut), &dirPlans))
+		require.Len(t, dirPlans, 1)
+		assert.Equal(t, singlePlan, dirPlans[0])
+	})
+
 	t.Run("rejects --dry-run without --report", func(t *testing.T) {
 		cmd := NewPatchCmd()
 		cmd.SetArgs([]string{"-i", "example.io/app:1.0", "--dry-run"})
