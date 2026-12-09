@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,4 +166,35 @@ func TestRegistryChecker_LatestBakedSameMinorPatch(t *testing.T) {
 	assert.Equal(t, "0.0.1", pyUpdates[1].FixedVersion, "0.0.z must not auto-advance")
 	require.Len(t, pyNotes, 1)
 	assert.Contains(t, pyNotes[0], "1.26.19")
+}
+
+func TestRegistryChecker_LargeNpmDocumentAndOversizedCap(t *testing.T) {
+	// Pad an npm packument beyond 4 MiB (like webpack/react/typescript) to verify
+	// valid large responses decode cleanly, while responses exceeding the cap
+	// return a distinct size-limit error rather than truncated JSON syntax errors.
+	pad := strings.Repeat("x", (5<<20)+1024)
+	largeDoc := `{"name":"bigpkg","description":"` + pad + `","versions":{"1.0.0":{"deprecated":"broken"},"1.0.1":{}},"time":{"1.0.0":"2024-01-01T00:00:00Z","1.0.1":"2024-01-10T00:00:00Z"}}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(largeDoc))
+	}))
+	defer srv.Close()
+
+	rc := &RegistryChecker{
+		Client:     srv.Client(),
+		NpmBaseURL: srv.URL,
+	}
+	st, err := rc.CheckReleaseStatus(context.Background(), utils.NodePackages, "bigpkg", "1.0.0")
+	require.NoError(t, err, "npm document > 4 MiB must decode cleanly within npmMaxRegistryJSONBytes")
+	assert.True(t, st.YankedOrDeprecated)
+	assert.Equal(t, "1.0.1", st.SuggestedVersion)
+
+	rcCapped := &RegistryChecker{
+		Client:           srv.Client(),
+		NpmBaseURL:       srv.URL,
+		MaxResponseBytes: 1 << 20,
+	}
+	_, err = rcCapped.CheckReleaseStatus(context.Background(), utils.NodePackages, "bigpkg", "1.0.0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeded")
 }

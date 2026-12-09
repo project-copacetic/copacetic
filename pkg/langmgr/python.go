@@ -1007,6 +1007,14 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	return &merged, resultsBytes, nil
 }
 
+func (pm *pythonManager) toolingImageState(toolingImage string) llb.State {
+	var opts []llb.ImageOption
+	if pm.config != nil && pm.config.Platform != nil {
+		opts = append(opts, llb.Platform(*pm.config.Platform))
+	}
+	return llb.Image(toolingImage, opts...)
+}
+
 // installAndCopyWithTooling stages installPkgSpecs in toolingImage via
 // `pip install --no-deps --target /copa-pkgs`, validates staged wheel ABI tags
 // against currentState, removes stale dist-info/package directories in
@@ -1024,7 +1032,7 @@ func (pm *pythonManager) installAndCopyWithTooling(
 		"--target", "/copa-pkgs",
 	}
 	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
-	toolingState := llb.Image(toolingImage).Run(
+	toolingState := pm.toolingImageState(toolingImage).Run(
 		llb.Args(pipInstallArgs),
 		llb.WithProxy(utils.GetProxy()),
 	).Root()

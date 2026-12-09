@@ -168,4 +168,29 @@ func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
 	res, err = ExpandLockstepFamilies(utils.DotNetPackages, multiMajorUpdates, differentMajor, nil, dnCmp)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Microsoft.IdentityModel.Tokens"}, res.AddedSiblings)
+
+	// Same-major ADAL (5.2.9) must NEVER be lockstep-coupled with IdentityModel 5.x
+	// (e.g. Microsoft.IdentityModel.Tokens 5.6.0 -> 5.7.0; ADAL ends at 5.3.0).
+	sameMajorADAL := map[string]string{
+		"Microsoft.IdentityModel.Tokens":                  "5.6.0",
+		"Microsoft.IdentityModel.Logging":                 "5.6.0",
+		"Microsoft.IdentityModel.Clients.ActiveDirectory": "5.2.9",
+	}
+	sameMajorUpdates := unversioned.LangUpdatePackages{
+		{Name: "Microsoft.IdentityModel.Tokens", InstalledVersion: "5.6.0", FixedVersion: "5.7.0", Type: utils.DotNetPackages},
+	}
+	res, err = ExpandLockstepFamilies(utils.DotNetPackages, sameMajorUpdates, sameMajorADAL, nil, dnCmp)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Microsoft.IdentityModel.Logging"}, res.AddedSiblings, "ADAL must be excluded from lockstep expansion even on the same major line")
+
+	// Single-file/AOT excluded rows must NOT leak into the global "" exclusion bucket
+	// and suppress siblings in another app's *.deps.json, whereas genuinely pathless
+	// exclusions still apply globally.
+	mixedExclusions := unversioned.LangUpdatePackages{
+		{Name: "Microsoft.IdentityModel.Logging", InstalledVersion: "7.0.3", FixedVersion: "", Type: utils.DotNetPackages, PkgPath: "app/MySingleFileApp"},
+		{Name: "Microsoft.IdentityModel.Tokens", InstalledVersion: "7.0.3", FixedVersion: "", Type: utils.DotNetPackages, PkgPath: ""},
+	}
+	excl := collectExcludedDotnetNamesByDepsPath(mixedExclusions)
+	assert.False(t, excl[""]["microsoft.identitymodel.logging"], "non-deps.json artifact must not leak into global exclusions")
+	assert.True(t, excl[""]["microsoft.identitymodel.tokens"], "genuinely pathless exclusion must remain in global bucket")
 }

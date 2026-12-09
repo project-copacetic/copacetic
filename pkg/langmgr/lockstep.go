@@ -18,6 +18,7 @@ type lockstepFamily struct {
 	pkgType  string
 	prefixes []string
 	exact    []string
+	exclude  []string
 }
 
 var curatedLockstepFamilies = []lockstepFamily{
@@ -30,12 +31,24 @@ var curatedLockstepFamilies = []lockstepFamily{
 		exact: []string{
 			"System.IdentityModel.Tokens.Jwt",
 		},
+		exclude: []string{
+			// ADAL (Microsoft.IdentityModel.Clients.ActiveDirectory) is independently
+			// versioned (final release 5.3.0) and must never be lockstep-coupled with
+			// Microsoft.IdentityModel.Tokens / System.IdentityModel.Tokens.Jwt even
+			// when both happen to be on major 5.
+			"Microsoft.IdentityModel.Clients.ActiveDirectory",
+		},
 	},
 }
 
 func (f *lockstepFamily) matches(pkgType, name string) bool {
 	if f.pkgType != pkgType {
 		return false
+	}
+	for _, ex := range f.exclude {
+		if strings.EqualFold(name, ex) {
+			return false
+		}
 	}
 	for _, e := range f.exact {
 		if strings.EqualFold(name, e) {

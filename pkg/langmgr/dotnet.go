@@ -295,23 +295,36 @@ func isDotnetSystemToolPath(p string) bool {
 		strings.HasPrefix(p, "/tmp/")
 }
 
-// normalizeDotnetDepsPathKey normalizes a reported .NET PkgPath into the map
-// key used to partition updates and exclusions per *.deps.json manifest.
-func normalizeDotnetDepsPathKey(pkgPath string) string {
-	if pkgPath == "" || !strings.HasSuffix(pkgPath, ".deps.json") {
-		return ""
+// ClassifyDotnetPkgPath classifies a reported .NET PkgPath for both dry-run
+// planning and runtime patching:
+//   - empty pkgPath: eligible via runtime *.deps.json discovery (key == "")
+//   - non-*.deps.json path (e.g. single-file or Native AOT executable): ineligible
+//   - *.deps.json under SDK/system tool directories: ineligible
+//   - user application *.deps.json: eligible with leading-slash normalized key
+func ClassifyDotnetPkgPath(pkgPath string) (normalizedDepsPath string, eligible bool, skipReason string) {
+	if pkgPath == "" {
+		return "", true, ""
 	}
-	if !strings.HasPrefix(pkgPath, "/") {
-		return "/" + pkgPath
+	if !strings.HasSuffix(pkgPath, ".deps.json") {
+		return "", false, fmt.Sprintf("reported .NET PkgPath %q is not a *.deps.json manifest (embedded/single-file/AOT artifacts cannot be patched in place; rebuild owner from source)", pkgPath)
 	}
-	return pkgPath
+	key := pkgPath
+	if !strings.HasPrefix(key, "/") {
+		key = "/" + key
+	}
+	if isDotnetSystemToolPath(key) {
+		return "", false, fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
+	}
+	return key, true, ""
 }
 
 // collectExcludedDotnetNamesByDepsPath returns, per normalized *.deps.json path
-// (or "" for pathless rows), the lowercase names of .NET packages whose report
-// rows were all skipped/excluded (FixedVersion == "") and therefore dropped by
-// GetUniqueLatestUpdates. A package that also has a planned row for the same
-// deps.json is not considered excluded.
+// (or "" for genuinely pathless rows), the lowercase names of .NET packages
+// whose report rows were all skipped/excluded (FixedVersion == "") and
+// therefore dropped by GetUniqueLatestUpdates. Explicitly addressed ineligible
+// artifacts (single-file/AOT executables or SDK/system tool manifests) are
+// ignored so they never leak into the global "" exclusion bucket. A package
+// that also has a planned row for the same deps.json is not considered excluded.
 func collectExcludedDotnetNamesByDepsPath(rawUpdates unversioned.LangUpdatePackages) map[string]map[string]bool {
 	planned := make(map[string]map[string]bool)
 	skipped := make(map[string]map[string]bool)
@@ -320,7 +333,10 @@ func collectExcludedDotnetNamesByDepsPath(rawUpdates unversioned.LangUpdatePacka
 		if u.Name == "" {
 			continue
 		}
-		key := normalizeDotnetDepsPathKey(u.PkgPath)
+		key, eligible, _ := ClassifyDotnetPkgPath(u.PkgPath)
+		if !eligible {
+			continue
+		}
 		lower := strings.ToLower(u.Name)
 		if u.FixedVersion != "" {
 			if planned[key] == nil {
@@ -372,24 +388,15 @@ func (dnm *dotnetManager) upgradePackages(
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
-		key := ""
-		if u.PkgPath != "" {
-			if !strings.HasSuffix(u.PkgPath, ".deps.json") {
-				reason := fmt.Sprintf("reported .NET PkgPath %q is not a *.deps.json manifest (embedded/single-file/AOT artifacts cannot be patched in place; rebuild owner from source)", u.PkgPath)
-				log.Warnf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
-				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
-				continue
+		key, eligible, skipReason := ClassifyDotnetPkgPath(u.PkgPath)
+		if !eligible {
+			if strings.HasSuffix(u.PkgPath, ".deps.json") {
+				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, skipReason)
+			} else {
+				log.Warnf("Skipping %s@%s: %s", u.Name, u.FixedVersion, skipReason)
 			}
-			key = u.PkgPath
-			if !strings.HasPrefix(key, "/") {
-				key = "/" + key
-			}
-			if isDotnetSystemToolPath(key) {
-				reason := fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
-				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
-				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
-				continue
-			}
+			dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, skipReason)
+			continue
 		}
 		if _, seen := byDepsPath[key]; !seen {
 			depsPaths = append(depsPaths, key)

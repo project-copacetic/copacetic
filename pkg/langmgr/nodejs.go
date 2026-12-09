@@ -647,11 +647,11 @@ replace_pkg_dir() {
   # Guard against silently wiping or partially dropping package-owned compiled
   # native addons (*.node). Exclude nested node_modules so companion packages are
   # not confused with this package's own native bindings.
-  ORIG_MODE=$(stat -c '%a' "$_dir" 2>/dev/null || stat -f '%OLp' "$_dir" 2>/dev/null || echo 755)
+  ORIG_MODE=$(stat -L -c '%a' "$_dir" 2>/dev/null || stat -L -f '%OLp' "$_dir" 2>/dev/null || echo 755)
   STAGE_DIR=$(mktemp -d /tmp/copa-node-stage.XXXXXX)
   chmod "${ORIG_MODE:-755}" "$STAGE_DIR" 2>/dev/null || chmod 755 "$STAGE_DIR"
   tar xzf "$_tar" --no-same-owner --no-same-permissions --strip-components=1 -C "$STAGE_DIR"
-  OLD_NATIVE=$(find -H "$_dir" -path "$_dir/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$_dir/||" | sort)
+  OLD_NATIVE=$(find -H "$_dir" -path "$_dir/node_modules" -prune -o -name '*.node' -exec test -f {} \; -print 2>/dev/null | sed "s|^$_dir/||" | sort)
   if [ -n "$OLD_NATIVE" ]; then
     NEW_NATIVE=$(find "$STAGE_DIR" -path "$STAGE_DIR/node_modules" -prune -o -type f -name '*.node' -print 2>/dev/null | sed "s|^$STAGE_DIR/||" | sort)
     MISSING_NATIVE=$(printf '%s\n' "$OLD_NATIVE" | while IFS= read -r rel; do

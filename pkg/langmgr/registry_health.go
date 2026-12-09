@@ -35,12 +35,13 @@ type ReleaseStatus struct {
 // status and same-line patch health. Base URLs, bake age, and clock can be
 // overridden in tests.
 type RegistryChecker struct {
-	Client          *http.Client
-	PyPIBaseURL     string
-	NpmBaseURL      string
-	NuGetBaseURL    string
-	MinPatchBakeAge time.Duration
-	Now             func() time.Time
+	Client           *http.Client
+	PyPIBaseURL      string
+	NpmBaseURL       string
+	NuGetBaseURL     string
+	MinPatchBakeAge  time.Duration
+	MaxResponseBytes int64
+	Now              func() time.Time
 }
 
 // NewRegistryChecker returns a RegistryChecker with conservative timeouts and
@@ -92,7 +93,50 @@ func (rc *RegistryChecker) CheckReleaseStatus(ctx context.Context, pkgType, name
 	}
 }
 
+const (
+	// defaultMaxRegistryJSONBytes caps PyPI/NuGet registry metadata responses.
+	defaultMaxRegistryJSONBytes int64 = 4 << 20
+	// npmMaxRegistryJSONBytes caps full npm packuments (popular packages such as
+	// webpack, react, and typescript routinely exceed 4–16 MiB and include
+	// per-version publish timestamps needed for bake-age selection).
+	npmMaxRegistryJSONBytes int64 = 32 << 20
+)
+
+type countingLimitedReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (lr *countingLimitedReader) Read(p []byte) (int, error) {
+	if lr.remaining <= 0 {
+		var probe [1]byte
+		n, err := lr.r.Read(probe[:])
+		if n > 0 {
+			lr.exceeded = true
+			return 0, io.EOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > lr.remaining {
+		p = p[:lr.remaining]
+	}
+	n, err := lr.r.Read(p)
+	lr.remaining -= int64(n)
+	return n, err
+}
+
 func (rc *RegistryChecker) fetchJSON(ctx context.Context, rawURL string, out any) error {
+	return rc.fetchJSONWithLimit(ctx, rawURL, defaultMaxRegistryJSONBytes, out)
+}
+
+func (rc *RegistryChecker) fetchJSONWithLimit(ctx context.Context, rawURL string, maxBytes int64, out any) error {
+	if rc.MaxResponseBytes > 0 {
+		maxBytes = rc.MaxResponseBytes
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
@@ -109,11 +153,21 @@ func (rc *RegistryChecker) fetchJSON(ctx context.Context, rawURL string, out any
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("registry returned HTTP %d for %s", resp.StatusCode, rawURL)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
+	lr := &countingLimitedReader{r: resp.Body, remaining: maxBytes}
+	if err := json.NewDecoder(lr).Decode(out); err != nil {
+		if lr.exceeded {
+			return fmt.Errorf("registry response for %s exceeded %d byte limit", rawURL, maxBytes)
+		}
 		return err
 	}
-	return json.Unmarshal(body, out)
+	// Check if unread trailing payload exceeds the limit (e.g., whitespace/trailing data).
+	if lr.remaining == 0 {
+		var probe [1]byte
+		if n, _ := resp.Body.Read(probe[:]); n > 0 {
+			return fmt.Errorf("registry response for %s exceeded %d byte limit", rawURL, maxBytes)
+		}
+	}
+	return nil
 }
 
 func (rc *RegistryChecker) checkPyPI(ctx context.Context, name, version string) (*ReleaseStatus, error) {
@@ -211,7 +265,7 @@ func (rc *RegistryChecker) checkNpm(ctx context.Context, name, version string) (
 		} `json:"versions"`
 		Time map[string]string `json:"time"`
 	}
-	if err := rc.fetchJSON(ctx, u, &payload); err != nil {
+	if err := rc.fetchJSONWithLimit(ctx, u, npmMaxRegistryJSONBytes, &payload); err != nil {
 		return nil, err
 	}
 	vInfo, ok := payload.Versions[version]
