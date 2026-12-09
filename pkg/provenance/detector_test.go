@@ -236,6 +236,7 @@ func TestConvertBinaryInfoToBuildInfo(t *testing.T) {
 					"GOOS":        "linux",
 					"GOARCH":      "amd64",
 					"-ldflags":    "-s -w",
+					"-tags":       "netgo",
 				},
 				VCS: map[string]string{
 					"vcs.revision": "abc123def456",
@@ -249,7 +250,7 @@ func TestConvertBinaryInfoToBuildInfo(t *testing.T) {
 					"github.com/miekg/dns": "v1.1.55",
 					"golang.org/x/net":     "v0.18.0",
 				},
-				BuildFlags: []string{"-ldflags=-s -w"},
+				BuildFlags: []string{"-ldflags=-s -w", "-tags=netgo"},
 				BuildArgs: map[string]string{
 					"GOOS":          "linux",
 					"GOARCH":        "amd64",
@@ -502,4 +503,103 @@ func TestConvertBinaryInfoToBuildInfo_StripsLdflagsQuotes(t *testing.T) {
 	require.Len(t, result.BuildFlags, 2) // -ldflags + -buildvcs=false (no VCS info)
 	assert.Equal(t, `-ldflags=-s -w -X github.com/coredns/coredns/coremain.GitCommit=ae2bbc2`, result.BuildFlags[0],
 		"detector must strip outer quotes from ldflags")
+}
+
+func TestConvertAndConstructBuildCommand_PreservesAndValidatesBuildSettings(t *testing.T) {
+	detector := NewDetector()
+	rebuilder := NewRebuilder()
+
+	t.Run("forwards GOAMD64, GOEXPERIMENT, and -buildmode=pie", func(t *testing.T) {
+		bi := &BinaryInfo{
+			Path:       "/app/server",
+			GoVersion:  "go1.23.1",
+			ModulePath: "example.com/app",
+			BuildSettings: map[string]string{
+				"CGO_ENABLED":  "0",
+				"GOOS":         "linux",
+				"GOARCH":       "amd64",
+				"GOAMD64":      "v2",
+				"GOARM64":      "v8.2", // mismatched arch — must not be forwarded
+				"GOEXPERIMENT": "boringcrypto,rangefunc",
+				"-buildmode":   "pie",
+			},
+			VCS: map[string]string{"vcs.revision": "deadbeef"},
+		}
+		buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(bi, nil)
+		require.NotNil(t, buildInfo)
+		assert.Equal(t, "v2", buildInfo.BuildArgs["GOAMD64"])
+		assert.Empty(t, buildInfo.BuildArgs["GOARM64"], "arch-mismatched GOARM64 must not be forwarded for amd64")
+		assert.Equal(t, "boringcrypto,rangefunc", buildInfo.BuildArgs["GOEXPERIMENT"])
+		assert.Contains(t, buildInfo.BuildFlags, "-buildmode=pie")
+
+		cmd, _, err := rebuilder.constructBuildCommandParts(buildInfo, "go", "/out/server")
+		require.NoError(t, err)
+		assert.Contains(t, cmd, "GOAMD64=v2")
+		assert.Contains(t, cmd, "GOEXPERIMENT=boringcrypto,rangefunc")
+		assert.Contains(t, cmd, "-buildmode=pie")
+		assert.NotContains(t, cmd, "GOARM64=")
+	})
+
+	t.Run("forwards GO386, GOARM, and GOARM64 for matching architectures", func(t *testing.T) {
+		cases := []struct {
+			arch, key, val string
+		}{
+			{"386", "GO386", "softfloat"},
+			{"arm", "GOARM", "7,softfloat"},
+			{"arm64", "GOARM64", "v8.2,lse,crypto"},
+		}
+		for _, tc := range cases {
+			bi := &BinaryInfo{
+				Path:       "/app/bin",
+				GoVersion:  "go1.23.1",
+				ModulePath: "example.com/app",
+				BuildSettings: map[string]string{
+					"GOOS":   "linux",
+					"GOARCH": tc.arch,
+					tc.key:   tc.val,
+				},
+				VCS: map[string]string{"vcs.revision": "deadbeef"},
+			}
+			buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(bi, nil)
+			cmd, _, err := rebuilder.constructBuildCommandParts(buildInfo, "go", "/out/bin")
+			require.NoError(t, err)
+			assert.Contains(t, cmd, tc.key+"="+tc.val)
+		}
+	})
+
+	t.Run("rejects unsafe or invalid GOAMD64/GOEXPERIMENT values before shell eval", func(t *testing.T) {
+		for _, tc := range []struct{ key, val string }{
+			{"GOAMD64", "v2;id"},
+			{"GO386", "sse2$(whoami)"},
+			{"GOARM", "7,weird"},
+			{"GOARM64", "v8.2;rm -rf /"},
+			{"GOEXPERIMENT", "boringcrypto;touch /tmp/pwn"},
+		} {
+			buildInfo := &BuildInfo{
+				BuildArgs: map[string]string{
+					"GOOS":   "linux",
+					"GOARCH": "amd64",
+					tc.key:   tc.val,
+				},
+			}
+			_, _, err := rebuilder.constructBuildCommandParts(buildInfo, "go", "/out/bin")
+			require.Error(t, err, "must reject invalid %s=%q", tc.key, tc.val)
+		}
+	})
+
+	t.Run("omits default exe and unsupported non-executable buildmodes", func(t *testing.T) {
+		for _, mode := range []string{"exe", "c-shared", "plugin"} {
+			bi := &BinaryInfo{
+				Path:          "/app/bin",
+				GoVersion:     "go1.23.1",
+				ModulePath:    "example.com/app",
+				BuildSettings: map[string]string{"-buildmode": mode},
+				VCS:           map[string]string{"vcs.revision": "deadbeef"},
+			}
+			buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(bi, nil)
+			for _, f := range buildInfo.BuildFlags {
+				assert.NotContains(t, f, "-buildmode=")
+			}
+		}
+	})
 }

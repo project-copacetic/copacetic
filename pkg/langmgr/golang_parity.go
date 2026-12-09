@@ -1,0 +1,180 @@
+package langmgr
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// CriticalGoBuildSettings lists the `go version -m` build settings that must
+// match between the original and rebuilt Go binary to prevent subtle ABI/flag
+// regressions (CGO, build tags, buildmode, ldflags, GOEXPERIMENT, architecture micro-level).
+var CriticalGoBuildSettings = []string{
+	"CGO_ENABLED",
+	"-tags",
+	"-buildmode",
+	"-ldflags",
+	"GOEXPERIMENT",
+	"GO386",
+	"GOAMD64",
+	"GOARM",
+	"GOARM64",
+}
+
+// BuildSettingDrift describes a mismatch in a critical Go build setting
+// between the original and rebuilt binary.
+type BuildSettingDrift struct {
+	Key      string
+	Original string
+	Rebuilt  string
+}
+
+func (d BuildSettingDrift) String() string {
+	return fmt.Sprintf("%s: original=%q rebuilt=%q", d.Key, d.Original, d.Rebuilt)
+}
+
+// DiffGoBuildSettings compares critical `go version -m` build settings between
+// original and rebuilt binary metadata maps, returning any drifts.
+//
+// Special cases:
+//   - `-ldflags`: when the original binary had no `-ldflags` recorded, Copa's
+//     rebuilder may inject `-X <pkg>.<var>=<val>` version flags from OCI labels
+//     (see provenance/rebuilder.go `inject_version_ldflags`). Pure `-X` ldflags
+//     injected when original had none are allowed; any change when the original
+//     binary declared `-ldflags` (or any non-`-X` flag) is reported as drift.
+//   - `DefaultGODEBUG` (Go 1.21+): newly added keys in the rebuilt binary are
+//     allowed (newer toolchains add keys to preserve old behavior for the
+//     unchanged go line), whereas any key that existed in the original binary
+//     and is missing or changed in the rebuilt binary is reported as a drift.
+func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrift {
+	var drifts []BuildSettingDrift
+	for _, key := range CriticalGoBuildSettings {
+		origVal, origOK := original[key]
+		rebuiltVal, rebuiltOK := rebuilt[key]
+		if !origOK && !rebuiltOK {
+			continue
+		}
+		if key == "-ldflags" && strings.TrimSpace(origVal) == "" && isInjectedVersionXFlagsOnly(rebuiltVal) {
+			continue
+		}
+		// Normalize implicit architecture micro-level defaults so pre-Go 1.23
+		// ARM64 binaries (which omit GOARM64) compare equal to Go 1.23+ rebuilds
+		// that explicitly record GOARM64=v8.0 (and analogously GOAMD64=v1).
+		if normalizeImplicitArchDefault(key, origVal) == normalizeImplicitArchDefault(key, rebuiltVal) {
+			continue
+		}
+		if origVal != rebuiltVal {
+			drifts = append(drifts, BuildSettingDrift{
+				Key:      key,
+				Original: origVal,
+				Rebuilt:  rebuiltVal,
+			})
+		}
+	}
+
+	origGodebug := parseGodebugMap(original["DefaultGODEBUG"])
+	if len(origGodebug) > 0 {
+		rebuiltGodebug := parseGodebugMap(rebuilt["DefaultGODEBUG"])
+		for k, origVal := range origGodebug {
+			rebuiltVal, ok := rebuiltGodebug[k]
+			if !ok || rebuiltVal != origVal {
+				drifts = append(drifts, BuildSettingDrift{
+					Key:      "DefaultGODEBUG:" + k,
+					Original: origVal,
+					Rebuilt:  rebuiltVal,
+				})
+			}
+		}
+	}
+
+	sort.Slice(drifts, func(i, j int) bool {
+		return drifts[i].Key < drifts[j].Key
+	})
+	return drifts
+}
+
+// normalizeImplicitArchDefault maps omitted or legacy-shorthand architecture
+// micro-level settings to Go's canonical defaults (GO386 -> "sse2",
+// GOAMD64 -> "v1", GOARM64 -> "v8.0", and GOARM "5"/"6"/"7" ->
+// "5,softfloat"/"6,hardfloat"/"7,hardfloat" per Go 1.22+ internal/buildcfg)
+// while preserving real differences such as "7,softfloat" vs "7,hardfloat".
+func normalizeImplicitArchDefault(key, val string) string {
+	v := strings.TrimSpace(val)
+	switch key {
+	case "GO386":
+		if v == "" {
+			return "sse2"
+		}
+		return v
+	case "GOARM64":
+		if v == "" {
+			return "v8.0"
+		}
+		return v
+	case "GOAMD64":
+		if v == "" {
+			return "v1"
+		}
+		return v
+	case "GOARM":
+		switch v {
+		case "5":
+			return "5,softfloat"
+		case "6":
+			return "6,hardfloat"
+		case "7":
+			return "7,hardfloat"
+		default:
+			return v
+		}
+	default:
+		return v
+	}
+}
+
+// isInjectedVersionXFlagsOnly returns true when raw ldflags consists solely of
+// `-X <symbol>=<value>` pairs injected from OCI labels by Copa's rebuilder.
+func isInjectedVersionXFlagsOnly(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 || len(fields)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(fields); i += 2 {
+		if fields[i] != "-X" || !strings.Contains(fields[i+1], "=") {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGodebugMap(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(p, "=")
+		if ok && strings.TrimSpace(k) != "" {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+// FormatGoBuildSettingDrifts formats build-setting drifts into a concise error,
+// or returns nil when there is no drift.
+func FormatGoBuildSettingDrifts(binaryPath string, drifts []BuildSettingDrift) error {
+	if len(drifts) == 0 {
+		return nil
+	}
+	parts := make([]string, len(drifts))
+	for i, d := range drifts {
+		parts[i] = d.String()
+	}
+	return fmt.Errorf("rebuilt Go binary %s drifted in critical build settings: %s", binaryPath, strings.Join(parts, "; "))
+}

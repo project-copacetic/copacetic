@@ -339,12 +339,28 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 		buildInfo.CGOEnabled = cgo == "1"
 	}
 
-	// Extract GOOS/GOARCH
+	// Extract GOOS/GOARCH and architecture-applicable micro-level / experiment env vars.
 	if goos, ok := bi.BuildSettings["GOOS"]; ok {
 		buildInfo.BuildArgs["GOOS"] = goos
 	}
-	if goarch, ok := bi.BuildSettings["GOARCH"]; ok {
+	goarch := bi.BuildSettings["GOARCH"]
+	if goarch != "" {
 		buildInfo.BuildArgs["GOARCH"] = goarch
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GO386"]); v != "" && (goarch == "" || goarch == "386") {
+		buildInfo.BuildArgs["GO386"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOAMD64"]); v != "" && (goarch == "" || goarch == "amd64") {
+		buildInfo.BuildArgs["GOAMD64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOARM"]); v != "" && (goarch == "" || goarch == "arm") {
+		buildInfo.BuildArgs["GOARM"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOARM64"]); v != "" && (goarch == "" || goarch == "arm64") {
+		buildInfo.BuildArgs["GOARM64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOEXPERIMENT"]); v != "" {
+		buildInfo.BuildArgs["GOEXPERIMENT"] = v
 	}
 
 	// Extract ldflags if present.
@@ -353,6 +369,19 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	// go rejects the flag with "parameter may not start with quote character".
 	if ldflags, ok := bi.BuildSettings["-ldflags"]; ok {
 		buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-ldflags="+stripOuterQuotes(ldflags))
+	}
+	// Preserve -tags if the original binary was built with build tags (e.g. netgo).
+	if tags, ok := bi.BuildSettings["-tags"]; ok {
+		if cleaned := strings.TrimSpace(stripOuterQuotes(tags)); cleaned != "" {
+			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-tags="+cleaned)
+		}
+	}
+	// Preserve supported executable build modes (e.g. -buildmode=pie); omit
+	// default "exe" and do not replay unsupported non-executable modes.
+	if buildMode, ok := bi.BuildSettings["-buildmode"]; ok {
+		if cleaned := strings.TrimSpace(stripOuterQuotes(buildMode)); cleaned == "pie" {
+			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-buildmode="+cleaned)
+		}
 	}
 	// Preserve -trimpath if the original binary was built with it
 	if trimpath, ok := bi.BuildSettings["-trimpath"]; ok && trimpath == "true" {

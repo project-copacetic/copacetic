@@ -1119,6 +1119,7 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 			VCS:           make(map[string]string),
 			FileMode:      "0755",
 			FileOwner:     "0:0",
+			Synthetic:     true,
 		})
 	}
 	return binaries
@@ -1382,6 +1383,51 @@ func (gm *golangManager) attemptBinaryRebuild(
 			log.Warnf("Binary rebuild for %s built LLB successfully but execution failed (skipping): %v", binaryPath, solveErr)
 			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("build execution failed: %v", solveErr)})
 			continue
+		}
+
+		// Check critical Go build settings on the rebuilt binary against the
+		// original binary's embedded buildinfo to catch CGO/tags/buildmode/arch
+		// drift before accepting the rebuilt binary.
+		// DefaultGODEBUG key drift is logged as a warning (newer Go toolchains
+		// legitimately retire legacy keys like panicnil=1 when rebuilding under
+		// --toolchain-patch-level), whereas structural build-flag mismatches
+		// (CGO_ENABLED, -tags, -buildmode, GOOS/GOARCH) remain hard failures.
+		if !binaryInfo.Synthetic && len(binaryInfo.BuildSettings) > 0 {
+			rebuiltBins, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, &newState, gm.config.Platform)
+			if detectErr != nil {
+				log.Warnf("Rebuilt binary %s failed build-settings parity re-detection (skipping): %v", binaryPath, detectErr)
+				rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("post-rebuild metadata detection failed: %v", detectErr)})
+				continue
+			}
+			var matchedRebuilt *provenance.BinaryInfo
+			for _, rb := range rebuiltBins {
+				if rb != nil && rb.Path == binaryPath && len(rb.BuildSettings) > 0 {
+					matchedRebuilt = rb
+					break
+				}
+			}
+			if matchedRebuilt == nil {
+				log.Warnf("Rebuilt binary %s missing build-settings metadata after rebuild (skipping)", binaryPath)
+				rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "post-rebuild binary metadata not found"})
+				continue
+			}
+			allDrifts := DiffGoBuildSettings(binaryInfo.BuildSettings, matchedRebuilt.BuildSettings)
+			var hardDrifts, godebugDrifts []BuildSettingDrift
+			for _, d := range allDrifts {
+				if strings.HasPrefix(d.Key, "DefaultGODEBUG:") {
+					godebugDrifts = append(godebugDrifts, d)
+				} else {
+					hardDrifts = append(hardDrifts, d)
+				}
+			}
+			if len(godebugDrifts) > 0 {
+				log.Warnf("Rebuilt binary %s has DefaultGODEBUG behavioral changes (verify runtime behavior): %v", binaryPath, FormatGoBuildSettingDrifts(binaryPath, godebugDrifts))
+			}
+			if driftErr := FormatGoBuildSettingDrifts(binaryPath, hardDrifts); driftErr != nil {
+				log.Warnf("Rebuilt binary %s failed build-settings parity check (skipping): %v", binaryPath, driftErr)
+				rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: driftErr.Error()})
+				continue
+			}
 		}
 
 		// Verified — update state for next iteration

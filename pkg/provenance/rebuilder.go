@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1118,6 +1119,40 @@ func (r *Rebuilder) constructBuildCommand(buildInfo *BuildInfo, goBin string, ou
 	return prefix + " " + mainPkg, nil
 }
 
+var (
+	go386ValueRe        = regexp.MustCompile(`^(sse2|softfloat)$`)
+	goamd64ValueRe      = regexp.MustCompile(`^v[1-4]$`)
+	goarmValueRe        = regexp.MustCompile(`^[5-7](,(softfloat|hardfloat))?$`)
+	goarm64ValueRe      = regexp.MustCompile(`^v[89]\.\d+(,(lse|crypto))*$`)
+	goexperimentValueRe = regexp.MustCompile(`^[a-z0-9]+(,[a-z0-9]+)*$`)
+)
+
+func validateGoBuildEnvValue(key, val string) error {
+	switch key {
+	case "GO386":
+		if !go386ValueRe.MatchString(val) {
+			return fmt.Errorf("GO386 contains invalid value: %q", val)
+		}
+	case "GOAMD64":
+		if !goamd64ValueRe.MatchString(val) {
+			return fmt.Errorf("GOAMD64 contains invalid value: %q", val)
+		}
+	case "GOARM":
+		if !goarmValueRe.MatchString(val) {
+			return fmt.Errorf("GOARM contains invalid value: %q", val)
+		}
+	case "GOARM64":
+		if !goarm64ValueRe.MatchString(val) {
+			return fmt.Errorf("GOARM64 contains invalid value: %q", val)
+		}
+	case "GOEXPERIMENT":
+		if !goexperimentValueRe.MatchString(val) {
+			return fmt.Errorf("GOEXPERIMENT contains invalid value: %q", val)
+		}
+	}
+	return nil
+}
+
 // constructBuildCommandParts returns the build command prefix and main package separately.
 // The prefix contains everything except the main package argument.
 func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin string, outputPath string) (string, string, error) {
@@ -1130,6 +1165,14 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 	if goarch, ok := buildInfo.BuildArgs["GOARCH"]; ok {
 		if err := validateShellSafeStrict(goarch, "GOARCH"); err != nil {
 			return "", "", err
+		}
+	}
+	extraEnvKeys := []string{"GO386", "GOAMD64", "GOARM", "GOARM64", "GOEXPERIMENT"}
+	for _, key := range extraEnvKeys {
+		if val, ok := buildInfo.BuildArgs[key]; ok && val != "" {
+			if err := validateGoBuildEnvValue(key, val); err != nil {
+				return "", "", err
+			}
 		}
 	}
 	for _, flag := range buildInfo.BuildFlags {
@@ -1156,6 +1199,11 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 	}
 	if goarch, ok := buildInfo.BuildArgs["GOARCH"]; ok && goarch != "" {
 		parts = append(parts, fmt.Sprintf("GOARCH=%s", goarch))
+	}
+	for _, key := range extraEnvKeys {
+		if val, ok := buildInfo.BuildArgs[key]; ok && val != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s", key, val))
+		}
 	}
 
 	parts = append(parts, goBin, "build")
