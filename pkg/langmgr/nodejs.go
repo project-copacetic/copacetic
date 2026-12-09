@@ -880,10 +880,18 @@ func (nm *nodejsManager) installNodePackages(
 			continue
 		}
 		if u.PkgPath != "" {
+			// Skip root application manifests (e.g. var/lib/ghost/versions/6.60.0/package.json)
+			// that are not dependencies under node_modules/: Copa patches dependencies
+			// inside node_modules, not the top-level application itself.
+			if !strings.Contains("/"+strings.TrimPrefix(u.PkgPath, "/"), "/node_modules/") {
+				nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("application manifest %q is outside node_modules", u.PkgPath))
+				log.Warnf("Skipping %s@%s: PkgPath %q is not under node_modules (application root cannot be tarball-swapped)", u.Name, u.FixedVersion, u.PkgPath)
+				continue
+			}
 			pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
 			if pkgDir == "" {
-				// A non-empty PkgPath that failed validation/normalization must
-				// NEVER fall back to name-based discovery.
+				// A non-empty PkgPath under node_modules that failed validation/normalization
+				// (e.g. traversal or vendored subpath) must NEVER fall back to name-based discovery.
 				nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid or out-of-scope Node.js PkgPath %q", u.PkgPath))
 				if !ignoreErrors {
 					return state, fmt.Errorf("invalid Node.js package path %q for %s", u.PkgPath, u.Name)
@@ -1117,6 +1125,10 @@ func (nm *nodejsManager) upgradePackagesWithTooling(
 				continue
 			}
 			if u.PkgPath != "" {
+				if !strings.Contains("/"+strings.TrimPrefix(u.PkgPath, "/"), "/node_modules/") {
+					nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("application manifest %q is outside node_modules", u.PkgPath))
+					continue
+				}
 				pkgDir := nodePackageDirFromPkgPath(u.PkgPath)
 				if pkgDir == "" {
 					nm.recordOutcome(u, "", unversioned.TargetStatusFailed, fmt.Sprintf("invalid Node.js PkgPath %q", u.PkgPath))

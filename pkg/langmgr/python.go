@@ -26,6 +26,8 @@ const (
 	sitePackagesDetectFile          = "/copa-site-packages-path"
 	defaultToolingPythonTag         = "3-slim" // fallback tooling image tag if version can't be inferred
 	toolingImageTemplate            = "docker.io/library/python:%s"
+	pyErrValidationFailed           = "post-install version validation failed"
+	pyErrBatchRolledBack            = "rolled back due to batch validation failure"
 )
 
 type pythonManager struct {
@@ -551,9 +553,9 @@ func (pm *pythonManager) InstallUpdates(
 				// so unverified writes are never exported under --ignore-errors.
 				for i := range pkgs {
 					u := &pkgs[i]
-					reason := "post-install version validation failed"
+					reason := pyErrValidationFailed
 					if !slices.Contains(failedValidationPkgs, u.Name) {
-						reason = "rolled back due to batch validation failure"
+						reason = pyErrBatchRolledBack
 					}
 					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
 					if !slices.Contains(errPkgsReported, u.Name) {
@@ -596,9 +598,9 @@ func (pm *pythonManager) InstallUpdates(
 			if len(failedValidationPkgs) > 0 || validationErr != nil {
 				for i := range genericSystemPkgs {
 					u := &genericSystemPkgs[i]
-					reason := "post-install version validation failed"
+					reason := pyErrValidationFailed
 					if !slices.Contains(failedValidationPkgs, u.Name) {
-						reason = "rolled back due to batch validation failure"
+						reason = pyErrBatchRolledBack
 					}
 					pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
 					if !slices.Contains(errPkgsReported, u.Name) {
@@ -653,9 +655,9 @@ func (pm *pythonManager) InstallUpdates(
 		if len(failedValidationPkgs) > 0 || validationErr != nil {
 			for i := range pkgs {
 				u := &pkgs[i]
-				reason := "post-install version validation failed"
+				reason := pyErrValidationFailed
 				if !slices.Contains(failedValidationPkgs, u.Name) {
-					reason = "rolled back due to batch validation failure"
+					reason = pyErrBatchRolledBack
 				}
 				pm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
 				if !slices.Contains(errPkgsReported, u.Name) {
