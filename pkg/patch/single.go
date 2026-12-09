@@ -191,6 +191,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
+	if !multiPlatform && !opts.DryRun {
+		DisplayBehaviorWarnings(updates, opts.ToolchainPatchLevel)
+	}
 
 	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
 

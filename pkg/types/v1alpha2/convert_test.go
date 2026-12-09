@@ -194,3 +194,61 @@ func TestConvertPkgPath(t *testing.T) {
 		assert.Empty(t, got.LangUpdates[1].PkgPath, "pkgPath is optional and must default to empty")
 	}
 }
+
+func TestConvertAdvisoryMetadata(t *testing.T) {
+	input := []byte(`{
+		"apiVersion": "v1alpha2",
+		"metadata": {"os": {"type": "debian", "version": "12"}, "config": {"arch": "amd64"}},
+		"osupdates": [
+			{
+				"name": "openssl",
+				"installedVersion": "3.0.11-1~deb12u1",
+				"fixedVersion": "3.0.11-1~deb12u2",
+				"vulnerabilityID": "CVE-2023-5678",
+				"type": "debian",
+				"class": "os-pkgs",
+				"title": "openssl: excessive time spent checking DH keys",
+				"primaryURL": "https://avd.aquasec.com/nvd/cve-2023-5678",
+				"cweIDs": ["CWE-400"]
+			}
+		],
+		"langupdates": [
+			{
+				"name": "urllib3",
+				"installedVersion": "1.26.16",
+				"fixedVersion": "1.26.19",
+				"vulnerabilityID": "CVE-2023-43804",
+				"type": "python-pkg",
+				"class": "lang-pkgs",
+				"pkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+				"title": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+				"primaryURL": "https://avd.aquasec.com/nvd/cve-2023-43804",
+				"cweIDs": ["CWE-200"]
+			},
+			{
+				"name": "requests",
+				"installedVersion": "2.25.1",
+				"fixedVersion": "2.31.0",
+				"vulnerabilityID": "CVE-2023-32681",
+				"type": "python-pkg",
+				"class": "lang-pkgs"
+			}
+		]
+	}`)
+
+	got, err := ConvertV1alpha2UpdateManifestToUnversionedUpdateManifest(input)
+	assert.NoError(t, err)
+	if assert.Len(t, got.OSUpdates, 1) {
+		assert.Equal(t, "openssl: excessive time spent checking DH keys", got.OSUpdates[0].AdvisoryTitle)
+		assert.Equal(t, "https://avd.aquasec.com/nvd/cve-2023-5678", got.OSUpdates[0].AdvisoryURL)
+		assert.Equal(t, []string{"CWE-400"}, got.OSUpdates[0].CweIDs)
+	}
+	if assert.Len(t, got.LangUpdates, 2) {
+		assert.Equal(t, "urllib3: Cookie request header isn't stripped during cross-origin redirects", got.LangUpdates[0].AdvisoryTitle)
+		assert.Equal(t, "https://avd.aquasec.com/nvd/cve-2023-43804", got.LangUpdates[0].AdvisoryURL)
+		assert.Equal(t, []string{"CWE-200"}, got.LangUpdates[0].CweIDs)
+		assert.Empty(t, got.LangUpdates[1].AdvisoryTitle)
+		assert.Empty(t, got.LangUpdates[1].AdvisoryURL)
+		assert.Nil(t, got.LangUpdates[1].CweIDs)
+	}
+}

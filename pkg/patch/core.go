@@ -172,18 +172,31 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		return nil, err
 	}
 
-	// Determine if we need OS-level patching or language-only patching.
-	// Language-only mode applies when the report has lang updates but no OS updates
-	// (common for scratch/distroless/busybox Go binary images).
-	langOnlyMode := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) > 0
+	// Filter out OS updates with empty FixedVersion (e.g. excluded via --exclude-pkg)
+	// before passing to the OS package manager, whose version parser rejects empty strings.
+	var osUpdatesToInstall unversioned.UpdatePackages
+	if updates != nil {
+		for i := range updates.OSUpdates {
+			if updates.OSUpdates[i].FixedVersion != "" {
+				osUpdatesToInstall = append(osUpdatesToInstall, updates.OSUpdates[i])
+			}
+		}
+	}
+
+	// Determine if we need OS-level patching or can skip the OS package manager.
+	// Skip OS setup when a report was supplied with zero installable OS updates
+	// (either language-only updates or all OS rows filtered/unfixed), preserving
+	// currentSuppliedImageState so existing patch layers on re-patched images
+	// are never lost.
+	skipOSManager := updates != nil && len(osUpdatesToInstall) == 0 && (len(updates.LangUpdates) > 0 || len(updates.OSUpdates) > 0)
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
 	var errPkgs []string
 
-	if langOnlyMode {
-		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
-		st := config.ImageState
+	if skipOSManager {
+		log.Debug("No installable OS package updates found; skipping OS package manager setup and preserving supplied image state.")
+		st := *currentSuppliedImageState(config)
 		patchedImageState = &st
 	} else {
 		// Create package manager helper (requires OS metadata in the report)
@@ -193,8 +206,15 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			return nil, err
 		}
 
+		osManifest := opts.Updates
+		if updates != nil && len(osUpdatesToInstall) != len(updates.OSUpdates) {
+			copied := *updates
+			copied.OSUpdates = osUpdatesToInstall
+			osManifest = &copied
+		}
+
 		var installErr error
-		patchedImageState, errPkgs, installErr = manager.InstallUpdates(ctx, opts.Updates, opts.IgnoreError)
+		patchedImageState, errPkgs, installErr = manager.InstallUpdates(ctx, osManifest, opts.IgnoreError)
 		if installErr != nil {
 			trySendError(opts.ErrorChannel, installErr)
 			return nil, installErr
