@@ -657,9 +657,9 @@ Copa does not perform full dependency resolution. It applies updates based on sc
 Copa separates two responsibilities:
 1. **Mutation, provenance truth & built-in guardrails (Copa):**
    - Scope updates to exact reported package paths and enforce before/after inventory checks (Python site-packages and Go `go.mod`) plus `.NET` lockstep alignment (`Microsoft.IdentityModel.*` on the same major line).
-   - Check upstream registry release health (PyPI yanked, npm deprecated, NuGet unlisted/deprecated) and advance past yanked minimum patches on the same line when a healthy follow-up exists.
+   - Check upstream registry release health: advance past PyPI yanked and npm deprecated minimum patches onto the latest healthy same-`major.minor` patch baked ≥ 7 days, and warn when a NuGet target is unlisted.
    - Verify rebuilt Go binaries for critical build settings (`CGO_ENABLED`, `-tags`, `-buildmode`, `-ldflags`, `GOEXPERIMENT`, `GOAMD64`/`GOARM`/`GOARM64`) and warn on `DefaultGODEBUG` behavioral drift.
-   - Surface advisory-driven `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` plans.
+   - Surface advisory-driven `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` plans. Note that `--dry-run` is an offline report preview — live PyPI/npm release-health advancement and `.NET` lockstep sibling expansion run during patching itself, so final installed versions or lockstep siblings can differ from the preview.
    - Only emit OpenVEX `fixed` statements for positively verified advisories.
 2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
 
