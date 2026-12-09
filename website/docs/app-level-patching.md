@@ -6,7 +6,7 @@ title: App-Level Patching
 App-level patching is an experimental feature that requires setting the `COPA_EXPERIMENTAL=1` environment variable to enable. This feature is under active development, and future releases may introduce breaking changes. Feedback is welcome!
 :::
 
-Copa supports patching application-level dependencies, such as Python packages, Node.js packages, and Go modules, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
+Copa supports patching application-level dependencies, such as Python packages, Node.js packages, Go modules/binaries, and .NET NuGet packages, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
 
 :::caution Private registry limitation
 App-level patching currently expects public source and package registries. Docker/BuildKit registry authentication can authenticate image pulls and pushes, but Copa does not yet pass credentials to git source clones or package-manager downloads for private Go, npm, PyPI, or NuGet sources.
@@ -18,7 +18,8 @@ App-level patching works by scanning and updating application dependencies found
 
 - Python packages (`pip` is the supported package manager)
 - Node.js packages (`npm` is the supported package manager, for both user applications and globally-installed packages)
-- Go modules (`go.mod` files are supported; vendor directories are also supported)
+- Go modules and binaries (`go.mod` files, vendor directories, and Go binary rebuilds are supported)
+- .NET packages (runtime DLL and `*.deps.json` patching)
 
 Please note that app-level patching requires scanner results that identify vulnerabilities in application libraries.
 
@@ -88,9 +89,9 @@ The patch level determines the maximum version bump allowed for library updates:
 #### `major` Level
 
 - **Allows**: Any version update
-- **Preference**: When comma-separated versions are available, prefers Patch > Minor > Major for compatibility. When no comma-separated versions exist, picks the highest version to fix all CVEs.
-- **Example**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` for better compatibility
-- **Use case**: Aggressive updates, all fixes applied regardless of compatibility risk
+- **Preference**: Maximizes the number of covered advisories first, breaking ties by least-disruptive upgrade rank (Patch > Minor > Major) and then lowest version. When all advisories are single linear fixes (no comma-separated branches), higher major versions supersede earlier fixes so all CVEs are covered together.
+- **Example**: If one CVE requires `7.1.0` and another offers `7.0.5, 6.0.6`, `major` picks `7.1.0` to cover both; if two versions cover the same set of CVEs, it prefers the lower upgrade rank (e.g., `2.6.1` over `2.7.0`).
+- **Use case**: Aggressive updates, maximizing vulnerability coverage regardless of compatibility risk
 
 :::warning
 Please note that `copa` does not guarantee compatibility with all versions. The patch level only controls the maximum version bump allowed. Always test your application after patching.
@@ -646,6 +647,117 @@ These are `DotnetPlatform` NuGet package types that are part of the .NET shared 
 
 ##### Dependency Resolution
 
-Copa does not perform full dependency resolution. It applies updates based on scanner results. If updating a package causes dependency conflicts, you may need to:
+Copa does not perform full dependency resolution. It applies updates based on scanner results, expands curated lockstep families (such as `Microsoft.IdentityModel.*` on the same major line) so sibling assemblies stay aligned, and validates the merged `*.deps.json` dependency constraints before exporting the patched image. If updating a package still causes dependency conflicts, you may need to:
 - Use `--ignore-errors` to continue patching other packages
 - Manually resolve version conflicts in your `.csproj` file
+
+## Previewing a Patch Plan with `--dry-run`
+
+Use `--dry-run` with `-r/--report` to inspect which packages Copa plans to update or skip—along with any advisory-driven behavioral change warnings—without starting BuildKit or modifying an image:
+
+```bash
+# Interactive terminal output (styled summary + behavioral notes)
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run
+
+# Machine-readable JSON output when stdout is piped or redirected
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+```
+
+**Output behavior and constraints:**
+- **Single report file** emits a single JSON object on non-TTY stdout; a **report directory** (multi-platform) emits a JSON array of per-platform plan objects.
+- Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
+- Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
+- `--dry-run` is an offline preview derived from the scanner report; live PyPI/npm release-health advancement and `.NET` lockstep sibling expansion run during patching itself, so final installed versions can differ from the preview.
+
+**Example JSON output:**
+
+```json
+{
+  "image": "example.io/app:1.0",
+  "platform": "linux/amd64",
+  "entries": [
+    {
+      "class": "os-pkgs",
+      "type": "debian",
+      "name": "openssl",
+      "installedVersion": "3.0.11-1",
+      "targetVersion": "3.0.13-1",
+      "status": "planned",
+      "advisories": ["CVE-2024-0001"]
+    },
+    {
+      "class": "lang-pkgs",
+      "type": "python-pkg",
+      "name": "urllib3",
+      "pkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+      "installedVersion": "1.26.16",
+      "targetVersion": "1.26.17",
+      "status": "planned",
+      "advisories": ["CVE-2023-43804"],
+      "behaviorWarnings": [
+        {
+          "evidence": "advisory_summary",
+          "advisoryId": "CVE-2023-43804",
+          "summary": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+          "rolloutHint": "Watch 401/403 auth or downstream integration errors after redirects/forwards.",
+          "upstreamReference": "https://avd.aquasec.com/nvd/cve-2023-43804"
+        }
+      ]
+    }
+  ]
+}
+```
+
+## Safely Rolling Out App-Level Patches (Breaking Changes in Patch Releases)
+
+`--library-patch-level patch` limits how far a version moves, **not** whether the upstream release is behaviorally compatible. Community packages occasionally ship breaking behavioral changes inside patch releases (for example, stricter HTTP/URL/JWT parsing or tighter default payload limits where the security fix *is* the behavior change).
+
+Copa separates two responsibilities:
+1. **Mutation, provenance truth & built-in guardrails (Copa):**
+   - Scope updates to exact reported package paths and enforce before/after inventory checks (Python site-packages and Go `go.mod`) plus `.NET` lockstep alignment (`Microsoft.IdentityModel.*` on the same major line).
+   - Check upstream registry release health (best-effort): when registry metadata is reachable, advance PyPI yanked and npm deprecated minimum patches onto a healthy same-`major.minor` patch, and also advance healthy PyPI/npm targets onto a newer same-`major.minor` patch once it has baked ≥ 7 days (retaining the requested target if no replacement exists or the lookup fails/times out), and warn when a NuGet target is unlisted.
+   - Verify rebuilt Go binaries for critical build settings (`CGO_ENABLED`, `-tags`, `-buildmode`, `-ldflags`, `GOEXPERIMENT`, `GO386`/`GOAMD64`/`GOARM`/`GOARM64`) and warn on `DefaultGODEBUG` behavioral drift.
+   - Surface advisory-driven `behaviorWarnings` (and CWE-class rollout hints) in `--dry-run` plans. Note that `--dry-run` is an offline report preview — live PyPI/npm release-health advancement and `.NET` lockstep sibling expansion run during patching itself, so final installed versions or lockstep siblings can differ from the preview.
+   - Only emit OpenVEX `fixed` statements for positively verified advisories.
+2. **Behavioral compatibility (your CI/release pipeline):** Prove the patched candidate image still satisfies your application's contract before promoting it.
+
+### Recommended CI Recipe (Candidate Digest + Differential Contract Test)
+
+```bash
+set -euo pipefail
+
+export COPA_EXPERIMENTAL=1
+export BASE_IMAGE="ghcr.io/org/app@sha256:<original-digest>"
+# Use a unique write-once tag per CI run/attempt so concurrent pipelines never
+# overwrite the candidate tag before digest resolution.
+export CANDIDATE_TAG="1.2.3-copa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+# 1. Inspect the patch plan (including behaviorWarnings) before mutating anything
+copa patch -i "$BASE_IMAGE" -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+
+# 2. Patch to an immutable candidate tag (never overwrite a live production tag in-place)
+copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
+  --pkg-types os,library --library-patch-level patch \
+  --output vex.json --push
+
+CANDIDATE_DIGEST=$(crane digest "ghcr.io/org/app:$CANDIDATE_TAG")
+CANDIDATE_REF="ghcr.io/org/app@$CANDIDATE_DIGEST"
+
+# 3. Rescan the exact candidate digest
+trivy image --pkg-types os,library "$CANDIDATE_REF"
+
+# 4. Run the SAME representative application contract test against original vs. candidate
+#    Assert real request/response behavior (status, headers, serialized body), not only process startup.
+./scripts/run-contract-tests.sh "$BASE_IMAGE" > orig.out
+./scripts/run-contract-tests.sh "$CANDIDATE_REF" > cand.out
+diff -u orig.out cand.out
+
+# 5. Canary and promote THAT EXACT candidate digest (retaining BASE_IMAGE for rollback)
+```
+
+### Handling a Known-Bad Patch Release
+
+If contract tests or canary traffic reveal that a specific community patch release breaks your workload:
+
+- **Keep the original base digest in production** (never overwrite live tags in-place). To temporarily skip the offending package while shipping other fixes, exclude **all** advisories targeting that package/path (and any lockstep-family siblings that would otherwise pull it along) in your scanner report (for example, via `.trivyignore` or a filtered scan report), then re-run contract tests on the new candidate digest before promotion.
+- **Never silently report a skipped package as fixed:** Unpatched or skipped packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
