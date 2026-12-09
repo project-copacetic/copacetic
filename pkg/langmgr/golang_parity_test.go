@@ -58,10 +58,10 @@ func TestDiffGoBuildSettings(t *testing.T) {
 	assert.Equal(t, "-ldflags", diffLdflags[0].Key)
 
 	// Implicit architecture defaults: pre-Go 1.23 ARM64 binaries omit GOARM64,
-	// while Go 1.23+ explicitly records GOARM64=v8.0; non-default v8.2 must still fail.
+	// while Go 1.23+ explicitly records GOARM64=v8.0; likewise GOAMD64=v1 and GO386=sse2.
 	assert.Empty(t, DiffGoBuildSettings(
 		map[string]string{"CGO_ENABLED": "0"},
-		map[string]string{"CGO_ENABLED": "0", "GOARM64": "v8.0", "GOAMD64": "v1"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM64": "v8.0", "GOAMD64": "v1", "GO386": "sse2"},
 	))
 	armDrifts := DiffGoBuildSettings(
 		map[string]string{"CGO_ENABLED": "0"},
@@ -69,6 +69,35 @@ func TestDiffGoBuildSettings(t *testing.T) {
 	)
 	require.Len(t, armDrifts, 1)
 	assert.Equal(t, "GOARM64", armDrifts[0].Key)
+
+	// GO386 softfloat -> sse2 drift must be caught as hard drift.
+	go386Drifts := DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0", "GO386": "softfloat"},
+		map[string]string{"CGO_ENABLED": "0", "GO386": "sse2"},
+	)
+	require.Len(t, go386Drifts, 1)
+	assert.Equal(t, "GO386", go386Drifts[0].Key)
+
+	// GOARM legacy shorthand normalization (Go 1.22+): 5 == 5,softfloat, 6 == 6,hardfloat, 7 == 7,hardfloat.
+	assert.Empty(t, DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "5"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "5,softfloat"},
+	))
+	assert.Empty(t, DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "6"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "6,hardfloat"},
+	))
+	assert.Empty(t, DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "7"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "7,hardfloat"},
+	))
+	// Genuine GOARM float-ABI mismatch must still fail parity.
+	goarmDrifts := DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "7,softfloat"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM": "7,hardfloat"},
+	)
+	require.Len(t, goarmDrifts, 1)
+	assert.Equal(t, "GOARM", goarmDrifts[0].Key)
 
 	// DefaultGODEBUG: newly added keys are allowed, but missing or changed existing keys are reported.
 	origGodebug := map[string]string{

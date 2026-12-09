@@ -15,6 +15,7 @@ var CriticalGoBuildSettings = []string{
 	"-buildmode",
 	"-ldflags",
 	"GOEXPERIMENT",
+	"GO386",
 	"GOAMD64",
 	"GOARM",
 	"GOARM64",
@@ -92,19 +93,40 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 	return drifts
 }
 
-// normalizeImplicitArchDefault maps omitted architecture micro-level settings
-// to Go's documented implicit defaults (GOARM64 -> "v8.0", GOAMD64 -> "v1")
-// while leaving any explicit non-default value untouched.
+// normalizeImplicitArchDefault maps omitted or legacy-shorthand architecture
+// micro-level settings to Go's canonical defaults (GO386 -> "sse2",
+// GOAMD64 -> "v1", GOARM64 -> "v8.0", and GOARM "5"/"6"/"7" ->
+// "5,softfloat"/"6,hardfloat"/"7,hardfloat" per Go 1.22+ internal/buildcfg)
+// while preserving real differences such as "7,softfloat" vs "7,hardfloat".
 func normalizeImplicitArchDefault(key, val string) string {
 	v := strings.TrimSpace(val)
-	if v != "" {
-		return v
-	}
 	switch key {
+	case "GO386":
+		if v == "" {
+			return "sse2"
+		}
+		return v
 	case "GOARM64":
-		return "v8.0"
+		if v == "" {
+			return "v8.0"
+		}
+		return v
 	case "GOAMD64":
-		return "v1"
+		if v == "" {
+			return "v1"
+		}
+		return v
+	case "GOARM":
+		switch v {
+		case "5":
+			return "5,softfloat"
+		case "6":
+			return "6,hardfloat"
+		case "7":
+			return "7,hardfloat"
+		default:
+			return v
+		}
 	default:
 		return v
 	}
