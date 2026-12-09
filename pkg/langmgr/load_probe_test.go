@@ -57,6 +57,19 @@ func TestDiffGoBuildSettings(t *testing.T) {
 	require.Len(t, diffLdflags, 1)
 	assert.Equal(t, "-ldflags", diffLdflags[0].Key)
 
+	// Implicit architecture defaults: pre-Go 1.23 ARM64 binaries omit GOARM64,
+	// while Go 1.23+ explicitly records GOARM64=v8.0; non-default v8.2 must still fail.
+	assert.Empty(t, DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM64": "v8.0", "GOAMD64": "v1"},
+	))
+	armDrifts := DiffGoBuildSettings(
+		map[string]string{"CGO_ENABLED": "0"},
+		map[string]string{"CGO_ENABLED": "0", "GOARM64": "v8.2"},
+	)
+	require.Len(t, armDrifts, 1)
+	assert.Equal(t, "GOARM64", armDrifts[0].Key)
+
 	// DefaultGODEBUG: newly added keys are allowed, but missing or changed existing keys are reported.
 	origGodebug := map[string]string{
 		"DefaultGODEBUG": "httplaxcontentlength=1,tls10server=1",

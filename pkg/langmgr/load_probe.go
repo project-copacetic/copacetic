@@ -56,6 +56,12 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 		if key == "-ldflags" && strings.TrimSpace(origVal) == "" && isInjectedVersionXFlagsOnly(rebuiltVal) {
 			continue
 		}
+		// Normalize implicit architecture micro-level defaults so pre-Go 1.23
+		// ARM64 binaries (which omit GOARM64) compare equal to Go 1.23+ rebuilds
+		// that explicitly record GOARM64=v8.0 (and analogously GOAMD64=v1).
+		if normalizeImplicitArchDefault(key, origVal) == normalizeImplicitArchDefault(key, rebuiltVal) {
+			continue
+		}
 		if origVal != rebuiltVal {
 			drifts = append(drifts, BuildSettingDrift{
 				Key:      key,
@@ -84,6 +90,24 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 		return drifts[i].Key < drifts[j].Key
 	})
 	return drifts
+}
+
+// normalizeImplicitArchDefault maps omitted architecture micro-level settings
+// to Go's documented implicit defaults (GOARM64 -> "v8.0", GOAMD64 -> "v1")
+// while leaving any explicit non-default value untouched.
+func normalizeImplicitArchDefault(key, val string) string {
+	v := strings.TrimSpace(val)
+	if v != "" {
+		return v
+	}
+	switch key {
+	case "GOARM64":
+		return "v8.0"
+	case "GOAMD64":
+		return "v1"
+	default:
+		return v
+	}
 }
 
 // isInjectedVersionXFlagsOnly returns true when raw ldflags consists solely of
