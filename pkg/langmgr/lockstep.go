@@ -31,14 +31,6 @@ var curatedLockstepFamilies = []lockstepFamily{
 			"System.IdentityModel.Tokens.Jwt",
 		},
 	},
-	{
-		id:      "python-aws-boto",
-		pkgType: utils.PythonPackages,
-		exact: []string{
-			"boto3",
-			"botocore",
-		},
-	},
 }
 
 func (f *lockstepFamily) matches(pkgType, name string) bool {
