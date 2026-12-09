@@ -6,7 +6,7 @@ title: App-Level Patching
 App-level patching is an experimental feature that requires setting the `COPA_EXPERIMENTAL=1` environment variable to enable. This feature is under active development, and future releases may introduce breaking changes. Feedback is welcome!
 :::
 
-Copa supports patching application-level dependencies, such as Python packages, Node.js packages, and Go modules, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
+Copa supports patching application-level dependencies, such as Python packages, Node.js packages, Go modules/binaries, and .NET NuGet packages, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
 
 :::caution Private registry limitation
 App-level patching currently expects public source and package registries. Docker/BuildKit registry authentication can authenticate image pulls and pushes, but Copa does not yet pass credentials to git source clones or package-manager downloads for private Go, npm, PyPI, or NuGet sources.
@@ -18,7 +18,8 @@ App-level patching works by scanning and updating application dependencies found
 
 - Python packages (`pip` is the supported package manager)
 - Node.js packages (`npm` is the supported package manager, for both user applications and globally-installed packages)
-- Go modules (`go.mod` files are supported; vendor directories are also supported)
+- Go modules and binaries (`go.mod` files, vendor directories, and Go binary rebuilds are supported)
+- .NET packages (runtime DLL and `*.deps.json` patching)
 
 Please note that app-level patching requires scanner results that identify vulnerabilities in application libraries.
 
@@ -88,9 +89,9 @@ The patch level determines the maximum version bump allowed for library updates:
 #### `major` Level
 
 - **Allows**: Any version update
-- **Preference**: When comma-separated versions are available, prefers Patch > Minor > Major for compatibility. When no comma-separated versions exist, picks the highest version to fix all CVEs.
-- **Example**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` for better compatibility
-- **Use case**: Aggressive updates, all fixes applied regardless of compatibility risk
+- **Preference**: Maximizes the number of covered advisories first, breaking ties by least-disruptive upgrade rank (Patch > Minor > Major) and then lowest version. When all advisories are single linear fixes (no comma-separated branches), higher major versions supersede earlier fixes so all CVEs are covered together.
+- **Example**: If one CVE requires `7.1.0` and another offers `7.0.5, 6.0.6`, `major` picks `7.1.0` to cover both; if two versions cover the same set of CVEs, it prefers the lower upgrade rank (e.g., `2.6.1` over `2.7.0`).
+- **Use case**: Aggressive updates, maximizing vulnerability coverage regardless of compatibility risk
 
 :::warning
 Please note that `copa` does not guarantee compatibility with all versions. The patch level only controls the maximum version bump allowed. Always test your application after patching.
@@ -646,9 +647,67 @@ These are `DotnetPlatform` NuGet package types that are part of the .NET shared 
 
 ##### Dependency Resolution
 
-Copa does not perform full dependency resolution. It applies updates based on scanner results. If updating a package causes dependency conflicts, you may need to:
+Copa does not perform full dependency resolution. It applies updates based on scanner results, expands curated lockstep families (such as `Microsoft.IdentityModel.*` on the same major line) so sibling assemblies stay aligned, and validates the merged `*.deps.json` dependency constraints before exporting the patched image. If updating a package still causes dependency conflicts, you may need to:
 - Use `--ignore-errors` to continue patching other packages
 - Manually resolve version conflicts in your `.csproj` file
+
+## Previewing a Patch Plan with `--dry-run`
+
+Use `--dry-run` with `-r/--report` to inspect which packages Copa plans to update or skip—along with any advisory-driven behavioral change warnings—without starting BuildKit or modifying an image:
+
+```bash
+# Interactive terminal output (styled summary + behavioral notes)
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run
+
+# Machine-readable JSON output when stdout is piped or redirected
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+```
+
+**Output behavior and constraints:**
+- **Single report file** emits a single JSON object on non-TTY stdout; a **report directory** (multi-platform) emits a JSON array of per-platform plan objects.
+- Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
+- Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
+- `--dry-run` is an offline preview derived from the scanner report; live PyPI/npm release-health advancement and `.NET` lockstep sibling expansion run during patching itself, so final installed versions can differ from the preview.
+
+**Example JSON output:**
+
+```json
+{
+  "image": "example.io/app:1.0",
+  "platform": "linux/amd64",
+  "entries": [
+    {
+      "class": "os-pkgs",
+      "type": "debian",
+      "name": "openssl",
+      "installedVersion": "3.0.11-1",
+      "targetVersion": "3.0.13-1",
+      "status": "planned",
+      "advisories": ["CVE-2024-0001"]
+    },
+    {
+      "class": "lang-pkgs",
+      "type": "python-pkg",
+      "name": "urllib3",
+      "pkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+      "installedVersion": "1.26.16",
+      "targetVersion": "1.26.17",
+      "status": "planned",
+      "advisories": ["CVE-2023-43804"],
+      "behaviorWarnings": [
+        {
+          "advisoryID": "CVE-2023-43804",
+          "cwe": "CWE-200",
+          "evidence": "advisory_title",
+          "summary": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+          "rolloutHint": "Review authentication, cookie, and cross-origin redirect flows before rollout.",
+          "upstreamReference": "https://avd.aquasec.com/nvd/cve-2023-43804"
+        }
+      ]
+    }
+  ]
+}
+```
 
 ## Safely Rolling Out App-Level Patches (Breaking Changes in Patch Releases)
 
