@@ -61,6 +61,11 @@ func BuildPatchPlanWithOptions(image, platform string, manifest *unversioned.Upd
 		utils.DotNetPackages: true,
 	}
 
+	const (
+		planStatusPlanned = "planned"
+		planStatusSkipped = "skipped"
+	)
+
 	type planKey struct {
 		class, pkgType, name, pkgPath, installed, target string
 	}
@@ -74,15 +79,16 @@ func BuildPatchPlanWithOptions(image, platform string, manifest *unversioned.Upd
 				c = class
 			}
 			target := u.FixedVersion
-			status := "planned"
-			if target == "" {
-				status = "skipped"
-			} else if c == utils.LangPackages && (u.Type == "" || !supportedLangTypes[u.Type]) {
-				status = "skipped"
+			status := planStatusPlanned
+			switch {
+			case target == "":
+				status = planStatusSkipped
+			case c == utils.LangPackages && (u.Type == "" || !supportedLangTypes[u.Type]):
+				status = planStatusSkipped
 				target = ""
-			} else if c == utils.LangPackages && (u.Type == utils.GoBinary || u.Type == utils.GoModules) && u.Name == "stdlib" && toolchainPatchLevel == "" {
+			case c == utils.LangPackages && (u.Type == utils.GoBinary || u.Type == utils.GoModules) && u.Name == "stdlib" && toolchainPatchLevel == "":
 				// Go stdlib patching requires explicit --toolchain-patch-level opt-in.
-				status = "skipped"
+				status = planStatusSkipped
 				target = ""
 			}
 			k := planKey{c, u.Type, u.Name, u.PkgPath, u.InstalledVersion, target}
