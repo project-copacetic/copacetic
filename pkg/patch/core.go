@@ -183,17 +183,19 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		}
 	}
 
-	// Determine if we need OS-level patching or language-only patching.
-	// Language-only mode applies when the report has lang updates but no OS updates
-	// (common for scratch/distroless/busybox Go binary images).
-	langOnlyMode := updates != nil && len(osUpdatesToInstall) == 0 && len(updates.LangUpdates) > 0
+	// Determine if we need OS-level patching or can skip the OS package manager.
+	// Skip OS setup when a report was supplied with zero installable OS updates
+	// (either language-only updates or all OS rows filtered/unfixed), preserving
+	// currentSuppliedImageState so existing patch layers on re-patched images
+	// are never lost.
+	skipOSManager := updates != nil && len(osUpdatesToInstall) == 0 && (len(updates.LangUpdates) > 0 || len(updates.OSUpdates) > 0)
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
 	var errPkgs []string
 
-	if langOnlyMode {
-		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
+	if skipOSManager {
+		log.Debug("No installable OS package updates found; skipping OS package manager setup and preserving supplied image state.")
 		st := *currentSuppliedImageState(config)
 		patchedImageState = &st
 	} else {

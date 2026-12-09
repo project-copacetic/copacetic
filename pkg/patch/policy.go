@@ -228,11 +228,11 @@ func WritePatchPlans(w io.Writer, plans []*PatchPlan) error {
 // DisplayBehaviorWarnings prints a compact behavior-notes block to stderr
 // during normal (non-dry-run) patching whenever planned library updates carry
 // advisory or CWE behavioral notes.
-func DisplayBehaviorWarnings(image, platform string, manifest *unversioned.UpdateManifest) {
+func DisplayBehaviorWarnings(image, platform string, manifest *unversioned.UpdateManifest, toolchainPatchLevel string) {
 	if manifest == nil || len(manifest.LangUpdates) == 0 {
 		return
 	}
-	plan := BuildPatchPlan(image, platform, manifest)
+	plan := BuildPatchPlanWithOptions(image, platform, manifest, toolchainPatchLevel)
 	if rendered := tui.RenderBehaviorWarningsBlock(toTUIDryRunEntries(plan.Entries)); rendered != "" {
 		fmt.Fprint(os.Stderr, rendered)
 	}
