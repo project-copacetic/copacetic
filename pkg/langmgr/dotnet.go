@@ -219,6 +219,11 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Debugf("Found %d .NET packages to process: %v", len(dotnetUpdates), dotnetUpdates)
 
+	// Preserve packages explicitly skipped/excluded per deps.json (all rows had
+	// FixedVersion == "") before GetUniqueLatestUpdates filters them out, so
+	// lockstep expansion never silently re-adds an excluded sibling.
+	excludedByDeps := collectExcludedDotnetNamesByDepsPath(dotnetUpdates)
+
 	dotnetComparer := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(dotnetUpdates, dotnetComparer, ignoreErrors)
 	if err != nil {
@@ -233,10 +238,11 @@ func (dnm *dotnetManager) InstallUpdates(
 		log.Warn("No .NET update packages were specified to apply.")
 		return imageState, []string{}, nil
 	}
+	ResolveHealthyTargetVersions(ctx, utils.DotNetPackages, updatesToAttempt, NewRegistryChecker())
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
 	// Perform the upgrade.
-	updatedImageState, resultsBytes, upgradeErr := dnm.upgradePackages(ctx, imageState, updatesToAttempt, ignoreErrors)
+	updatedImageState, resultsBytes, upgradeErr := dnm.upgradePackages(ctx, imageState, updatesToAttempt, excludedByDeps, ignoreErrors)
 	if upgradeErr != nil {
 		log.Errorf("Failed to upgrade .NET packages: %v. Cannot proceed to validation.", upgradeErr)
 		if !ignoreErrors {
@@ -289,10 +295,81 @@ func isDotnetSystemToolPath(p string) bool {
 		strings.HasPrefix(p, "/tmp/")
 }
 
+// ClassifyDotnetPkgPath classifies a reported .NET PkgPath for both dry-run
+// planning and runtime patching:
+//   - empty pkgPath: eligible via runtime *.deps.json discovery (key == "")
+//   - non-*.deps.json path (e.g. single-file or Native AOT executable): ineligible
+//   - *.deps.json under SDK/system tool directories: ineligible
+//   - user application *.deps.json: eligible with leading-slash normalized key
+func ClassifyDotnetPkgPath(pkgPath string) (normalizedDepsPath string, eligible bool, skipReason string) {
+	if pkgPath == "" {
+		return "", true, ""
+	}
+	if !strings.HasSuffix(pkgPath, ".deps.json") {
+		return "", false, fmt.Sprintf("reported .NET PkgPath %q is not a *.deps.json manifest (embedded/single-file/AOT artifacts cannot be patched in place; rebuild owner from source)", pkgPath)
+	}
+	key := pkgPath
+	if !strings.HasPrefix(key, "/") {
+		key = "/" + key
+	}
+	if isDotnetSystemToolPath(key) {
+		return "", false, fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
+	}
+	return key, true, ""
+}
+
+// collectExcludedDotnetNamesByDepsPath returns, per normalized *.deps.json path
+// (or "" for genuinely pathless rows), the lowercase names of .NET packages
+// whose report rows were all skipped/excluded (FixedVersion == "") and
+// therefore dropped by GetUniqueLatestUpdates. Explicitly addressed ineligible
+// artifacts (single-file/AOT executables or SDK/system tool manifests) are
+// ignored so they never leak into the global "" exclusion bucket. A package
+// that also has a planned row for the same deps.json is not considered excluded.
+func collectExcludedDotnetNamesByDepsPath(rawUpdates unversioned.LangUpdatePackages) map[string]map[string]bool {
+	planned := make(map[string]map[string]bool)
+	skipped := make(map[string]map[string]bool)
+	for i := range rawUpdates {
+		u := &rawUpdates[i]
+		if u.Name == "" {
+			continue
+		}
+		key, eligible, _ := ClassifyDotnetPkgPath(u.PkgPath)
+		if !eligible {
+			continue
+		}
+		lower := strings.ToLower(u.Name)
+		if u.FixedVersion != "" {
+			if planned[key] == nil {
+				planned[key] = make(map[string]bool)
+			}
+			planned[key][lower] = true
+		} else {
+			if skipped[key] == nil {
+				skipped[key] = make(map[string]bool)
+			}
+			skipped[key][lower] = true
+		}
+	}
+	excluded := make(map[string]map[string]bool)
+	for key, names := range skipped {
+		for lower := range names {
+			if planned[key][lower] {
+				continue
+			}
+			if excluded[key] == nil {
+				excluded[key] = make(map[string]bool)
+			}
+			excluded[key][lower] = true
+		}
+	}
+	return excluded
+}
+
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
 	imageState *llb.State,
 	updates unversioned.LangUpdatePackages,
+	excludedByDeps map[string]map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, []byte, error) {
 	if len(updates) == 0 {
@@ -304,22 +381,22 @@ func (dnm *dotnetManager) upgradePackages(
 	// Partition updates by their reported *.deps.json path (empty PkgPath falls
 	// back to filesystem discovery) so multi-app images patch and verify each
 	// reported application independently rather than only head -1.
+	// A non-empty PkgPath that is NOT a *.deps.json (for example, a single-file
+	// or Native AOT executable) must NOT fall back to discovering another app's
+	// manifest; record it as skipped instead.
 	byDepsPath := make(map[string]unversioned.LangUpdatePackages)
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
-		key := ""
-		if strings.HasSuffix(u.PkgPath, ".deps.json") {
-			key = u.PkgPath
-			if !strings.HasPrefix(key, "/") {
-				key = "/" + key
+		key, eligible, skipReason := ClassifyDotnetPkgPath(u.PkgPath)
+		if !eligible {
+			if strings.HasSuffix(u.PkgPath, ".deps.json") {
+				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, skipReason)
+			} else {
+				log.Warnf("Skipping %s@%s: %s", u.Name, u.FixedVersion, skipReason)
 			}
-			if isDotnetSystemToolPath(key) {
-				reason := fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
-				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
-				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
-				continue
-			}
+			dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, skipReason)
+			continue
 		}
 		if _, seen := byDepsPath[key]; !seen {
 			depsPaths = append(depsPaths, key)
@@ -331,7 +408,18 @@ func (dnm *dotnetManager) upgradePackages(
 	var combinedResults []byte
 	for _, depsPath := range depsPaths {
 		group := byDepsPath[depsPath]
-		nextState, resolvedVersions, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, ignoreErrors)
+		// Combine manifest-specific exclusions with any pathless exclusions.
+		var excludedNames map[string]bool
+		if len(excludedByDeps[depsPath]) > 0 || len(excludedByDeps[""]) > 0 {
+			excludedNames = make(map[string]bool)
+			for n := range excludedByDeps[""] {
+				excludedNames[n] = true
+			}
+			for n := range excludedByDeps[depsPath] {
+				excludedNames[n] = true
+			}
+		}
+		nextState, resolvedVersions, resBytes, err := dnm.patchRuntimeImage(ctx, workingState, depsPath, group, excludedNames, ignoreErrors)
 		if err != nil {
 			for i := range group {
 				dnm.recordOutcome(&group[i], "", unversioned.TargetStatusFailed, err.Error())
@@ -384,6 +472,7 @@ func (dnm *dotnetManager) patchRuntimeImage(
 	imageState *llb.State,
 	targetDepsPath string,
 	updates unversioned.LangUpdatePackages,
+	excludedNames map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, map[string]string, []byte, error) {
 	log.Info("[EXPERIMENTAL] Runtime patching enabled - replacing DLLs in-place")
@@ -436,6 +525,27 @@ fi`
 	frameworkVersion := strings.TrimSpace(string(frameworkVersionBytes))
 	if frameworkVersion == "" {
 		frameworkVersion = "8.0"
+	}
+
+	// Read the original deps.json (when discovered) to expand curated lockstep
+	// families (e.g. Microsoft.IdentityModel.*) so sibling packages move in
+	// lockstep instead of causing runtime IDX10500 version-mismatch crashes.
+	if depsPathBytes, pathErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/deps_file_path"); pathErr == nil {
+		if origDepsPath := strings.TrimSpace(string(depsPathBytes)); origDepsPath != "" {
+			if origDepsBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, imageState, origDepsPath); readErr == nil {
+				if installedInv, parseErr := ParseDotnetDepsInventory(origDepsBytes); parseErr == nil {
+					dnCmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+					lockstepPlan, lockErr := ExpandLockstepFamilies(utils.DotNetPackages, updates, installedInv, excludedNames, dnCmp)
+					if lockErr != nil {
+						return nil, nil, nil, fmt.Errorf(".NET lockstep family check failed: %w", lockErr)
+					}
+					if len(lockstepPlan.AddedSiblings) > 0 {
+						log.Infof("Expanding .NET lockstep family siblings to maintain runtime alignment: %v", lockstepPlan.AddedSiblings)
+						updates = lockstepPlan.ExpandedUpdates
+					}
+				}
+			}
+		}
 	}
 
 	// Use the detected framework version to select the appropriate SDK image
