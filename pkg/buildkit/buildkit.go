@@ -2811,7 +2811,7 @@ func moveBlobs(ctx context.Context, srcBlobsDir, dstBlobsDir string) error {
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 			return fmt.Errorf("failed to create destination directory %s: %w", filepath.Dir(dstPath), err)
 		}
-		if err := os.Rename(path, dstPath); err == nil {
+		if err := os.Rename(path, dstPath); err == nil { //nolint:gosec // G122: srcBlobsDir is a private 0700 temp dir that copa created and filled itself
 			return nil
 		}
 		return copyBlobFile(ctx, path, dstPath)
