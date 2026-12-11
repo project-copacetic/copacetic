@@ -6,7 +6,7 @@
 # GO_VERSION=$(awk '/^go /{print $2; exit}' go.mod). This default is a fallback
 # for local builds and should match go.mod.
 ARG GO_VERSION=1.26.12
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.25
 
 FROM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS builder
 
