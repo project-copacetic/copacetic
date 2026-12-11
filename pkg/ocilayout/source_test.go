@@ -70,7 +70,7 @@ func snapshotLayout(t *testing.T, root string) []string {
 		if err != nil {
 			return err
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // G122: walks a test-owned temp dir
 		if err != nil {
 			return err
 		}

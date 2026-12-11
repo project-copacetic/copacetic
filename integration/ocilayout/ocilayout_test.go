@@ -739,7 +739,7 @@ func snapshot(t *testing.T, root string) map[string]string {
 			result[rel] = "symlink:" + target
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // G122: walks a test-owned temp dir
 		if err != nil {
 			return err
 		}
