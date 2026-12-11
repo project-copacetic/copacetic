@@ -93,7 +93,7 @@ func AddrFromDockerContext() (_ string, retErr error) {
 	}
 	defer stdout.Close()
 
-	stderr := bytes.NewBuffer((nil))
+	stderr := bytes.NewBuffer(nil)
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {

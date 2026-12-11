@@ -745,7 +745,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		busyboxCopied = busyboxCopied.Run(
 			llb.AddEnv("PACKAGES_PRESENT", string(jsonPackageData)),
 			llb.Args([]string{
-				`bash`, `-c`, `
+				bashName, `-c`, `
                                 json_str=$PACKAGES_PRESENT
                                 update_packages=""
 
@@ -778,7 +778,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		llb.AddEnv("PACKAGES_PRESENT_ALL", string(jsonPackageData)),
 		llb.AddEnv("OS_VERSION", rm.osVersion),
 		llb.Args([]string{
-			`bash`, `-xec`, `
+			bashName, `-xec`, `
 								json_str=$PACKAGES_PRESENT_ALL
 								packages_formatted=""
 

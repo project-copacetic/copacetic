@@ -378,7 +378,7 @@ mkdir -p "$RELEASE_DIR"
 zstd -q -d -c "$RELEASE_ARCHIVE" | tar -xpf - -C "$RELEASE_DIR"
 `
 		run := tooling.Run(
-			llb.Args([]string{"/bin/sh", "-c", materializeScript}),
+			llb.Args([]string{shellPath, "-c", materializeScript}),
 			llb.AddEnv("RELEASE_DIR", chiselReleaseRoot),
 			llb.AddEnv("RELEASE_ARCHIVE", chiselLocalReleaseArchiveMount+chiselLocalReleaseArchivePath),
 			llb.WithCustomName("Materializing local Chisel release definitions"),
@@ -394,7 +394,7 @@ zstd -q -d -c "$RELEASE_ARCHIVE" | tar -xpf - -C "$RELEASE_DIR"
 //nolint:gocritic // llb.State is an immutable graph handle passed by value throughout the BuildKit API.
 func chiselGitReleaseState(tooling llb.State, location, revision string) llb.State {
 	return tooling.Run(
-		llb.Args([]string{"/bin/sh", "-c", gitChiselReleaseCloneScript}),
+		llb.Args([]string{shellPath, "-c", gitChiselReleaseCloneScript}),
 		llb.AddEnv("RELEASE_DIR", chiselReleaseRoot),
 		llb.AddEnv("REVISION_FILE", chiselGitRevisionFile),
 		llb.AddEnv("RELEASE_URL", location),
@@ -669,7 +669,7 @@ func validateChiselState(ctx context.Context, client gwclient.Client, tooling, t
 		" && /usr/local/bin/copa-chisel-validate --root /target --expected " + chiselExpectedFilePath +
 		" && touch " + chiselValidationMark
 	run := validator.Run(
-		llb.Args([]string{"/bin/sh", "-c", command}),
+		llb.Args([]string{shellPath, "-c", command}),
 		llb.WithCustomName(fmt.Sprintf("Validating %d Chisel-managed paths", len(manifest.OwnedPaths))),
 	)
 	validatedTarget := run.AddMount("/target", target)
@@ -735,7 +735,7 @@ func validateChiselOwnership(
 		File(llb.Mkfile(chiselOwnershipScriptPath, 0o500, validateChiselOwnershipScript)).
 		File(llb.Rm(chiselValidationMark, llb.WithAllowNotFound(true)))
 	run := validator.Run(
-		llb.Args([]string{"/bin/sh", chiselOwnershipScriptPath}),
+		llb.Args([]string{shellPath, chiselOwnershipScriptPath}),
 		llb.AddEnv("OWNED_PATHS_ZSTD", compressedPath),
 		llb.AddEnv("OWNED_PATHS", chiselOwnershipPathsPath),
 		llb.AddEnv("TARGET_ROOT", "/target"),
@@ -811,7 +811,7 @@ func reconcileChiselState(ctx context.Context, client gwclient.Client, tooling, 
 		"&& touch " + chiselValidationMark,
 	}, " ")
 	run := reconciler.Run(
-		llb.Args([]string{"/bin/sh", "-c", command}),
+		llb.Args([]string{shellPath, "-c", command}),
 		llb.WithCustomName(fmt.Sprintf("Reconciling %d Chisel-managed paths", len(newManifest.OwnedPaths))),
 	)
 	targetOutput := run.AddMount("/target", current)
