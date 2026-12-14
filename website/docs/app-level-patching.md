@@ -563,20 +563,13 @@ Copa supports patching .NET applications by replacing vulnerable DLLs in-place. 
 
 ##### Application Discovery
 
-Copa automatically locates your application by searching for `*.deps.json` files across the entire filesystem, excluding system paths that contain SDK tooling and cached packages:
+Copa uses the reported `*.deps.json` path to identify each application independently. For multi-application images, supply the manifest path for every update. A nonempty path to a DLL or another unsupported file fails validation, even when the image contains only one application.
 
-```
-find / -name "*.deps.json" | grep -v "^/usr/share/" | grep -v "^/usr/local/share/" | grep -v "^/root/.nuget" | grep -v "^/tmp/"
-```
-
-This approach:
-- Works for any deployment location (including custom `-o` output paths)
-- Automatically handles images where apps are deployed to `/app`, `/home`, `/opt`, or any other directory
-- Excludes SDK tools, NuGet cache, and temporary files from discovery
+When a report omits the path, Copa requires exactly one application manifest after excluding SDK tools, the NuGet cache and temporary files. With `--ignore-errors`, unresolved targets remain unpatched and receive no fixed VEX claim.
 
 ##### Patching Process
 
-1. **Discovery**: Searches filesystem for `*.deps.json`, extracts framework version (e.g., `8.0.11`)
+1. Copa locates the application manifest and extracts the framework version (for example, `8.0.11`).
 2. **SDK Container**: Creates temporary SDK container with matching framework version, with a default of `8.0` (e.g., `mcr.microsoft.com/dotnet/sdk:8.0.11`)
 3. **Build Fixed Packages**: Creates temp project with `PackageReference` entries for fixed versions, runs `dotnet publish` to download and compile
 4. **DLL Replacement**: Copies patched DLLs to app directory, only replacing files that already exist (won't add new DLLs)

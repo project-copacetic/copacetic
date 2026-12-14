@@ -3,6 +3,7 @@ package langmgr
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 
@@ -289,6 +290,37 @@ func isDotnetSystemToolPath(p string) bool {
 		strings.HasPrefix(p, "/tmp/")
 }
 
+const dotnetFindDepsScript = `set -eu
+TARGET_DEPS="$1"
+if [ -n "$TARGET_DEPS" ]; then
+	if [ ! -f "$TARGET_DEPS" ]; then
+		echo "ERROR: reported deps.json not found at $TARGET_DEPS" >&2
+		exit 1
+	fi
+	printf '%s\n' "$TARGET_DEPS" > /tmp/deps_file
+else
+	find / -path /proc -prune -o -path /sys -prune -o -path /dev -prune -o -type f -name "*.deps.json" -print > /tmp/copa-manifests
+	grep -v "^/usr/share/" /tmp/copa-manifests | \
+		grep -v "^/usr/local/share/" | \
+		grep -v "^/root/.nuget" | \
+		grep -v "^/tmp/" > /tmp/deps_file
+    if [ "$(wc -l < /tmp/deps_file)" -ne 1 ]; then
+        echo "ERROR: pathless .NET update requires exactly one application manifest" >&2
+        exit 1
+    fi
+fi
+if [ -s /tmp/deps_file ]; then
+	DEPS_FILE=$(cat /tmp/deps_file)
+	echo "Found deps.json: $DEPS_FILE"
+	echo "$DEPS_FILE" > /tmp/deps_file_path
+	dirname "$DEPS_FILE" > /tmp/app_dir
+	FRAMEWORK=$(grep -o "Microsoft.NETCore.App/[0-9.]*" "$DEPS_FILE" | head -1 | cut -d "/" -f2 || echo "8.0")
+	echo "$FRAMEWORK" > /tmp/framework_version
+else
+	echo "ERROR: no .NET application manifest found" >&2
+	exit 1
+fi`
+
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
 	imageState *llb.State,
@@ -308,11 +340,17 @@ func (dnm *dotnetManager) upgradePackages(
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
-		key := ""
-		if strings.HasSuffix(u.PkgPath, ".deps.json") {
-			key = u.PkgPath
-			if !strings.HasPrefix(key, "/") {
-				key = "/" + key
+		key := u.PkgPath
+		if key != "" {
+			key = "/" + strings.TrimPrefix(key, "/")
+			if !strings.HasSuffix(key, ".deps.json") || path.Clean(key) != key || strings.ContainsAny(key, "\r\n\x00") {
+				err := fmt.Errorf("unsupported .NET package path %q: expected a .deps.json manifest", u.PkgPath)
+				dnm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
+				if !ignoreErrors {
+					return imageState, nil, err
+				}
+				log.Warn(err)
+				continue
 			}
 			if isDotnetSystemToolPath(key) {
 				reason := fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
@@ -390,37 +428,9 @@ func (dnm *dotnetManager) patchRuntimeImage(
 
 	// Find deps.json to determine app directory and framework version.
 	// When targetDepsPath is provided from the scanner report, target that exact
-	// file rather than picking head -1 across the filesystem.
-	const findDepsScript = `set -eu
-TARGET_DEPS="$1"
-if [ -n "$TARGET_DEPS" ]; then
-	if [ ! -f "$TARGET_DEPS" ]; then
-		echo "ERROR: reported deps.json not found at $TARGET_DEPS" >&2
-		exit 1
-	fi
-	printf '%s\n' "$TARGET_DEPS" > /tmp/deps_file
-else
-	find / -name "*.deps.json" 2>/dev/null | \
-		grep -v "^/usr/share/" | \
-		grep -v "^/usr/local/share/" | \
-		grep -v "^/root/.nuget" | \
-		grep -v "^/tmp/" | \
-		head -1 > /tmp/deps_file
-fi
-if [ -s /tmp/deps_file ]; then
-	DEPS_FILE=$(cat /tmp/deps_file)
-	echo "Found deps.json: $DEPS_FILE"
-	echo "$DEPS_FILE" > /tmp/deps_file_path
-	dirname "$DEPS_FILE" > /tmp/app_dir
-	FRAMEWORK=$(grep -o "Microsoft.NETCore.App/[0-9.]*" "$DEPS_FILE" | head -1 | cut -d "/" -f2 || echo "8.0")
-	echo "$FRAMEWORK" > /tmp/framework_version
-else
-	echo "/app" > /tmp/app_dir
-	echo "8.0" > /tmp/framework_version
-fi`
-
+	// file. Pathless reports must identify exactly one application.
 	discoveryState := imageState.Run(
-		llb.Args([]string{"sh", "-c", findDepsScript, "copa-dotnet-discover", targetDepsPath}),
+		llb.Args([]string{"sh", "-c", dotnetFindDepsScript, "copa-dotnet-discover", targetDepsPath}),
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 

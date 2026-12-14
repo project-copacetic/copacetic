@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/buildkit/client/llb"
 	"github.com/stretchr/testify/require"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -483,5 +484,44 @@ func TestDotnetRequiredRuntimeAssets(t *testing.T) {
 				require.NoError(t, err, string(out))
 			}
 		})
+	}
+}
+
+func TestUnsupportedDotnetPathNeverTriggersDiscovery(t *testing.T) {
+	state := llb.Scratch()
+	for _, pkgPath := range []string{"/app-b/Foo.dll", "app-b/../app-a/App.deps.json", "/app/Bad\nName.deps.json"} {
+		for _, ignore := range []bool{false, true} {
+			manager := &dotnetManager{}
+			updates := unversioned.LangUpdatePackages{{Name: "Foo", PkgPath: pkgPath, FixedVersion: "2.0.0"}}
+			got, _, err := manager.upgradePackages(t.Context(), &state, updates, ignore)
+			if ignore {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "unsupported .NET package path")
+			}
+			require.Same(t, &state, got)
+			outcomes := manager.LastTargetOutcomes()
+			require.Len(t, outcomes, 1)
+			require.Equal(t, unversioned.TargetStatusFailed, outcomes[0].Status)
+			require.Equal(t, pkgPath, outcomes[0].PkgPath)
+		}
+	}
+}
+
+func TestPathlessDotnetDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.NewReplacer("find / -path", "find . -path", "^/tmp/", "^/tmp/", "/tmp/", "./").Replace(dotnetFindDepsScript)
+	for _, file := range []string{"", "App.deps.json", "Other.deps.json"} {
+		if file != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte("{}"), 0o600))
+		}
+		cmd := exec.Command("sh", "-c", script, "discover", "") //nolint:gosec // generated fixture script
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if file == "App.deps.json" {
+			require.NoError(t, err, string(out))
+		} else {
+			require.Error(t, err, string(out))
+		}
 	}
 }
