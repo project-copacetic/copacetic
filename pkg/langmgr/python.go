@@ -1390,6 +1390,12 @@ for dist in distributions(path=[sys.argv[1]]):
         sys.exit("ambiguous installed distribution: " + name)
     packages[name] = dist
 
+# Respect target search order. Secondary directories can supply dependencies
+# but must never replace a distribution already observed at the target.
+for directory in sys.argv[3:]:
+    for dist in distributions(path=[directory]):
+        packages.setdefault(canonicalize_name(dist.metadata["Name"]), dist)
+
 conflicts = {}
 for name, dist in packages.items():
     for spec in dist.requires or []:
@@ -1421,15 +1427,48 @@ func splitPythonConflicts(pkgs unversioned.LangUpdatePackages, conflicts pythonC
 	return remaining, skipped
 }
 
+// Ask the target interpreter for its system package directories without
+// executing .pth hooks. A virtual environment must not inherit system packages.
+func (pm *pythonManager) systemPythonSites(ctx context.Context, candidate *llb.State, siteDir string) []string {
+	if deriveVenvRoot(siteDir) != "" {
+		return nil
+	}
+	const result = "/copa-python-sites"
+	const script = `py=/usr/bin/python3
+ if [ -x /usr/local/bin/python3 ] && [ "${1#/usr/local/}" != "$1" ]; then py=/usr/local/bin/python3; fi
+ "$py" -I -S -c 'import os, site, sys
+paths = [os.path.realpath(p) for p in site.getsitepackages() if os.path.isdir(p)]
+if os.path.realpath(sys.argv[1]) in paths:
+    for p in paths:
+        print(p)' "$1" > ` + result
+	probe := candidate.Run(llb.Args([]string{"sh", "-c", script, "copa-sites", siteDir}), llb.Network(llb.NetModeNone)).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probe, result)
+	if err != nil {
+		log.Debugf("Using only reported Python directory %s: %v", siteDir, err)
+		return nil
+	}
+	var paths []string
+	for _, dir := range strings.Split(string(data), "\n") {
+		if dir != siteDir && filepath.IsAbs(dir) && filepath.Clean(dir) == dir && validVenvRootPattern.MatchString(dir) &&
+			(strings.HasSuffix(dir, sitePackagesSuffix) || strings.HasSuffix(dir, distPackagesSuffix)) && !slices.Contains(paths, dir) {
+			paths = append(paths, dir)
+		}
+	}
+	return paths
+}
+
 // checkToolingDependencies runs without importing any target application code.
 // An invalid environment fails the batch before its candidate can be promoted.
 func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image string, candidate *llb.State, siteDir string) error {
 	const reportPath = "/copa-requirements.json"
-	check := llb.Image(image).Run(
-		llb.Args([]string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site", reportPath}),
-		llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly),
-		llb.Network(llb.NetModeNone),
-	).Root()
+	args := []string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site", reportPath}
+	runOpts := []llb.RunOption{llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly), llb.Network(llb.NetModeNone)}
+	for i, dir := range pm.systemPythonSites(ctx, candidate, siteDir) {
+		mount := fmt.Sprintf("/copa-deps-%d", i)
+		args = append(args, mount)
+		runOpts = append(runOpts, llb.AddMount(mount, *candidate, llb.SourcePath(dir), llb.Readonly))
+	}
+	check := llb.Image(image).Run(append(runOpts, llb.Args(args))...).Root()
 	var opts []llb.ConstraintsOpt
 	if pm.config.Platform != nil {
 		opts = append(opts, llb.Platform(*pm.config.Platform))

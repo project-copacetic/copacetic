@@ -313,6 +313,7 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 		level     string
 		wantFixed []string // per row, in report order
 	}{
+		{"split fixes for one advisory credit both rows", row("requests", "2.31.1", "CVE-1") + "," + row("requests", "3.0.0", "CVE-1"), utils.PatchTypeMajor, []string{"2.31.1", "2.31.1"}},
 		{"flag unset keeps the plugin's minor bump", row("requests", "2.32.0", "CVE-1"), "", []string{"2.32.0"}},
 		{"flag unset picks a patch from several candidates", row("requests", "2.31.1, 2.32.0", "CVE-1"), "", []string{"2.31.1"}},
 		{"explicit patch skips a minor-only fix", row("requests", "2.32.0", "CVE-1"), utils.PatchTypePatch, []string{""}},
@@ -375,4 +376,16 @@ func TestTryParseScanReportTrivyDefaultsToPatch(t *testing.T) {
 	assert.Equal(t, parse(utils.PatchTypePatch), unset)
 	// The fixture's only fix is a minor bump, so the levels disagree and the check above means something.
 	assert.NotEqual(t, parse(utils.PatchTypeMajor), unset)
+}
+
+func TestPluginAdvisoryAlternativesForVEX(t *testing.T) {
+	rows := []unversioned.UpdatePackage{
+		{Name: "requests", InstalledVersion: "2.31.0", FixedVersion: "2.31.1", VulnerabilityID: "CVE-1"},
+		{Name: "requests", InstalledVersion: "2.31.0", FixedVersion: "3.0.0", VulnerabilityID: "CVE-1"},
+	}
+	applyLibraryPatchLevel(rows, utils.PatchTypeMajor)
+	for _, u := range rows {
+		assert.Equal(t, "2.31.1, 3.0.0", u.AdvisoryFixedVersions)
+		assert.True(t, AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, u.FixedVersion))
+	}
 }

@@ -20,6 +20,7 @@ func TestToolingPythonRequirements(t *testing.T) {
 		t.Skip("pip unavailable")
 	}
 	site := t.TempDir()
+	secondary := t.TempDir()
 	write := func(name, version, requires string) {
 		dir := filepath.Join(site, name+"-"+version+".dist-info")
 		require.NoError(t, os.MkdirAll(dir, 0o700))
@@ -27,7 +28,7 @@ func TestToolingPythonRequirements(t *testing.T) {
 	}
 	run := func() pythonConflicts {
 		path := filepath.Join(t.TempDir(), "requirements.json")
-		out, err := exec.Command(python, "-I", "-c", pythonCheckRequirements, site, path).CombinedOutput()
+		out, err := exec.Command(python, "-I", "-c", pythonCheckRequirements, site, path, secondary).CombinedOutput()
 		require.NoError(t, err, string(out))
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -37,6 +38,12 @@ func TestToolingPythonRequirements(t *testing.T) {
 	}
 	write("app", "2.0", "Requires-Dist: example-lib>=2\nRequires-Dist: optional; extra == 'dev'\n")
 	require.Contains(t, run()["app"], "no installed distribution")
+	primary := site
+	site = secondary
+	write("example_lib", "2.0", "")
+	site = primary
+	require.Empty(t, run())
+	// The dependency at the primary location takes precedence.
 	write("example_lib", "1.0", "")
 	require.Contains(t, run()["app"], "found 1.0")
 	require.NoError(t, os.RemoveAll(filepath.Join(site, "example_lib-1.0.dist-info")))

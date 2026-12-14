@@ -87,7 +87,7 @@ type UpdatePackage struct {
 	Type             string `json:"type"`
 	Class            string `json:"class"`
 	PkgPath          string `json:"pkgPath,omitempty"` // Path to package from Trivy report (e.g., "var/lib/ghost/versions/6.2.0/node_modules/@babel/runtime/package.json")
-	// AdvisoryFixedVersions retains the raw fixed-version expression reported for this
+	// AdvisoryFixedVersions retains the combined fixed-version expression reported for this
 	// specific advisory before target-version selection, so reporting and VEX attribution
 	// can prove whether an observed installed version actually satisfies this advisory.
 	AdvisoryFixedVersions string `json:"-"`

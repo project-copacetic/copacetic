@@ -62,7 +62,7 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 // applyLibraryPatchLevel picks one fixed version per plugin library package instance
 // (keyed by name, type, installed version, and pkgPath), the way the Trivy parser
 // does, from all the candidates its rows list (plugins write one row per vulnerability).
-// Each row's raw advisory fixed-version list is preserved in AdvisoryFixedVersions,
+// Each advisory's combined fixed-version list is preserved in AdvisoryFixedVersions,
 // and a row only receives the selected target version if that version satisfies the
 // row's own advisory. With no explicit level, only packages whose rows list several
 // comma-separated candidates are changed, using the default "patch", since such a
@@ -115,9 +115,12 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if u.FixedVersion == "" {
 			continue
 		}
-		rawAdvisoryFixed := u.FixedVersion
-		u.AdvisoryFixedVersions = rawAdvisoryFixed
-		fixedVersions := candidates[pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}]
+		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
+		u.AdvisoryFixedVersions = u.FixedVersion
+		if u.VulnerabilityID != "" {
+			u.AdvisoryFixedVersions = byPkg[k].byID[u.VulnerabilityID]
+		}
+		fixedVersions := candidates[k]
 		level := libraryPatchLevel
 		if level == "" {
 			if !slices.ContainsFunc(fixedVersions, func(v string) bool { return strings.Contains(v, ",") }) {
@@ -129,7 +132,7 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 			level = specialLevel
 		}
 		selected := SelectOptimalVersionForAdvisories(u.InstalledVersion, fixedVersions, level)
-		if selected != "" && AdvisorySatisfiedByVersion(rawAdvisoryFixed, selected) {
+		if selected != "" && AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, selected) {
 			u.FixedVersion = selected
 		} else {
 			u.FixedVersion = ""

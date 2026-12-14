@@ -306,9 +306,9 @@ func (r *npmReport) appDependencies(updates unversioned.LangUpdatePackages) unve
 		pkgPath := "/" + u.PkgPath
 		root, rel, inside := strings.Cut(pkgPath, nodeModulesSegment)
 		switch {
-		case inside && (strings.HasSuffix(root, "/lib") || filepath.Clean(root) == "/usr/share") && !strings.Contains(rel, nodeModulesSegment) && strings.HasSuffix(rel, "/package.json"):
+		case inside && globalNodePrefix(root) && !strings.Contains(rel, nodeModulesSegment) && strings.HasSuffix(rel, "/package.json"):
 			r.appRoots = append(r.appRoots, u.Name)
-		case strings.Contains(pkgPath, nodeModulesSegment):
+		case inside:
 			// Preserve the existing handling of nested dependencies.
 			deps = append(deps, u)
 		case strings.HasSuffix(pkgPath, "/package.json"):
@@ -514,6 +514,16 @@ func (nm *nodejsManager) upgradePackages(
 	return &state, nil
 }
 
+// Only conventional system prefixes imply global ownership. Applications
+// can have their own lib/node_modules tree.
+func globalNodePrefix(root string) bool {
+	switch filepath.Clean(root) {
+	case "/usr/lib", "/usr/local/lib", "/usr/share":
+		return true
+	}
+	return false
+}
+
 // npmTarget binds one report row to the installed copy under its owning root.
 // Paths go in the items file, never into generated shell source.
 func npmTarget(u *unversioned.UpdatePackage) (string, npmReplaceItem, error) {
@@ -528,7 +538,7 @@ func npmTarget(u *unversioned.UpdatePackage) (string, npmReplaceItem, error) {
 	}
 	// Group dependencies of global packages (including npm) under their
 	// package root, so the tree check sees the owning package.json.
-	if (strings.HasSuffix(root, "/lib") || root == "/usr/share") && strings.Contains(rel, nodeModulesSegment) {
+	if globalNodePrefix(root) && strings.Contains(rel, nodeModulesSegment) {
 		owner, nested, _ := strings.Cut(rel, nodeModulesSegment)
 		root = filepath.Join(root, "node_modules", owner)
 		rel = nested

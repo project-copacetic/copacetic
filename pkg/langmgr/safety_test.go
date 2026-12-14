@@ -108,3 +108,20 @@ func TestExplicitSitePackagesTargetDir_HandlesBareSiteAndDistPackagesPaths(t *te
 	assert.Equal(t, "setuptools", extractVendorParent("/usr/lib/python3/dist-packages/setuptools/_vendor/wheel-0.45.1.dist-info/METADATA"))
 	assert.False(t, isNestedSitePackage("/usr/lib/python3/dist-packages/requests-2.31.0.dist-info/METADATA"))
 }
+
+func TestNodeLibOwnership(t *testing.T) {
+	var report npmReport
+	updates := unversioned.LangUpdatePackages{
+		{Name: "demo", InstalledVersion: "1.0.0", PkgPath: "opt/app/lib/node_modules/demo/package.json"},
+		{Name: "npm", InstalledVersion: "1.0.0", PkgPath: "usr/local/lib/node_modules/npm/package.json"},
+	}
+	require.Equal(t, updates[:1], report.appDependencies(updates))
+	require.Equal(t, []string{"npm"}, report.appRoots)
+	for prefix, want := range map[string]string{"opt/app/lib": "/opt/app/lib", "usr/local/lib": "/usr/local/lib/node_modules/parent"} {
+		u := updates[0]
+		u.PkgPath = prefix + "/node_modules/parent/node_modules/demo/package.json"
+		root, _, err := npmTarget(&u)
+		require.NoError(t, err)
+		require.Equal(t, want, root)
+	}
+}
