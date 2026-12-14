@@ -28,9 +28,13 @@ func TestToolingPythonRequirements(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "METADATA"), []byte("Metadata-Version: 2.1\nName: "+name+"\nVersion: "+version+"\n"+requires), 0o600))
 	}
 	order := []string{site, secondary}
+	probe, err := exec.Command(python, "-I", "-S", "-c", pythonTargetEnvironment, site).Output()
+	require.NoError(t, err)
+	markers, _, _ := strings.Cut(string(probe), "\n")
+	require.Contains(t, markers, "python_full_version")
 	run := func() pythonConflicts {
 		path := filepath.Join(t.TempDir(), "requirements.json")
-		out, err := exec.Command(python, "-I", "-c", pythonCheckRequirements, site, path, order[0], order[1]).CombinedOutput()
+		out, err := exec.Command(python, "-I", "-c", pythonCheckRequirements, site, path, markers, order[0], order[1]).CombinedOutput()
 		require.NoError(t, err, string(out))
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -57,6 +61,11 @@ func TestToolingPythonRequirements(t *testing.T) {
 	site = secondary
 	write("example_lib", "1.0", "")
 	site = primary
+	require.Empty(t, run())
+	markers = `{"python_full_version":"3.11.9","platform_machine":"aarch64","extra":""}`
+	write("marked", "1.0", "Requires-Dist: compat-lib; python_full_version < '3.11.10' and platform_machine == 'aarch64'\n")
+	require.Contains(t, run()["marked"], "compat-lib")
+	markers = strings.Replace(markers, "3.11.9", "3.11.10", 1)
 	require.Empty(t, run())
 	order = []string{secondary, primary}
 	require.Contains(t, run()["app"], "found 1.0")

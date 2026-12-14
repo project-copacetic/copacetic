@@ -1368,7 +1368,8 @@ from pip._vendor.packaging.utils import canonicalize_name
 # requirements of the patched tree even if another copy shadows it.
 packages = {}
 target = {}
-for directory in sys.argv[3:]:
+markers = json.loads(sys.argv[3])
+for directory in sys.argv[4:]:
     local = {}
     for dist in distributions(path=[directory]):
         name = canonicalize_name(dist.metadata["Name"])
@@ -1383,8 +1384,11 @@ conflicts = {}
 for name, dist in list(packages.items()) + list(target.items()):
     for spec in dist.requires or []:
         req = Requirement(spec)
-        if req.marker and not req.marker.evaluate({"extra": ""}):
-            continue
+        if req.marker:
+            if not markers:
+                sys.exit("cannot verify Python dependency markers without target interpreter metadata")
+            if not req.marker.evaluate(markers):
+                continue
         installed = packages.get(canonicalize_name(req.name))
         if installed is None or not req.specifier.contains(installed.version, prereleases=True):
             conflicts[name] = (name + " requires " + str(req) + ", found " +
@@ -1410,34 +1414,54 @@ func splitPythonConflicts(pkgs unversioned.LangUpdatePackages, conflicts pythonC
 	return remaining, skipped
 }
 
-// Ask the target interpreter for its system package directories without
-// executing .pth hooks. A virtual environment must not inherit system packages.
-func (pm *pythonManager) systemPythonSites(ctx context.Context, candidate *llb.State, siteDir string) []string {
-	if deriveVenvRoot(siteDir) != "" {
-		return nil
-	}
-	const result = "/copa-python-sites"
-	const script = `py=/usr/bin/python3
- if [ -x /usr/local/bin/python3 ] && [ "${1#/usr/local/}" != "$1" ]; then py=/usr/local/bin/python3; fi
- "$py" -I -S -c 'import os, site, sys
+// Probe the target with site hooks disabled. The tooling Python can have
+// a different patch release, architecture, or implementation.
+const pythonTargetEnvironment = `import json, os, platform, site, sys
+v = sys.implementation.version
+impl = ".".join(map(str, v[:3]))
+if v.releaselevel != "final":
+    impl += v.releaselevel[0] + str(v.serial)
+print(json.dumps(dict(
+    implementation_name=sys.implementation.name, implementation_version=impl,
+    os_name=os.name, platform_machine=platform.machine(),
+    platform_python_implementation=platform.python_implementation(),
+    platform_release=platform.release(), platform_system=platform.system(),
+    platform_version=platform.version(), python_full_version=platform.python_version(),
+    python_version=".".join(platform.python_version_tuple()[:2]),
+    sys_platform=sys.platform, extra="")))
 paths = [os.path.realpath(p) for p in site.getsitepackages() if os.path.isdir(p)]
 if os.path.realpath(sys.argv[1]) in paths:
-    for p in paths:
-        print(p)' "$1" > ` + result
-	probe := candidate.Run(llb.Args([]string{"sh", "-c", script, "copa-sites", siteDir}), llb.Network(llb.NetModeNone)).Root()
+    for path in paths:
+        print(path)`
+
+func (pm *pythonManager) targetPythonEnvironment(ctx context.Context, candidate *llb.State, siteDir string) (string, []string) {
+	const result = "/copa-python-sites"
+	root := deriveVenvRoot(siteDir)
+	const script = `py=/usr/bin/python3
+ if [ -n "$2" ]; then
+    py="$2/bin/python"
+    if [ ! -x "$py" ]; then py="$2/bin/python3"; fi
+ elif [ -x /usr/local/bin/python3 ] && [ "${1#/usr/local/}" != "$1" ]; then
+    py=/usr/local/bin/python3
+ fi
+ "$py" -I -S -c "$3" "$1" > ` + result
+	probe := candidate.Run(llb.Args([]string{"sh", "-c", script, "copa-sites", siteDir, root, pythonTargetEnvironment}), llb.Network(llb.NetModeNone)).Root()
 	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probe, result)
-	if err != nil {
-		log.Debugf("Using only reported Python directory %s: %v", siteDir, err)
-		return nil
+	if err != nil || len(data) == 0 {
+		return "null", nil
+	}
+	markers, dirs, _ := strings.Cut(string(data), "\n")
+	if root != "" {
+		return markers, nil
 	}
 	var paths []string
-	for _, dir := range strings.Split(string(data), "\n") {
+	for _, dir := range strings.Split(dirs, "\n") {
 		if filepath.IsAbs(dir) && filepath.Clean(dir) == dir && validVenvRootPattern.MatchString(dir) &&
 			(strings.HasSuffix(dir, sitePackagesSuffix) || strings.HasSuffix(dir, distPackagesSuffix)) && !slices.Contains(paths, dir) {
 			paths = append(paths, dir)
 		}
 	}
-	return paths
+	return markers, paths
 }
 
 // checkToolingDependencies runs without importing any target application code.
@@ -1446,7 +1470,8 @@ func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image str
 	const reportPath = "/copa-requirements.json"
 	args := []string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site", reportPath}
 	runOpts := []llb.RunOption{llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly), llb.Network(llb.NetModeNone)}
-	sites := pm.systemPythonSites(ctx, candidate, siteDir)
+	markers, sites := pm.targetPythonEnvironment(ctx, candidate, siteDir)
+	args = append(args, markers)
 	if !slices.Contains(sites, siteDir) {
 		sites = []string{siteDir}
 	}

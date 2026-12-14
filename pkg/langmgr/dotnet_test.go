@@ -449,3 +449,39 @@ func TestDotnetManifestReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestDotnetRequiredRuntimeAssets(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq unavailable")
+	}
+	for _, rid := range []string{"linux-x64", "linux-arm64", "win-x64", "unix-x64"} {
+		t.Run(rid, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, sub := range []string{"app", "output", "tmp"} {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, sub), 0o700))
+			}
+			write := func(name, data string) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+			}
+			write("tmp/app_dir", dir+"/app")
+			write("tmp/deps_file_path", "")
+			write("app/Demo.dll", "old")
+			write("output/Demo.dll", "new")
+			write("output/patch.deps.json", strings.ReplaceAll(`{"targets":{"net":{"Demo/1":{"runtime":{"lib/Demo.dll":{}},
+ "runtimeTargets":{"runtimes/RID/native/new.so":{"rid":"RID","assetType":"native"}}}}}}`, "RID", rid))
+			extract := buildDotnetExtractPlannedAssetsScript([]string{"Demo"})
+			copyAssets := buildDotnetCopyDLLsScript([]string{"Demo"})
+			script := extract + "\n" + strings.Replace(copyAssets, "dotnet --info", "echo RID: linux-x64", 1)
+			script = strings.NewReplacer("/output", dir+"/output", "/tmp/", dir+"/tmp/").Replace(script)
+			cmd := exec.Command("sh", "-c", script) //nolint:gosec // generated fixture script
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if rid == "linux-x64" || rid == "unix-x64" {
+				require.Error(t, err)
+				require.Contains(t, string(out), "Required runtime asset")
+			} else {
+				require.NoError(t, err, string(out))
+			}
+		})
+	}
+}

@@ -695,11 +695,12 @@ for pkg in %s; do
 			PKG_DLL_COUNT=$((PKG_DLL_COUNT+1))
 		fi
 	done
-	for nat in $(jq -r --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '(.targets[$targetKey][$key].runtimeTargets // {}) | keys[]' /output/patch.deps.json); do
-		if [ -n "$nat" ]; then
-			printf '%%s\n' "$nat" >> /output/.copa-planned-native-assets
-		fi
-	done
+	jq -r --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '
+		.targets[$targetKey][$key] |
+		((.native // {} | keys[]) | "any\t" + .),
+		((.runtimeTargets // {} | to_entries[]) |
+			((.value.rid // "any") + "\t" + .key))
+	' /output/patch.deps.json >> /output/.copa-planned-native-assets
 	if [ "$PKG_DLL_COUNT" -eq 0 ]; then
 		echo "ERROR: no runtime DLL assets resolved for planned package $pkg" >&2
 		exit 1
@@ -760,14 +761,28 @@ for pkg in %s; do
 done
 rm -f /tmp/copa-copied-pkgs
 
-# Copy ONLY allowlisted native dependencies from runtimes/ that already exist in the app
+# Existing runtime assets must be refreshed. For a new path, reject a
+# partial upgrade if the target runtime can select it.
 if [ -s /output/.copa-planned-native-assets ]; then
-	while IFS= read -r nat; do
-		[ -z "$nat" ] && continue
+	RID=""
+	while IFS="$(printf "\t")" read -r assetRID nat; do
+		case "$nat" in ""|/*|../*|*/../*|*/..) echo "Invalid runtime asset path" >&2; exit 1 ;; esac
+		case "$nat" in */_._) continue ;; esac
 		if [ -f "/output/$nat" ] && [ -f "$APP_DIR/$nat" ]; then
 			cp -f "/output/$nat" "$APP_DIR/$nat"
-			echo "Replaced planned native asset $nat"
+			continue
 		fi
+		if [ -z "$RID" ]; then
+			RID=$(dotnet --info | sed -n "s/^[[:space:]]*RID:[[:space:]]*//p" | head -1)
+			[ -n "$RID" ] || { echo "Unable to determine .NET runtime identifier" >&2; exit 1; }
+		fi
+		arch=${RID##*-}
+		case "$assetRID" in
+			"$RID"|any|linux|unix|"linux-$arch"|"unix-$arch") ;;
+			*) continue ;;
+		esac
+		echo "Required runtime asset $nat is missing for $RID" >&2
+		exit 1
 	done < /output/.copa-planned-native-assets
 fi
 
