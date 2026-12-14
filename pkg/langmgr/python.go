@@ -953,18 +953,44 @@ func (pm *pythonManager) installPythonPackagesWithPip(currentState *llb.State, p
 	).Root()
 }
 
-// upgradePackagesToSitePackagesDir installs packages into a specific site-packages
-// directory using the tooling container strategy, targeting that exact path.
-//
-// This is needed when Trivy reports a package at a specific dist-info path inside a
-// site-packages directory that is NOT on the running Python's sys.path (e.g. a system
-// install shadowed by a venv). A plain "pip install" would target the wrong location
-// in that case; this method bypasses pip's default install resolution entirely.
-//
-// The strategy mirrors upgradeVenvPackagesWithTooling:
-//  1. A Python tooling container installs the packages into /copa-pkgs with --target.
-//  2. The old package directory and dist-info are removed from sitePkgsDir.
-//  3. The new files are copied into sitePkgsDir.
+// Resolve the interpreter independently of PATH so an activated venv cannot
+// capture a system update. Let pip manage scripts only for its own scheme.
+const pythonOwnsSite = `import importlib.util, os, sys, sysconfig
+if (importlib.util.find_spec("pip") is not None and
+    os.path.realpath(sys.argv[1]) == os.path.realpath(sysconfig.get_path("purelib"))):
+    print("owned")
+`
+
+func (pm *pythonManager) siteInterpreter(ctx context.Context, state *llb.State, site string) string {
+	if deriveVenvRoot(site) != "" || pm.config == nil || pm.config.Client == nil {
+		return ""
+	}
+	const result = "/copa-site-owner"
+	for _, py := range []string{"/usr/local/bin/python3", "/usr/bin/python3"} {
+		probe := state.Run(llb.Args([]string{"sh", "-c", `"$1" -I -c "$2" "$3" > ` + result, "copa-owner", py, pythonOwnsSite, site}), llb.Network(llb.NetModeNone)).Root()
+		data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probe, result)
+		if err == nil && strings.TrimSpace(string(data)) == "owned" {
+			return py
+		}
+	}
+	return ""
+}
+
+func pythonSiteInstallArgs(py string, specs []string) []string {
+	return append([]string{py, "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir", "--disable-pip-version-check", pipNoDeps}, specs...)
+}
+
+func installPythonSiteWithTooling(current *llb.State, image, dir string, specs []string) llb.State {
+	args := append([]string{"pip", "install", "--no-cache-dir", "--disable-pip-version-check", pipNoDeps, "--target", "/copa-pkgs"}, specs...)
+	staged := llb.Image(image).Run(llb.Args(args), llb.WithProxy(utils.GetProxy())).Root()
+	const guard = `if [ -e /copa-pkgs/bin ]; then echo "cannot safely install console scripts without the owning pip" >&2; exit 1; fi`
+	staged = staged.Run(llb.Args([]string{"sh", "-c", guard}), llb.Network(llb.NetModeNone)).Root()
+	cleaned := current.Run(llb.Args(staleSitePackagesCleanupArgs(dir, specs))).Root()
+	return cleaned.File(llb.Copy(staged, "/copa-pkgs/", dir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}))
+}
+
+// upgradePackagesToSitePackagesDir uses the owning installer to regenerate
+// entry points. The fallback must not place console scripts in site-packages.
 func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	ctx context.Context,
 	currentState *llb.State,
@@ -980,8 +1006,6 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	if !validVenvRootPattern.MatchString(sitePkgsDir) {
 		return nil, nil, fmt.Errorf("site-packages dir contains unsafe characters: %s", sitePkgsDir)
 	}
-
-	log.Infof("Using tooling container to target explicit site-packages path %s: %v", sitePkgsDir, installPkgSpecs)
 
 	// Infer Python version from path (e.g. python3.12). When the path lacks a
 	// minor version (such as Debian's /usr/lib/python3/dist-packages), query the
@@ -1000,25 +1024,12 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for explicit site-packages path %s", toolingImage, sitePkgsDir)
 
-	// Install into /copa-pkgs in the tooling container.
-	pipInstallArgs := []string{
-		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", pipNoDeps,
-		"--target", "/copa-pkgs",
+	var merged llb.State
+	if py := pm.siteInterpreter(ctx, currentState, sitePkgsDir); py != "" {
+		merged = currentState.Run(llb.Args(pythonSiteInstallArgs(py, installPkgSpecs)), llb.WithProxy(utils.GetProxy())).Root()
+	} else {
+		merged = installPythonSiteWithTooling(currentState, toolingImage, sitePkgsDir, installPkgSpecs)
 	}
-	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Args(pipInstallArgs),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	// Remove old package dir and dist-info, then copy in the new files.
-	// sitePkgsDir and package names are passed as args — no shell interpolation.
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsDir, installPkgSpecs))).Root()
-
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsDir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
 
 	// Read back actual installed Name==Version metadata from the target
 	// site-packages directory in the merged image instead of synthesizing
@@ -1234,25 +1245,7 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for venv %s", toolingImage, venvRoot)
 
-	// Use llb.Args to avoid shell interpolation of package specs.
-	pipInstallArgs := []string{
-		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", pipNoDeps,
-		"--target", "/copa-pkgs",
-	}
-	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Args(pipInstallArgs),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	// Clean old package directories then copy the new ones in. sitePkgsPath and package
-	// names are passed as positional args so neither is interpolated into the shell command.
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
-
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
+	merged := installPythonSiteWithTooling(currentState, toolingImage, sitePkgsPath, installPkgSpecs)
 
 	// Read back actual installed Name==Version metadata from the venv's
 	// site-packages directory in the merged image instead of synthesizing results.
@@ -1348,19 +1341,7 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 	log.Infof("Using tooling image %s for Python package operations", toolingImage)
 
 	// Build install command in tooling image
-	toolingInstallCmd := fmt.Sprintf("sh -c 'pip install --no-cache-dir --disable-pip-version-check --no-deps --target /copa-pkgs %s'", strings.Join(installPkgSpecs, " "))
-	toolingState := llb.Image(toolingImage).Run(
-		llb.Shlex(toolingInstallCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	// Clean old versions of these packages in the detected site-packages path before copying new ones
-	cleaned := currentState.Run(llb.Args(staleSitePackagesCleanupArgs(sitePkgsPath, installPkgSpecs))).Root()
-
-	// Copy installed packages into target site-packages path after cleanup
-	merged := cleaned.File(
-		llb.Copy(toolingState, "/copa-pkgs/", sitePkgsPath+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}),
-	)
+	merged := installPythonSiteWithTooling(currentState, toolingImage, sitePkgsPath, installPkgSpecs)
 
 	// Read back actual installed Name==Version metadata from the detected
 	// site-packages directory in the merged image instead of synthesizing results.

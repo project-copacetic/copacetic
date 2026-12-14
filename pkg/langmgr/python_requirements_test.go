@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -66,4 +67,48 @@ func TestSplitPythonConflicts(t *testing.T) {
 	remaining, skipped := splitPythonConflicts(pkgs, pythonConflicts{"wheel": "wheel requires packaging>=24.0"})
 	require.Equal(t, unversioned.LangUpdatePackages{pkgs[0], pkgs[2]}, remaining)
 	require.Equal(t, pkgs[1:2], skipped)
+}
+
+func TestPythonSiteLauncher(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	dir := t.TempDir()
+	if out, err := exec.Command(python, "-I", "-m", "venv", dir).CombinedOutput(); err != nil {
+		t.Skipf("venv unavailable: %s", out)
+	}
+	py := filepath.Join(dir, "bin", "python")
+	run := func(cmd string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command(cmd, args...).CombinedOutput() //nolint:gosec // test virtual environment
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	site := run(py, "-I", "-c", `import sysconfig; print(sysconfig.get_path("purelib"))`)
+	require.Equal(t, "owned", run(py, "-I", "-c", pythonOwnsSite, site))
+	require.Empty(t, run(py, "-I", "-c", pythonOwnsSite, dir))
+	// Two offline wheels with different entry points. Keeping the old launcher
+	// would leave it importing a function removed from the replacement.
+	const buildWheel = `import sys,zipfile
+path, fn, version = sys.argv[1:]
+prefix = "copatest-" + version + ".dist-info/"
+files = {
+ "copatest.py": "def "+fn+"(): print('"+fn+"')\n",
+ prefix+"METADATA": "Metadata-Version: 2.1\nName: copatest\nVersion: "+version+"\n",
+ prefix+"WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+ prefix+"entry_points.txt": "[console_scripts]\ncopatest = copatest:"+fn+"\n",
+}
+files[prefix+"RECORD"] = "".join(name+",,\n" for name in list(files)+[prefix+"RECORD"])
+with zipfile.ZipFile(path,"w") as archive:
+    for name, content in files.items(): archive.writestr(name,content)
+`
+	for fn, version := range []string{"1.0", "2.0"} {
+		name := []string{"old", "replacement"}[fn]
+		wheel := filepath.Join(dir, "copatest-"+version+"-py3-none-any.whl")
+		run(py, "-I", "-c", buildWheel, wheel, name, version)
+		args := pythonSiteInstallArgs(py, []string{"--no-index", wheel})
+		run(args[0], args[1:]...)
+		require.Equal(t, name, run(filepath.Join(dir, "bin", "copatest")))
+	}
 }

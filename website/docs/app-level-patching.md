@@ -165,6 +165,8 @@ Trivy provides vulnerability data for Python dependencies using [GitHub Security
 
 #### Virtual Environment and Package Manager Support
 
+When the target interpreter owns the reported system package directory, Copa uses its pip to regenerate console commands. If the tooling fallback encounters a package that supplies console commands, it rejects the update because the correct launcher path cannot be guaranteed.
+
 Copa supports packages managed by `pip`, including virtual environments identified by the report. It does not manage environments through Conda or Poetry. With `--ignore-errors`, Copa retains the prior state for a failed batch and reports its packages as unpatched.
 
 #### Replacing PyPI
