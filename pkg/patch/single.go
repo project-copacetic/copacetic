@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/exp/slices"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -477,7 +477,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 	if updates != nil {
-		result.Summary = updates.CombinedSummary()
+		var errored []string
+		if patchResult != nil {
+			errored = patchResult.ErroredPackages
+		}
+		result.Summary = updates.CombinedSummaryAfterPatch(errored)
 	}
 	return result, nil
 }

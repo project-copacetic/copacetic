@@ -71,7 +71,7 @@ func releaseFIFOsAfter(root string, delay time.Duration) func() bool {
 		case <-time.After(delay):
 			_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 				if err == nil && entry.Type()&fs.ModeNamedPipe != 0 {
-					if fifo, openErr := os.OpenFile(path, os.O_RDWR, 0); openErr == nil {
+					if fifo, openErr := os.OpenFile(path, os.O_RDWR, 0); openErr == nil { //nolint:gosec // G122: walks a test-owned temp dir
 						_ = fifo.Close()
 					}
 				}
