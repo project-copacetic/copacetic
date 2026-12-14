@@ -1383,21 +1383,23 @@ from importlib.metadata import distributions
 from pip._vendor.packaging.requirements import Requirement
 from pip._vendor.packaging.utils import canonicalize_name
 
+# The first distribution on the target's search path wins. Check
+# requirements of the patched tree even if another copy shadows it.
 packages = {}
-for dist in distributions(path=[sys.argv[1]]):
-    name = canonicalize_name(dist.metadata["Name"])
-    if name in packages:
-        sys.exit("ambiguous installed distribution: " + name)
-    packages[name] = dist
-
-# Respect target search order. Secondary directories can supply dependencies
-# but must never replace a distribution already observed at the target.
+target = {}
 for directory in sys.argv[3:]:
+    local = {}
     for dist in distributions(path=[directory]):
-        packages.setdefault(canonicalize_name(dist.metadata["Name"]), dist)
+        name = canonicalize_name(dist.metadata["Name"])
+        if name in local:
+            sys.exit("ambiguous installed distribution: " + name)
+        local[name] = dist
+        packages.setdefault(name, dist)
+    if directory == sys.argv[1]:
+        target = local
 
 conflicts = {}
-for name, dist in packages.items():
+for name, dist in list(packages.items()) + list(target.items()):
     for spec in dist.requires or []:
         req = Requirement(spec)
         if req.marker and not req.marker.evaluate({"extra": ""}):
@@ -1449,7 +1451,7 @@ if os.path.realpath(sys.argv[1]) in paths:
 	}
 	var paths []string
 	for _, dir := range strings.Split(string(data), "\n") {
-		if dir != siteDir && filepath.IsAbs(dir) && filepath.Clean(dir) == dir && validVenvRootPattern.MatchString(dir) &&
+		if filepath.IsAbs(dir) && filepath.Clean(dir) == dir && validVenvRootPattern.MatchString(dir) &&
 			(strings.HasSuffix(dir, sitePackagesSuffix) || strings.HasSuffix(dir, distPackagesSuffix)) && !slices.Contains(paths, dir) {
 			paths = append(paths, dir)
 		}
@@ -1463,7 +1465,15 @@ func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image str
 	const reportPath = "/copa-requirements.json"
 	args := []string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site", reportPath}
 	runOpts := []llb.RunOption{llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly), llb.Network(llb.NetModeNone)}
-	for i, dir := range pm.systemPythonSites(ctx, candidate, siteDir) {
+	sites := pm.systemPythonSites(ctx, candidate, siteDir)
+	if !slices.Contains(sites, siteDir) {
+		sites = []string{siteDir}
+	}
+	for i, dir := range sites {
+		if dir == siteDir {
+			args = append(args, "/copa-site")
+			continue
+		}
 		mount := fmt.Sprintf("/copa-deps-%d", i)
 		args = append(args, mount)
 		runOpts = append(runOpts, llb.AddMount(mount, *candidate, llb.SourcePath(dir), llb.Readonly))
