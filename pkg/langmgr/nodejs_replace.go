@@ -45,8 +45,10 @@ const (
 // step mounts the output of the previous one, so state holds the combined record of
 // every step run through it.
 type npmReport struct {
-	state llb.State
-	used  bool
+	state    llb.State
+	used     bool
+	appRoots []string // Application manifests outside node_modules.
+	unplaced []string // Updates with no usable application path.
 }
 
 func newNpmReport() *npmReport {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,7 @@ import (
 )
 
 const (
+	nodeModulesSegment          = "/node_modules/"
 	npmInstallTimeoutSeconds    = 600
 	npmCheckFile                = "/copa-npm-check"
 	packageJSONDetectFile       = "/copa-package-json-path"
@@ -345,7 +347,7 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 			continue
 		}
 
-		if strings.Count(u.PkgPath, "/node_modules/") > 1 {
+		if strings.Count(u.PkgPath, nodeModulesSegment) > 1 {
 			// This is likely a dependency of a global package, not a user app.
 			// Let the upgradeGlobalPackages function handle it.
 			continue
@@ -358,7 +360,7 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 		}
 
 		// Find node_modules in path and extract everything before it
-		if idx := strings.Index(pkgPath, "/node_modules/"); idx != -1 {
+		if idx := strings.Index(pkgPath, nodeModulesSegment); idx != -1 {
 			appPath := pkgPath[:idx]
 			pathMap[appPath] = true
 		}
@@ -369,6 +371,46 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 		paths = append(paths, p)
 	}
 	return paths
+}
+
+// appDependencies separates dependency updates from the application's own
+// package.json. Copa can replace packages in node_modules, not the application
+// itself. Keep root manifests out of the installer even in mixed reports.
+func (r *npmReport) appDependencies(updates unversioned.LangUpdatePackages) unversioned.LangUpdatePackages {
+	var deps unversioned.LangUpdatePackages
+	for _, u := range updates {
+		pkgPath := "/" + u.PkgPath
+		switch {
+		case strings.Contains(pkgPath, nodeModulesSegment):
+			// Preserve the existing handling of nested dependencies.
+			deps = append(deps, u)
+		case strings.HasSuffix(pkgPath, "/package.json"):
+			r.appRoots = append(r.appRoots, u.Name)
+		default:
+			r.unplaced = append(r.unplaced, u.Name)
+		}
+	}
+	r.appRoots = utils.DeduplicateStringSlice(r.appRoots)
+	r.unplaced = utils.DeduplicateStringSlice(r.unplaced)
+	return deps
+}
+
+// Application roots are unsupported, but do not prevent dependency patching.
+// Missing or unusable paths are report errors unless explicitly ignored.
+func (r *npmReport) unpatchedApps(ignoreErrors bool) ([]string, error) {
+	if len(r.appRoots) > 0 {
+		log.Warnf("Node.js application roots cannot be replaced as dependencies, left unpatched: %v", r.appRoots)
+	}
+	names := utils.DeduplicateStringSlice(slices.Concat(r.appRoots, r.unplaced))
+	if len(r.unplaced) > 0 {
+		err := fmt.Errorf("%d Node.js package(s) have no usable pkgPath in the report, left unpatched: %v",
+			len(r.unplaced), r.unplaced)
+		if !ignoreErrors {
+			return names, err
+		}
+		log.Warn(err)
+	}
+	return names, nil
 }
 
 // filterNodePackages returns only the packages that are Node.js packages.
@@ -468,6 +510,12 @@ func (nm *nodejsManager) InstallUpdates(
 			len(failedDownloads), failedDownloads)
 	}
 
+	unpatched, err := report.unpatchedApps(ignoreErrors)
+	errPkgsReported = append(errPkgsReported, unpatched...)
+	if err != nil {
+		return currentState, utils.DeduplicateStringSlice(errPkgsReported), err
+	}
+
 	// Report packages left at their installed version as not patched instead of
 	// counting them as fixed. This does not fail the run (see reportSkippedPackages).
 	errPkgsReported = utils.DeduplicateStringSlice(append(errPkgsReported, reportSkippedPackages(skipped)...))
@@ -533,6 +581,7 @@ func (nm *nodejsManager) upgradePackages(
 
 	updatedState := *currentState
 
+	userAppUpdates = report.appDependencies(userAppUpdates)
 	appPaths := extractAppPathsFromUpdates(userAppUpdates)
 	if len(appPaths) > 0 {
 		log.Infof("Detected Node.js application paths from vulnerability report: %v", appPaths)
