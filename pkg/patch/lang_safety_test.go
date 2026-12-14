@@ -247,3 +247,28 @@ func TestPopulateValidatedManifest_PathlessFailureNotOverwrittenAndUnsupportedTy
 	populateValidatedManifest(validated, manifest, nil, outcomes, []string{utils.NodePackages})
 	assert.Empty(t, validated.LangUpdates, "neither failed-then-verified pathless node update nor unsupported gemspec may receive fixed VEX")
 }
+
+func TestDotnetRequiresObservedVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version string
+		want    int
+	}{
+		{"observed-patched", "1.2.4", 1},
+		{"observed-original", "1.2.3", 0},
+		{"missing-readback", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{{
+				Type: utils.DotNetPackages, Name: "Example", PkgPath: "app/example.deps.json",
+				InstalledVersion: "1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: "1.2.4", VulnerabilityID: "TEST-1",
+			}}}
+			out := &unversioned.UpdateManifest{}
+			populateValidatedManifest(out, in, nil, []unversioned.TargetOutcome{{
+				Type: utils.DotNetPackages, Name: "Example", PkgPath: "app/example.deps.json",
+				InstalledVersion: "1.2.3", SelectedVersion: "1.2.4", ObservedVersion: tc.version, Status: unversioned.TargetStatusVerified,
+			}}, []string{utils.DotNetPackages})
+			assert.Len(t, out.LangUpdates, tc.want)
+		})
+	}
+}

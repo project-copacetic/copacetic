@@ -249,16 +249,14 @@ func comparePrerelease(a, b string) int {
 	return 0
 }
 
-func setHighestVersionCandidate(highest, candidate *versionCandidate) {
-	if highest.value == "" || compareVersionCandidates(candidate, highest) > 0 {
-		*highest = *candidate
-	}
-}
-
 // classifyVersionUpgrade classifies the upgrade from installed to candidate as
 // "patch", "minor", or "major" based on major/minor version components.
 func classifyVersionUpgrade(installed, candidate *versionCandidate) string {
 	switch {
+	case installed.prefix.first == 0 && candidate.prefix.first == 0 &&
+		(installed.prefix.second != candidate.prefix.second || installed.prefix.second == 0):
+		// A 0.y change, or any change to 0.0.z, needs explicit major opt-in.
+		return utils.PatchTypeMajor
 	case candidate.prefix.length >= 2 && installed.prefix.length >= 2 &&
 		candidate.prefix.first == installed.prefix.first && candidate.prefix.second == installed.prefix.second:
 		return utils.PatchTypePatch
@@ -280,10 +278,6 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 	if len(advisoryFixedVersions) == 0 {
 		return ""
 	}
-	if len(advisoryFixedVersions) == 1 {
-		return FindOptimalFixedVersionWithPatchLevel(installedVersion, advisoryFixedVersions, libraryPatchLevel)
-	}
-
 	installed := newVersionCandidate(installedVersion)
 	installed.prefix = parseVersionPartPrefix(installedVersion)
 
@@ -331,15 +325,12 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 	}
 
 	var nonEmptyAdvisories []string
-	hasCommaSeparated := false
+
 	for _, adv := range advisoryFixedVersions {
 		if strings.TrimSpace(adv) == "" {
 			continue
 		}
 		nonEmptyAdvisories = append(nonEmptyAdvisories, adv)
-		if strings.Contains(adv, ",") {
-			hasCommaSeparated = true
-		}
 		rest := adv
 		for {
 			part, next, found := strings.Cut(rest, ",")
@@ -354,20 +345,8 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		return ""
 	}
 
-	// Select the best candidate within libraryPatchLevel:
-	// - Under "patch": only patch-level candidates exist.
-	// - Under "minor": prefer the least-disruptive upgrade rank (patch < minor)
-	//   first so comma-separated same-minor backports (e.g. CoreDNS quic-go 0.37.7)
-	//   win over jumping many minor versions (0.59.1), then maximize coverage, then
-	//   lowest version.
-	// - Under "major": maximize advisory coverage first, breaking ties by least-
-	//   disruptive rank (patch < minor < major) then lowest version. When all
-	//   advisories are single linear fixes (no comma-separated branches), credit
-	//   higher major versions as superseding earlier single-line fixes so explicit
-	//   --library-patch-level=major covers cumulative cross-major fixes (e.g. npm
-	//   tar 6.2.1 -> 8.0.2).
-	preferLowerRankFirst := libraryPatchLevel != utils.PatchTypeMajor
-
+	// Prefer the candidate covering the most advisories. Break ties by
+	// compatibility and then by the lowest sufficient version (see #1778).
 	bestIdx := -1
 	bestCoverage := -1
 	for i := range candidates {
@@ -375,8 +354,6 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		coverage := 0
 		for _, adv := range nonEmptyAdvisories {
 			if AdvisorySatisfiedByVersion(adv, rc.cand.value) {
-				coverage++
-			} else if !preferLowerRankFirst && !hasCommaSeparated && isLinearSupersedingVersion(adv, &rc.cand) {
 				coverage++
 			}
 		}
@@ -386,15 +363,9 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 		better := bestIdx == -1
 		if !better {
 			best := &candidates[bestIdx]
-			if preferLowerRankFirst {
-				better = rc.rank < best.rank ||
-					(rc.rank == best.rank && coverage > bestCoverage) ||
-					(rc.rank == best.rank && coverage == bestCoverage && compareVersionCandidates(&rc.cand, &best.cand) < 0)
-			} else {
-				better = coverage > bestCoverage ||
-					(coverage == bestCoverage && rc.rank < best.rank) ||
-					(coverage == bestCoverage && rc.rank == best.rank && compareVersionCandidates(&rc.cand, &best.cand) < 0)
-			}
+			better = coverage > bestCoverage ||
+				(coverage == bestCoverage && rc.rank < best.rank) ||
+				(coverage == bestCoverage && rc.rank == best.rank && compareVersionCandidates(&rc.cand, &best.cand) < 0)
 		}
 		if better {
 			bestIdx = i
@@ -407,20 +378,6 @@ func SelectOptimalVersionForAdvisories(installedVersion string, advisoryFixedVer
 	return candidates[bestIdx].cand.value
 }
 
-// isLinearSupersedingVersion returns true when advisoryFixed is a single linear
-// fix version (no comma-separated release branches) and candidate is strictly
-// newer on a higher major line. This is used only for selecting the target
-// version under explicit --library-patch-level=major with linear advisories
-// (not for VEX attribution, which stays strictly same-major via
-// AdvisorySatisfiedByVersion).
-func isLinearSupersedingVersion(advisoryFixed string, candidate *versionCandidate) bool {
-	if candidate == nil || !candidate.comparable || strings.Contains(advisoryFixed, ",") {
-		return false
-	}
-	adv := newVersionCandidate(strings.TrimSpace(advisoryFixed))
-	return adv.comparable && candidate.major > adv.major
-}
-
 // AdvisorySatisfiedByVersion reports whether selectedVersion satisfies the
 // advisory's reported fixed-version expression (which may be a comma-separated
 // list of branch fixes like "1.2.4, 2.0.1" or "1.22.8, 1.23.2") without
@@ -431,10 +388,8 @@ func isLinearSupersedingVersion(advisoryFixed string, candidate *versionCandidat
 // 1.23.1 >= 1.22.8 when the 1.23 branch fix is 1.23.2. Specifically:
 //   - If any listed candidate matches selectedVersion's (major, minor), selectedVersion
 //     must be >= the highest listed fix on that (major, minor) branch.
-//   - Otherwise, selectedVersion satisfies the advisory only if it is on the same
-//     major line and >= the highest listed fix on that major line (so a newer minor
-//     branch after the last affected minor is satisfied, while an intermediate branch
-//     with its own higher fix is never over-credited).
+//   - Otherwise use the highest fix on the same major line. Without a matching
+//     major, the candidate must be above every listed fix.
 func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) bool {
 	selectedVersion = strings.TrimSpace(selectedVersion)
 	if selectedVersion == "" || strings.TrimSpace(advisoryFixedVersions) == "" {
@@ -450,6 +405,7 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 		highestSameMajor versionCandidate
 		exactMatch       bool
 		anyComparable    bool
+		aboveAll         = selected.comparable
 	)
 
 	rest := advisoryFixedVersions
@@ -461,6 +417,9 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 				exactMatch = true
 			}
 			cand := newVersionCandidate(part)
+			if !cand.comparable || compareVersionCandidates(&selected, &cand) <= 0 {
+				aboveAll = false
+			}
 			if cand.comparable && selected.comparable {
 				anyComparable = true
 				if selected.major == cand.major {
@@ -491,6 +450,9 @@ func AdvisorySatisfiedByVersion(advisoryFixedVersions, selectedVersion string) b
 	}
 	// Reserve exact-match fallback for unparseable versions so comparable branch
 	// entries (e.g. "1.2.4-beta.1, 1.2.4") always enforce the highest branch fix.
+	if anyComparable && aboveAll {
+		return true
+	}
 	if !anyComparable && exactMatch {
 		return true
 	}
@@ -536,107 +498,10 @@ func findOptimalFixedVersion(installedVersion string, fixedVersions []string) st
 	return FindOptimalFixedVersionWithPatchLevel(installedVersion, fixedVersions, "patch")
 }
 
-// FindOptimalFixedVersionWithPatchLevel finds the best version that fixes all CVEs based on library patch level preference.
-// libraryPatchLevel can be "patch", "minor", or "major":
-// - "patch": only updates to patch versions (same major.minor), no fallback to minor/major
-// - "minor": only updates to patch or minor versions, never major versions
-// - "major": behavior depends on version format:
-//   - If comma-separated versions exist: prefers patch > minor > major for compatibility
-//   - If no comma-separated versions: chooses highest available version to fix all CVEs
+// FindOptimalFixedVersionWithPatchLevel takes one entry per advisory.
+// Comma-separated fixes in an entry are alternatives on separate release lines.
 func FindOptimalFixedVersionWithPatchLevel(installedVersion string, fixedVersions []string, libraryPatchLevel string) string {
-	if len(fixedVersions) == 0 {
-		return ""
-	}
-
-	installed := newVersionCandidate(installedVersion)
-	installed.prefix = parseVersionPartPrefix(installedVersion)
-	hasCommaSeparatedVersions := false
-	var highestPatch, highestMinor, highestMajor, highestAny versionCandidate
-
-	processCandidate := func(candidate string) {
-		version := strings.TrimSpace(candidate)
-		if version == "" {
-			return
-		}
-
-		candidateVersion := newVersionCandidate(version)
-
-		// Filter out versions that are not higher than installed version.
-		if compareVersionCandidates(&candidateVersion, &installed) <= 0 {
-			return
-		}
-
-		setHighestVersionCandidate(&highestAny, &candidateVersion)
-
-		// Group versions by upgrade type (even for single candidates to respect patch level).
-		candidateVersion.prefix = parseVersionPartPrefix(version)
-		switch classifyVersionUpgrade(&installed, &candidateVersion) {
-		case utils.PatchTypePatch:
-			setHighestVersionCandidate(&highestPatch, &candidateVersion)
-		case utils.PatchTypeMinor:
-			setHighestVersionCandidate(&highestMinor, &candidateVersion)
-		default:
-			setHighestVersionCandidate(&highestMajor, &candidateVersion)
-		}
-	}
-
-	for _, versionStr := range fixedVersions {
-		if strings.Contains(versionStr, ",") {
-			hasCommaSeparatedVersions = true
-			for {
-				part, rest, found := strings.Cut(versionStr, ",")
-				processCandidate(part)
-				if !found {
-					break
-				}
-				versionStr = rest
-			}
-		} else {
-			processCandidate(versionStr)
-		}
-	}
-
-	if highestAny.value == "" {
-		// If no valid candidates (no versions higher than installed), do not update.
-		return ""
-	}
-
-	// Apply library patch level preference.
-	switch libraryPatchLevel {
-	case "patch":
-		// Only update to patch versions, no fallback to minor/major.
-		return highestPatch.value
-
-	case "minor":
-		// Only update to patch or minor versions, never major.
-		if highestPatch.value != "" {
-			return highestPatch.value
-		}
-		return highestMinor.value
-
-	case "major":
-		// For major patch level, the behavior depends on whether we have comma-separated versions.
-		if hasCommaSeparatedVersions {
-			// When comma-separated versions exist, prefer patch > minor > major for compatibility.
-			if highestPatch.value != "" {
-				return highestPatch.value
-			}
-			if highestMinor.value != "" {
-				return highestMinor.value
-			}
-			return highestMajor.value
-		}
-
-		// When no comma-separated versions, pick the highest version to fix all CVEs.
-		// While this approach fixes the most vulnerabilities, it may introduce breaking changes
-		// or compatibility issues. Users should weigh the security benefits against the
-		// potential risks of upgrading to a higher version.
-		return highestAny.value
-
-	default:
-		// Default to patch behavior for invalid values.
-		return highestPatch.value
-	}
+	return SelectOptimalVersionForAdvisories(installedVersion, fixedVersions, libraryPatchLevel)
 }
 
 func parseTrivyReport(file string) (*trivyTypes.Report, error) {

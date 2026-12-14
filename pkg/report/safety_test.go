@@ -19,25 +19,25 @@ func TestZeroMajorClassification(t *testing.T) {
 		want      string
 	}{
 		{
-			name:      "0.0.z bump is patch (allowed at patch)",
+			name:      "0.0.z bump requires major",
 			installed: "0.0.12",
 			fixed:     []string{"0.0.13"},
 			level:     utils.PatchTypePatch,
-			want:      "0.0.13",
+			want:      "",
 		},
 		{
-			name:      "0.x minor bump is minor (blocked at patch, allowed at minor)",
+			name:      "0.x minor bump blocked at patch",
 			installed: "0.21.1",
 			fixed:     []string{"0.28.0"},
 			level:     utils.PatchTypePatch,
 			want:      "",
 		},
 		{
-			name:      "0.x minor bump allowed at minor (e.g., golang.org/x/*, starlette)",
+			name:      "0.x minor bump requires major",
 			installed: "0.21.1",
 			fixed:     []string{"0.28.0"},
 			level:     utils.PatchTypeMinor,
-			want:      "0.28.0",
+			want:      "",
 		},
 		{
 			name:      "0.x patch bump stays allowed at patch",
@@ -176,4 +176,12 @@ func TestSelectOptimalVersionForAdvisories_MajorAndMinorPolicies(t *testing.T) {
 		utils.PatchTypeMajor,
 	)
 	assert.Equal(t, "7.1.1", gotSpawn)
+}
+
+// Regression cases from NopeCharon's #1778.
+func TestMinorAdvisorySelection(t *testing.T) {
+	assert.Empty(t, SelectOptimalVersionForAdvisories("0.37.4", []string{"0.59.1"}, utils.PatchTypeMinor))
+	assert.Equal(t, "0.59.1", SelectOptimalVersionForAdvisories("0.37.4", []string{"0.37.7", "0.59.1"}, utils.PatchTypeMajor))
+	assert.Equal(t, "1.30.6", SelectOptimalVersionForAdvisories("1.29.0", []string{"1.29.10, 1.30.6", "1.30.0"}, utils.PatchTypeMinor))
+	assert.Equal(t, "0.0.13", SelectOptimalVersionForAdvisories("0.0.12", []string{"0.0.13"}, utils.PatchTypeMajor))
 }

@@ -1,8 +1,13 @@
 package langmgr
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -402,4 +407,45 @@ func TestBuildUpdateDepsJsonScript_EmptyUpdates(t *testing.T) {
 	got := dnm.buildUpdateDepsJsonScript(unversioned.LangUpdatePackages{})
 	assert.Equal(t, `echo "No updates to apply to deps.json"`, got,
 		"empty updates should produce a no-op script")
+}
+
+func TestDotnetManifestReadback(t *testing.T) {
+	updates := unversioned.LangUpdatePackages{{Name: "Example", InstalledVersion: "1.0.0", FixedVersion: "1.1.0"}}
+	for _, version := range []string{"", "1.0.0", "1.1.0-beta"} {
+		require.Error(t, validateResolvedDotnetVersions(updates, map[string]string{"example": version}))
+	}
+	require.NoError(t, validateResolvedDotnetVersions(updates, map[string]string{"example": "1.2.0"}))
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq unavailable")
+	}
+	original := `{"targets":{"net":{"Example/1.0.0":{},"App/1":{"dependencies":{"Example":"1.0.0"}}}},"libraries":{"Example/1.0.0":{}}}`
+	generated := `{"targets":{"net":{"Example/1.2.0":{}}},"libraries":{"Example/1.2.0":{}}}`
+	for _, tc := range []struct {
+		name, generated string
+		valid           bool
+	}{
+		{"resolved", generated, true},
+		{"wrong-library", strings.Replace(generated, `"libraries":{"Example/1.2.0"`, `"libraries":{"Example/1.3.0"`, 1), false},
+		{"missing-target", strings.Replace(generated, `"Example/1.2.0":{}`, `"Example/1.2.0":null`, 1), false},
+		{"unsatisfied", strings.Replace(generated, `"Example/1.2.0":{}`, `"Example/1.2.0":{"dependencies":{"Other":"3.0.0"}}`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := (&dotnetManager{}).buildUpdateDepsJsonScript(updates)
+			script = strings.NewReplacer("/output/", "./", "/runtime-tmp/", "./", "/tmp/copa-resolved-keys", "./keys").Replace(script)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "original.deps.json"), []byte(original), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "patch.deps.json"), []byte(tc.generated), 0o600))
+			cmd := exec.Command("sh", "-c", script) //nolint:gosec // exercise the generated manifest updater in a temporary directory
+			cmd.Dir = dir
+			output, err := cmd.CombinedOutput()
+			if !tc.valid {
+				require.Error(t, err, string(output))
+				return
+			}
+			require.NoError(t, err, string(output))
+			data, err := os.ReadFile(filepath.Join(dir, ".copa-resolved-versions"))
+			require.NoError(t, err)
+			assert.Equal(t, "Example/1.2.0\n", string(data))
+		})
+	}
 }

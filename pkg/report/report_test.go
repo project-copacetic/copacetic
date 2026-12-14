@@ -329,7 +329,7 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 		{
 			"explicit major chooses highest version when all advisories are single linear fixes",
 			row("requests", "2.31.1", "CVE-1") + "," + row("requests", "3.0.0", "CVE-2"), utils.PatchTypeMajor,
-			[]string{"", "3.0.0"},
+			[]string{"3.0.0", "3.0.0"},
 		},
 		{
 			"explicit major credits both rows when 2.x advisory also lists a 3.x fix",

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,28 +49,26 @@ func TestNodePackageDirFromPkgPath(t *testing.T) {
 	}
 }
 
-func TestBuildScopedNodeReplaceArgs_UsesPositionalArgsAndValidShellSyntax(t *testing.T) {
-	// Pass a hostile path and installed version containing shell metacharacters
-	// to prove they are passed as positional argv elements and NEVER interpolated
-	// into the shell script.
-	hostileDir := "/app/node_modules/$(touch /tmp/pwn);'bad'"
-	args := buildScopedNodeReplaceArgs(hostileDir, "minimatch", "3.0.4$(id)", "3.0.5")
-	require.GreaterOrEqual(t, len(args), 9)
-	assert.Equal(t, "sh", args[0])
-	assert.Equal(t, "-c", args[1])
-	script := args[2]
-	assert.NotContains(t, script, hostileDir, "report PkgPath must never be interpolated into script")
-	assert.NotContains(t, script, "3.0.4$(id)", "report InstalledVersion must never be interpolated into script")
-	assert.Contains(t, script, "ACTUAL_NAME=", "must verify package.json name matches target package")
-	assert.Equal(t, hostileDir, args[4])
-	assert.Equal(t, "3.0.4$(id)", args[6])
-
-	// Verify the static shell script itself parses cleanly under sh -n.
+func TestScopedNodeTree(t *testing.T) {
+	u := unversioned.UpdatePackage{Name: "minimatch", InstalledVersion: "3.0.4", FixedVersion: "3.0.5", PkgPath: "app/node_modules/a/node_modules/minimatch/package.json"}
+	root, item, err := npmTarget(&u)
+	require.NoError(t, err)
+	assert.Equal(t, "/app", root)
+	assert.Equal(t, "path:3.0.4:node_modules/a/node_modules/minimatch", item.Select)
+	assert.NotContains(t, npmReplaceSh, u.PkgPath)
+	assert.Contains(t, npmReplaceSh, "p.name!==process.argv[2]")
+	u.PkgPath = "/app/node_modules/../node_modules/minimatch/package.json"
+	_, _, err = npmTarget(&u)
+	require.Error(t, err)
+	u.PkgPath = "/app/node_modules/minimatch/package.json"
+	u.InstalledVersion = "1.0.0\nother"
+	_, _, err = npmTarget(&u)
+	require.Error(t, err)
 	if shPath, err := exec.LookPath("sh"); err == nil {
 		cmd := exec.Command(shPath, "-n")
-		cmd.Stdin = strings.NewReader(script)
+		cmd.Stdin = strings.NewReader(npmReplaceSh)
 		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "scopedNodeReplaceScript failed sh -n: %s", string(out))
+		require.NoError(t, err, "%s", out)
 	}
 }
 

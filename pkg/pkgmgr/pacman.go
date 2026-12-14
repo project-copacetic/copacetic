@@ -171,7 +171,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		// 2. Explicitly construct the command args (safer than Shlex for complex scripts)
 		// We use /bin/sh because it is the universal shell path (even on Arch)
 		stateWithCheck := pacmanUpdated.Run(
-			llb.Args([]string{"/bin/sh", "-c", shellScript}),
+			llb.Args([]string{shellPath, "-c", shellScript}),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 

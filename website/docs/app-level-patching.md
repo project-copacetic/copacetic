@@ -70,7 +70,9 @@ With a [scanner plugin](./scanner-plugins.md) report, Copa applies the patch lev
 
 ### Patch Level Behavior
 
-The patch level determines the maximum version bump allowed for library updates:
+Copa chooses the lowest allowed version that fixes the most reported advisories. A scanner can list alternative fixes on several release lines for one advisory. Copa checks each advisory against the fix on the selected version’s closest release line.
+
+For pre-1.0 packages, changing the minor version (for example, `0.37.4` → `0.59.1`) or changing a `0.0.z` version requires `--library-patch-level major`. This includes Go modules such as `golang.org/x/crypto` when the fix crosses minor versions. A patch within a stable minor line such as `0.37.4` → `0.37.7` remains eligible at `patch`.
 
 #### `patch` Level (Recommended)
 
@@ -82,14 +84,14 @@ The patch level determines the maximum version bump allowed for library updates:
 
 - **Allows**: `2.6.0` → `2.6.1` (preferred) or `2.7.0`
 - **Blocks**: `2.6.0` → `3.0.0`
-- **Preference**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` (patch) over `2.7.0` (minor)
+- **Preference**: If both versions fix the same advisories, Copa chooses `2.6.1`. If only `2.7.0` covers another advisory too, Copa chooses `2.7.0`.
 - **Use case**: Moderate updates, some new features acceptable
 
 #### `major` Level
 
 - **Allows**: Any version update
-- **Preference**: When comma-separated versions are available, prefers Patch > Minor > Major for compatibility. When no comma-separated versions exist, picks the highest version to fix all CVEs.
-- **Example**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` for better compatibility
+- **Preference**: Maximize advisory coverage, then prefer the smallest version change.
+- **Example**: If both `2.6.1` and `2.7.0` fix the same advisories, Copa chooses `2.6.1`.
 - **Use case**: Aggressive updates, all fixes applied regardless of compatibility risk
 
 :::warning
@@ -179,6 +181,8 @@ Trivy provides vulnerability data for Python dependencies using [GitHub Security
 
 Currently, only Python packages managed by `pip` are supported. We have not evaluated or implemented support for virtual environments, or other Python package managers like `conda` or `poetry` and others. This might break compatibility with applications that use these package managers.
 
+Copa installs only the requested packages and checks their dependency requirements before accepting a batch. If the resulting environment has unsatisfied requirements, the batch fails. With `--ignore-errors`, Copa retains the prior state for that batch and reports its packages as unpatched.
+
 #### Replacing PyPI
 
 Copa does not support replacing the default [Python Package Index](https://pypi.org) (PyPI) with a custom index or mirror at this time. This means that all package updates are fetched from the official PyPI repository, which may not be suitable for all environments, especially those with strict network policies or private package registries.
@@ -209,11 +213,13 @@ copa patch \
 
 #### Node.js Limitations
 
+Copa uses each dependency’s `pkgPath` to locate it under `node_modules`. A missing or unusable path stops patching by default. With `--ignore-errors`, Copa reports the affected package as unpatched and continues.
+
+A `package.json` outside `node_modules` identifies the application itself. Copa reports the application as unpatched and continues patching its dependencies. To update the application itself, use an image with a fixed application version.
+
 ##### Node.js Dependency Resolution
 
-Like Python, Copa does not perform full dependency resolution. It applies updates based on scanner results without checking for compatibility conflicts.
-
-More importantly, the `npm overrides` strategy is only capable of patching **transitive dependencies** (dependencies of your dependencies). It **cannot** patch a package that is listed as a **direct dependency** in your application's `package.json`. Attempting to do so will result in an `EOVERRIDE` error from `npm`, and the patch for that package will be skipped.
+Copa stages replacement tarballs together and checks the dependency tree before applying them. A replacement that would break the tree is reported as unpatched. When the image lacks npm, Copa uses a tooling container to stage the same checks and copies only the verified package directories back into the image.
 
 ##### Patching Core Tooling (npm, corepack)
 

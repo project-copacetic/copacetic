@@ -27,8 +27,9 @@ type testImage struct {
 
 // Vulnerability defines the fields we need to uniquely identify a vulnerability.
 type Vulnerability struct {
-	ID      string `json:"VulnerabilityID"`
-	PkgName string `json:"PkgName"`
+	InstalledVersion string `json:"InstalledVersion"`
+	ID               string `json:"VulnerabilityID"`
+	PkgName          string `json:"PkgName"`
 }
 
 // Key creates a unique identifier for a vulnerability instance.
@@ -87,17 +88,40 @@ var knownIntroducedCVEs = map[string]string{
 	// TODO(#1753): remove this entry once copa avoids installing fixed
 	// versions with known advisories.
 	"CVE-2026-141514": "minimatch 11.0.8 (report's fixed version) is affected; fix exists in 11.0.10",
-	// follow-redirects 1.16.0 is the fixed version Trivy reports for
-	// follow-redirects 1.15.9 (CVE-2026-40895), but 1.16.0 itself introduced
-	// CVE-2026-111755, CVE-2026-111756 (fixed in 1.16.1), and CVE-2026-116689
-	// (fixed in 1.16.2). Trivy does not report these against 1.15.9, and
-	// scoping Node.js patching to each reported package path now patches
-	// nested follow-redirects copies that previously were skipped.
-	// TODO(#1753): remove these entries once copa avoids installing fixed
-	// versions with known advisories.
-	"CVE-2026-111755": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.1",
-	"CVE-2026-111756": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.1",
-	"CVE-2026-116689": "follow-redirects 1.16.0 (report's fixed version) is affected; fix exists in 1.16.2",
+}
+
+const nodeREDDigest = "sha256:da6ac47cce14ed8df7ceddc8a15c8f4c0a41e0836c4d6e68e7a6a82329305a6b"
+
+func knownIntroduction(img testImage, v Vulnerability) (string, bool) {
+	if img.Image == "nodered/node-red" && img.Digest == nodeREDDigest && v.PkgName == "follow-redirects" && v.InstalledVersion == "1.16.0" {
+		switch v.ID {
+		case "CVE-2026-111755", "CVE-2026-111756", "CVE-2026-116689":
+			return "Node-RED report selects follow-redirects 1.16.0 for CVE-2026-40895 (#1753)", true
+		}
+	}
+	reason, ok := knownIntroducedCVEs[v.ID]
+	return reason, ok
+}
+
+func TestNodeREDExceptionScope(t *testing.T) {
+	img := testImage{Image: "nodered/node-red", Digest: nodeREDDigest}
+	v := Vulnerability{PkgName: "follow-redirects", InstalledVersion: "1.16.0", ID: "CVE-2026-111755"}
+	verify := func(image testImage, vuln Vulnerability, want bool) {
+		t.Helper()
+		_, ok := knownIntroduction(image, vuln)
+		require.Equal(t, want, ok)
+	}
+	verify(img, v, true)
+	verify(testImage{Image: img.Image}, v, false)
+	verify(testImage{Digest: img.Digest}, v, false)
+	other := v
+	other.PkgName = "other"
+	verify(img, other, false)
+	other = v
+	other.InstalledVersion = "1.16.1"
+	verify(img, other, false)
+	v.ID = "CVE-NEW"
+	verify(img, v, false)
 }
 
 // assertNoNewVulnerabilities verifies that every CVE present after
@@ -105,10 +129,10 @@ var knownIntroducedCVEs = map[string]string{
 // knownIntroducedCVEs are logged loudly as known copa bugs and skipped
 // so the suite does not gate unrelated PRs, but they remain visible in
 // CI output for triage.
-func assertNoNewVulnerabilities(t *testing.T, vulnsBefore, vulnsAfter map[string]Vulnerability) {
+func assertNoNewVulnerabilities(t *testing.T, img testImage, vulnsBefore, vulnsAfter map[string]Vulnerability) {
 	t.Helper()
 	for key, vuln := range vulnsAfter {
-		if reason, ok := knownIntroducedCVEs[vuln.ID]; ok {
+		if reason, ok := knownIntroduction(img, vuln); ok {
 			t.Logf("KNOWN COPA BUG: failed to eliminate %s in %s — %s", vuln.ID, vuln.PkgName, reason)
 			continue
 		}
@@ -172,7 +196,7 @@ func TestNodeJSPatching(t *testing.T) {
 
 			// Assertion 2: No new vulnerabilities should have been introduced,
 			// except for known transitive CVEs listed in knownIntroducedCVEs.
-			assertNoNewVulnerabilities(t, vulnsBefore, vulnsAfter)
+			assertNoNewVulnerabilities(t, img, vulnsBefore, vulnsAfter)
 		})
 	}
 }
@@ -354,7 +378,7 @@ func TestCustomBuildPatching(t *testing.T) {
 	// This is the correct check to validate the patch was effective.
 	assert.Less(t, len(vulnsAfter), len(vulnsBefore), "the number of vulnerabilities should be lower after patching. Copa output:\n%s", copaOutput)
 
-	assertNoNewVulnerabilities(t, vulnsBefore, vulnsAfter)
+	assertNoNewVulnerabilities(t, testImage{}, vulnsBefore, vulnsAfter)
 }
 
 func copyCacheDir(t *testing.T, srcCacheDir string) string {

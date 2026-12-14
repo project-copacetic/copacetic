@@ -24,7 +24,7 @@ func TestIndexInfersMissingDescriptorPlatforms(t *testing.T) {
 				}
 				var manifests []ocispec.Descriptor
 				for i := range count {
-					desc := newImageManifest(t, root, &platforms[i], map[string]string{"example.descriptor": "kept"}, nil)
+					desc := newImageManifest(t, root, &platforms[i], map[string]string{"example.descriptor": "kept"}, nil) //nolint:gosec // G602: count is 1 or 2 from the table above and platforms has two entries
 					if i == 0 || omitAll {
 						desc.Platform = nil
 					}

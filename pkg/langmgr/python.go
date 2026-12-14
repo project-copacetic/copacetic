@@ -14,6 +14,7 @@ import (
 
 	pep440 "github.com/aquasecurity/go-pep440-version"
 	"github.com/moby/buildkit/client/llb"
+	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -21,6 +22,9 @@ import (
 )
 
 const (
+	sitePackagesSuffix              = "/site-packages"
+	distPackagesSuffix              = "/dist-packages"
+	pipNoDeps                       = "--no-deps"
 	defaultPipInstallTimeoutSeconds = 300
 	pipCheckFile                    = "/copa-pip-check"
 	sitePackagesDetectFile          = "/copa-site-packages-path"
@@ -132,11 +136,6 @@ const staleSitePackagesCleanupScript = `sp="$1"; shift; ` +
 	`for d in "$sp"/$g-[0-9]*.dist-info; do [ -d "$d" ] && rm -rf "$d" || true; done; ` +
 	`done`
 
-// distInfoNameGlob returns a shell glob matching every on-disk spelling of a
-// package's dist-info name. Installers escape a distribution name differently:
-// wheels write "python_dotenv-1.0.1.dist-info" and "jaraco.context-5.3.0.dist-info",
-// older installs keep the original case, and Trivy reports "python-dotenv".
-// The glob ignores case and treats any run of "-", "_" and "." as one separator,
 var pep503SeparatorRe = regexp.MustCompile(`[-_.]+`)
 
 // normalizePythonPackageName applies PEP 503 name normalization (lowercase,
@@ -235,7 +234,7 @@ func deriveVenvRoot(pkgPath string) string {
 	}
 	// Ensure site-packages follows (dist-packages for Debian is a system path).
 	rest := p[idx:]
-	if !strings.Contains(rest, "/site-packages") {
+	if !strings.Contains(rest, sitePackagesSuffix) {
 		return ""
 	}
 
@@ -278,7 +277,7 @@ func isNestedSitePackage(pkgPath string) bool {
 	}
 	rest := ""
 	found := false
-	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+	for _, suffix := range []string{sitePackagesSuffix, distPackagesSuffix} {
 		if idx := strings.Index(p, suffix); idx != -1 {
 			rest = strings.TrimPrefix(p[idx+len(suffix):], "/")
 			found = true
@@ -315,7 +314,7 @@ func extractVendorParent(pkgPath string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+	for _, suffix := range []string{sitePackagesSuffix, distPackagesSuffix} {
 		if idx := strings.Index(p, suffix); idx != -1 {
 			rest := strings.TrimPrefix(p[idx+len(suffix):], "/")
 			if i := strings.Index(rest, "/"); i != -1 {
@@ -339,7 +338,7 @@ func explicitSitePackagesTargetDir(pkgPath string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	for _, suffix := range []string{"/site-packages", "/dist-packages"} {
+	for _, suffix := range []string{sitePackagesSuffix, distPackagesSuffix} {
 		if idx := strings.Index(p, suffix); idx != -1 {
 			return p[:idx+len(suffix)]
 		}
@@ -830,6 +829,7 @@ func (pm *pythonManager) upgradePackages(
 
 	// Install all requested update packages using validated package specifications directly in target image
 	pipInstalled := pm.installPythonPackages(currentState, installPkgSpecs, ignoreErrors)
+	pipInstalled = pipInstalled.Run(llb.Args([]string{"pip", "check"})).Root()
 
 	// Write updates-manifest to host for post-patch validation (pip freeze)
 	const outputResultsTemplate = `sh -c 'pip freeze --all > %s; if [ $? -ne 0 ]; then echo "WARN: pip freeze returned $?"; fi'`
@@ -866,7 +866,7 @@ func (pm *pythonManager) installPythonPackages(currentState *llb.State, packageS
 		).Root()
 	}
 	// Standard single command install (fail-fast)
-	args := []string{"pip", "install", "--no-deps", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
+	args := []string{"pip", "install", pipNoDeps, fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
 	args = append(args, packageSpecs...)
 	return currentState.Run(
 		llb.Args(args),
@@ -919,7 +919,7 @@ func (pm *pythonManager) installPythonPackagesWithPip(currentState *llb.State, p
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 	}
-	args := []string{pipPath, "install", "--no-deps", fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
+	args := []string{pipPath, "install", pipNoDeps, fmt.Sprintf("--timeout=%d", defaultPipInstallTimeoutSeconds)}
 	args = append(args, packageSpecs...)
 	return currentState.Run(
 		llb.Args(args),
@@ -977,7 +977,7 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	// Install into /copa-pkgs in the tooling container.
 	pipInstallArgs := []string{
 		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", "--no-deps",
+		"--no-cache-dir", "--disable-pip-version-check", pipNoDeps,
 		"--target", "/copa-pkgs",
 	}
 	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
@@ -997,6 +997,9 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	// Read back actual installed Name==Version metadata from the target
 	// site-packages directory in the merged image instead of synthesizing
 	// results from the requested specs.
+	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsDir); err != nil {
+		return nil, nil, err
+	}
 	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsDir)
 	if readErr != nil {
 		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsDir, readErr)
@@ -1145,6 +1148,7 @@ func (pm *pythonManager) upgradeVenvPackages(
 
 	log.Infof("[venv %s] Installing packages using %s: %v", venvRoot, pipPath, installPkgSpecs)
 	pipInstalled := pm.installPythonPackagesWithPip(currentState, pipPath, installPkgSpecs, ignoreErrors)
+	pipInstalled = pipInstalled.Run(llb.Args([]string{pipPath, "check"})).Root()
 
 	// When the report named a specific site-packages tree inside the venv,
 	// read back metadata from THAT exact directory rather than trusting
@@ -1207,7 +1211,7 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 	// Use llb.Args to avoid shell interpolation of package specs.
 	pipInstallArgs := []string{
 		"pip", "install",
-		"--no-cache-dir", "--disable-pip-version-check", "--no-deps",
+		"--no-cache-dir", "--disable-pip-version-check", pipNoDeps,
 		"--target", "/copa-pkgs",
 	}
 	pipInstallArgs = append(pipInstallArgs, installPkgSpecs...)
@@ -1226,6 +1230,9 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 
 	// Read back actual installed Name==Version metadata from the venv's
 	// site-packages directory in the merged image instead of synthesizing results.
+	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsPath); err != nil {
+		return nil, nil, err
+	}
 	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
 	if readErr != nil {
 		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
@@ -1331,9 +1338,60 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 
 	// Read back actual installed Name==Version metadata from the detected
 	// site-packages directory in the merged image instead of synthesizing results.
+	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsPath); err != nil {
+		return nil, nil, err
+	}
 	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
 	if readErr != nil {
 		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
 	}
 	return &merged, resultsBytes, nil
+}
+
+// Inspect only the candidate tree. Adding it to sys.path or using the tooling
+// image's installed distribution list could mask an absent runtime dependency.
+const pythonCheckRequirements = `
+import sys
+from importlib.metadata import distributions
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.utils import canonicalize_name
+
+packages = {}
+for dist in distributions(path=[sys.argv[1]]):
+    name = canonicalize_name(dist.metadata["Name"])
+    if name in packages:
+        sys.exit("ambiguous installed distribution: " + name)
+    packages[name] = dist
+
+for name, dist in packages.items():
+    for spec in dist.requires or []:
+        req = Requirement(spec)
+        if req.marker and not req.marker.evaluate({"extra": ""}):
+            continue
+        installed = packages.get(canonicalize_name(req.name))
+        if installed is None or not req.specifier.contains(installed.version, prereleases=True):
+            sys.exit(name + " requires " + str(req) + ", found " +
+                     (installed.version if installed else "no installed distribution"))
+`
+
+// checkToolingDependencies runs without importing any target application code.
+// An invalid environment fails the batch before its candidate can be promoted.
+func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image string, candidate *llb.State, siteDir string) error {
+	check := llb.Image(image).Run(
+		llb.Args([]string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site"}),
+		llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly),
+		llb.Network(llb.NetModeNone),
+	).Root()
+	var opts []llb.ConstraintsOpt
+	if pm.config.Platform != nil {
+		opts = append(opts, llb.Platform(*pm.config.Platform))
+	}
+	def, err := check.Marshal(ctx, opts...)
+	if err != nil {
+		return fmt.Errorf("preparing Python requirements check: %w", err)
+	}
+	if _, err = pm.config.Client.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB(), Evaluate: true}); err != nil {
+		return fmt.Errorf("checking Python dependencies in %s: %w", siteDir, err)
+	}
+	return nil
 }

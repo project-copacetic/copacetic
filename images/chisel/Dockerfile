@@ -4,7 +4,7 @@
 # covers every Chisel architecture Copa supports, including linux/386 and
 # linux/riscv64. The published image must be consumed by immutable digest.
 ARG GO_VERSION=1.26.10
-ARG ALPINE_IMAGE=alpine:3.23
+ARG ALPINE_IMAGE=alpine:3.25.0
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder
 ARG TARGETOS

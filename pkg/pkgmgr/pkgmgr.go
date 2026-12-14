@@ -27,6 +27,10 @@ const (
 	resultManifest   = "results.manifest"
 	imageCachePrefix = "ghcr.io/project-copacetic/copacetic"
 
+	// Shells used to run package manager and Chisel scripts in tooling images.
+	shellPath = "/bin/sh"
+	bashName  = "bash"
+
 	ChiselReleaseAnnotation        = "sh.copa.chisel.release"
 	ChiselVersionAnnotation        = "sh.copa.chisel.version"
 	NativeChiselTargetedPatchError = "targeted patching of native Chisel manifests is not supported; omit --report to run a comprehensive Chisel update"

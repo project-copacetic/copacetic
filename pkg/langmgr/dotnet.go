@@ -347,9 +347,6 @@ func (dnm *dotnetManager) upgradePackages(
 		for i := range group {
 			if group[i].FixedVersion != "" {
 				observed := resolvedVersions[strings.ToLower(group[i].Name)]
-				if observed == "" {
-					observed = group[i].FixedVersion
-				}
 				dnm.recordOutcome(&group[i], observed, unversioned.TargetStatusVerified, "")
 			}
 		}
@@ -622,12 +619,31 @@ rm -f /tmp/framework_version
 		}); solveErr != nil {
 			return nil, nil, nil, fmt.Errorf(".NET runtime patch verification failed: %w", solveErr)
 		}
-		if resolvedBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &sdkWithDepsUpdate, "/output/.copa-resolved-versions"); readErr == nil {
-			resolvedVersions = parseDotnetResolvedVersions(resolvedBytes)
+		resolvedBytes, readErr := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &sdkWithDepsUpdate, "/output/.copa-resolved-versions")
+		if readErr != nil {
+			return nil, nil, nil, fmt.Errorf("reading verified .NET versions: %w", readErr)
 		}
+		resolvedVersions = parseDotnetResolvedVersions(resolvedBytes)
+	}
+	if err := validateResolvedDotnetVersions(updates, resolvedVersions); err != nil {
+		return nil, nil, nil, err
 	}
 
 	return &finalState, resolvedVersions, []byte("Runtime patching completed"), nil
+}
+
+// Require positive evidence for every update before promoting the batch.
+func validateResolvedDotnetVersions(updates unversioned.LangUpdatePackages, observed map[string]string) error {
+	for _, u := range updates {
+		if u.FixedVersion == "" {
+			continue
+		}
+		v := observed[strings.ToLower(u.Name)]
+		if validateDotnetVersion(v) != nil || isLessThanDotnetVersion(v, u.FixedVersion) || v == u.InstalledVersion {
+			return fmt.Errorf("cannot verify .NET package %s: observed %q, need at least %s", u.Name, v, u.FixedVersion)
+		}
+	}
+	return nil
 }
 
 // parseDotnetResolvedVersions parses lines of "PackageName/ResolvedVersion"
@@ -799,12 +815,15 @@ func (dnm *dotnetManager) buildUpdateDepsJsonScript(updates unversioned.LangUpda
 
 	var script strings.Builder
 	script.WriteString(`
+set -eu
+: > /tmp/copa-resolved-keys
+: > /output/.copa-resolved-versions
 ORIGINAL_DEPS="/runtime-tmp/original.deps.json"
 UPDATED_DEPS="/output/updated.deps.json"
 
 if [ ! -f "$ORIGINAL_DEPS" ]; then
-	echo "WARNING: original.deps.json not found at $ORIGINAL_DEPS, skipping metadata update"
-	exit 0
+	echo "ERROR: original.deps.json not found at $ORIGINAL_DEPS" >&2
+	exit 1
 fi
 
 echo "Updating deps.json metadata in SDK container"
@@ -854,8 +873,9 @@ RESOLVED_LIB_KEY=$(jq -r --arg name "%s" '.libraries | keys[] | select(startswit
 if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LIB_KEY" ] && [ "$RESOLVED_LIB_KEY" != "null" ]; then
 	RESOLVED_VERSION="${RESOLVED_KEY#%s/}"
 	echo "  Resolved version: $RESOLVED_VERSION"
-	NEW_TARGET=$(jq -r --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '.targets[$targetKey][$key]' /output/patch.deps.json 2>/dev/null)
-	NEW_LIBRARY=$(jq -r --arg key "$RESOLVED_LIB_KEY" '.libraries[$key]' /output/patch.deps.json 2>/dev/null)
+	[ "$RESOLVED_KEY" = "$RESOLVED_LIB_KEY" ] || exit 1
+	NEW_TARGET=$(jq -ce --arg key "$RESOLVED_KEY" --arg targetKey "$GEN_TARGET_KEY" '.targets[$targetKey][$key]' /output/patch.deps.json 2>/dev/null)
+	NEW_LIBRARY=$(jq -ce --arg key "$RESOLVED_LIB_KEY" '.libraries[$key]' /output/patch.deps.json 2>/dev/null)
 	echo "  Extracted package metadata from generated deps.json"
 
 	# Update targets section: remove old package entry, add resolved one with correct metadata
@@ -867,7 +887,8 @@ if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LI
 			del(.[$oldKey]) |
 			. + {($newKey): $newTarget}
 		)
-	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
+	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" || exit 1
+	mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS" || exit 1
 
 	# Update libraries section: remove old entry, add resolved one with correct sha512, hashPath, etc.
 	jq --argjson newLib "$NEW_LIBRARY" \
@@ -877,15 +898,16 @@ if [ -n "$RESOLVED_KEY" ] && [ "$RESOLVED_KEY" != "null" ] && [ -n "$RESOLVED_LI
 			del(.[$oldKey]) |
 			. + {($newKey): $newLib}
 		)
-	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
+	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" || exit 1
+	mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS" || exit 1
 
 	# Update dependency version references throughout all targets
 	jq --arg name "%s" --arg ver "$RESOLVED_VERSION" '
-		(.targets[][].dependencies // {}) |= with_entries(if .key == $name then .value = $ver else . end)
-	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" && mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS"
+		(.targets[][] | select(.dependencies != null) | .dependencies) |= with_entries(if .key == $name then .value = $ver else . end)
+	' "$UPDATED_DEPS" > "${UPDATED_DEPS}.tmp" || exit 1
+	mv "${UPDATED_DEPS}.tmp" "$UPDATED_DEPS" || exit 1
 
 	printf '%%s\n' "$RESOLVED_KEY" >> /tmp/copa-resolved-keys
-	printf '%%s\n' "$RESOLVED_KEY" >> /output/.copa-resolved-versions
 	echo "  Updated %s to $RESOLVED_VERSION with correct metadata (sha512, hashPath, assemblyVersion, fileVersion)"
 else
 	echo "  ERROR: Could not find %s in generated deps.json (Trivy pin was %s)" >&2
@@ -916,6 +938,14 @@ echo "deps.json update complete"
 if [ -s /tmp/copa-resolved-keys ]; then
 	while IFS= read -r RESOLVED_KEY; do
 		[ -z "$RESOLVED_KEY" ] && continue
+		# Read back the exact active target and library keys only after all writes.
+		jq -e --arg target "$ORIG_TARGET_KEY" --arg key "$RESOLVED_KEY" '
+			(.targets[$target][$key] | type == "object") and
+			(.libraries[$key] | type == "object") and
+			([$key | split("/")[0] | ascii_downcase] as $pkg |
+			 [.targets[$target] | keys[] | select((split("/")[0] | ascii_downcase) == $pkg[0])] == [$key])
+		' "$UPDATED_DEPS" >/dev/null || exit 1
+		printf '%s\n' "$RESOLVED_KEY" >> /output/.copa-resolved-versions
 		MISSING_DEPS=$(jq -r --arg targetKey "$ORIG_TARGET_KEY" --arg newKey "$RESOLVED_KEY" '
 			def strip_meta: split("+")[0];
 			def verparts: strip_meta | split("-")[0] | split(".") | map(tonumber? // 0);
@@ -943,7 +973,7 @@ if [ -s /tmp/copa-resolved-keys ]; then
 			([.targets[$targetKey] | keys[] | select(ascii_downcase | startswith(($dep.key | ascii_downcase) + "/")) | split("/")[1]] | .[0]) as $instVer |
 			select($instVer == null or ver_lt($instVer; $dep.value)) |
 			"\($dep.key) (need \($dep.value), have \($instVer // "none"))"
-		' "$UPDATED_DEPS" 2>/dev/null || true)
+		' "$UPDATED_DEPS") || exit 1
 		if [ -n "$MISSING_DEPS" ]; then
 			echo "ERROR: updated package $RESOLVED_KEY has unsatisfied runtime dependency(ies) in app: $MISSING_DEPS" >&2
 			exit 1
@@ -952,18 +982,7 @@ if [ -s /tmp/copa-resolved-keys ]; then
 	rm -f /tmp/copa-resolved-keys
 fi
 
-# Verify the update
-echo "Verifying updates in $UPDATED_DEPS:"
+[ -s /output/.copa-resolved-versions ] || exit 1
 `)
-
-	for i := range safeUpdates {
-		update := &safeUpdates[i]
-		fmt.Fprintf(&script,
-			`jq -e --arg targetKey "$ORIG_TARGET_KEY" --arg name "%s" `+
-				`'(.targets[$targetKey] | keys | any(ascii_downcase | startswith(($name | ascii_downcase) + "/")))' `+
-				`"$UPDATED_DEPS" >/dev/null || { echo "ERROR: %s missing from active target $ORIG_TARGET_KEY" >&2; exit 1; }`+"\n",
-			update.Name, update.Name)
-	}
-
 	return script.String()
 }

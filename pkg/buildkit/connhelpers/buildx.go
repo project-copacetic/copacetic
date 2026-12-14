@@ -307,7 +307,7 @@ func buildxContextDialer(builder string) func(context.Context, string) (net.Conn
 
 		nodes := cfg.Nodes
 		if len(nodes) > 1 {
-			rand.Shuffle(len(nodes), func(i, j int) {
+			rand.Shuffle(len(nodes), func(i, j int) { //nolint:gosec // G404: node order is load balancing only, not security-sensitive
 				nodes[i], nodes[j] = nodes[j], nodes[i]
 			})
 		}

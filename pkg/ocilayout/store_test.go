@@ -38,7 +38,7 @@ func layoutTreeState(t *testing.T, root string) map[string]string {
 		}
 		value := info.Mode().String() + " " + info.ModTime().UTC().Format(time.RFC3339Nano)
 		if info.Mode().IsRegular() {
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(path) //nolint:gosec // G122: walks a test-owned temp dir
 			if err != nil {
 				return err
 			}
@@ -57,7 +57,7 @@ func ageLayoutTree(t *testing.T, root string) {
 		if err != nil {
 			return err
 		}
-		return os.Chtimes(path, old, old)
+		return os.Chtimes(path, old, old) //nolint:gosec // G122: walks a test-owned temp dir
 	}))
 }
 
