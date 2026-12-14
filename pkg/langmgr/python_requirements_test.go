@@ -1,11 +1,13 @@
 package langmgr
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,12 +25,28 @@ func TestToolingPythonRequirements(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "METADATA"), []byte("Metadata-Version: 2.1\nName: "+name+"\nVersion: "+version+"\n"+requires), 0o600))
 	}
-	run := func() error { return exec.Command(python, "-I", "-c", pythonCheckRequirements, site).Run() }
+	run := func() pythonConflicts {
+		path := filepath.Join(t.TempDir(), "requirements.json")
+		out, err := exec.Command(python, "-I", "-c", pythonCheckRequirements, site, path).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var conflicts pythonConflicts
+		require.NoError(t, json.Unmarshal(data, &conflicts))
+		return conflicts
+	}
 	write("app", "2.0", "Requires-Dist: example-lib>=2\nRequires-Dist: optional; extra == 'dev'\n")
-	require.Error(t, run())
+	require.Contains(t, run()["app"], "no installed distribution")
 	write("example_lib", "1.0", "")
-	require.Error(t, run())
+	require.Contains(t, run()["app"], "found 1.0")
 	require.NoError(t, os.RemoveAll(filepath.Join(site, "example_lib-1.0.dist-info")))
 	write("example_lib", "2.0", "")
-	require.NoError(t, run())
+	require.Empty(t, run())
+}
+
+func TestSplitPythonConflicts(t *testing.T) {
+	pkgs := unversioned.LangUpdatePackages{{Name: "pip"}, {Name: "Wheel"}, {Name: "setuptools"}}
+	remaining, skipped := splitPythonConflicts(pkgs, pythonConflicts{"wheel": "wheel requires packaging>=24.0"})
+	require.Equal(t, unversioned.LangUpdatePackages{pkgs[0], pkgs[2]}, remaining)
+	require.Equal(t, pkgs[1:2], skipped)
 }

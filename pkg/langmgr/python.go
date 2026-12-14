@@ -3,6 +3,7 @@ package langmgr
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -480,6 +481,31 @@ func (pm *pythonManager) InstallUpdates(
 		}
 		log.Infof("Upgrading %d package(s) targeting explicit site-packages path %s", len(installSpecs), sitePkgsDir)
 		updatedState, resultsBytes, upgradeErr := pm.upgradePackagesToSitePackagesDir(ctx, workingState, sitePkgsDir, installSpecs)
+		// A candidate can introduce a requirement absent from the image. Retry
+		// once from the original state, never from the incompatible candidate.
+		var conflicts pythonConflicts
+		if errors.As(upgradeErr, &conflicts) {
+			remaining, skipped := splitPythonConflicts(pkgs, conflicts)
+			if len(remaining) > 0 && len(skipped) > 0 {
+				for i := range skipped {
+					u := &skipped[i]
+					reason := conflicts[normalizePythonPackageName(u.Name)]
+					log.Warnf("Skipping %s: %s", u.Name, reason)
+					pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+					errPkgsReported = append(errPkgsReported, u.Name)
+				}
+				pkgs = remaining
+				installSpecs = slices.DeleteFunc(installSpecs, func(spec string) bool {
+					name, _, _ := strings.Cut(spec, "==")
+					_, bad := conflicts[normalizePythonPackageName(name)]
+					return bad
+				})
+				if len(installSpecs) == 0 {
+					continue
+				}
+				updatedState, resultsBytes, upgradeErr = pm.upgradePackagesToSitePackagesDir(ctx, workingState, sitePkgsDir, installSpecs)
+			}
+		}
 		if upgradeErr != nil {
 			log.Errorf("Failed to upgrade packages at explicit site-packages path %s: %v", sitePkgsDir, upgradeErr)
 			for i := range pkgs {
@@ -1351,6 +1377,7 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 // Inspect only the candidate tree. Adding it to sys.path or using the tooling
 // image's installed distribution list could mask an absent runtime dependency.
 const pythonCheckRequirements = `
+import json
 import sys
 from importlib.metadata import distributions
 from pip._vendor.packaging.requirements import Requirement
@@ -1363,6 +1390,7 @@ for dist in distributions(path=[sys.argv[1]]):
         sys.exit("ambiguous installed distribution: " + name)
     packages[name] = dist
 
+conflicts = {}
 for name, dist in packages.items():
     for spec in dist.requires or []:
         req = Requirement(spec)
@@ -1370,15 +1398,35 @@ for name, dist in packages.items():
             continue
         installed = packages.get(canonicalize_name(req.name))
         if installed is None or not req.specifier.contains(installed.version, prereleases=True):
-            sys.exit(name + " requires " + str(req) + ", found " +
+            conflicts[name] = (name + " requires " + str(req) + ", found " +
                      (installed.version if installed else "no installed distribution"))
+with open(sys.argv[2], "w") as report:
+    json.dump(conflicts, report)
 `
+
+type pythonConflicts map[string]string
+
+func (c pythonConflicts) Error() string {
+	return fmt.Sprintf("unsatisfied Python requirements: %v", map[string]string(c))
+}
+
+func splitPythonConflicts(pkgs unversioned.LangUpdatePackages, conflicts pythonConflicts) (remaining, skipped unversioned.LangUpdatePackages) {
+	for _, pkg := range pkgs {
+		if _, bad := conflicts[normalizePythonPackageName(pkg.Name)]; bad {
+			skipped = append(skipped, pkg)
+		} else {
+			remaining = append(remaining, pkg)
+		}
+	}
+	return remaining, skipped
+}
 
 // checkToolingDependencies runs without importing any target application code.
 // An invalid environment fails the batch before its candidate can be promoted.
 func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image string, candidate *llb.State, siteDir string) error {
+	const reportPath = "/copa-requirements.json"
 	check := llb.Image(image).Run(
-		llb.Args([]string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site"}),
+		llb.Args([]string{"python", "-I", "-c", pythonCheckRequirements, "/copa-site", reportPath}),
 		llb.AddMount("/copa-site", *candidate, llb.SourcePath(siteDir), llb.Readonly),
 		llb.Network(llb.NetModeNone),
 	).Root()
@@ -1390,8 +1438,24 @@ func (pm *pythonManager) checkToolingDependencies(ctx context.Context, image str
 	if err != nil {
 		return fmt.Errorf("preparing Python requirements check: %w", err)
 	}
-	if _, err = pm.config.Client.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB(), Evaluate: true}); err != nil {
+	res, err := pm.config.Client.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB(), Evaluate: true})
+	if err != nil {
 		return fmt.Errorf("checking Python dependencies in %s: %w", siteDir, err)
+	}
+	ref, err := res.SingleRef()
+	if err != nil {
+		return err
+	}
+	data, err := ref.ReadFile(ctx, gwclient.ReadRequest{Filename: reportPath})
+	if err != nil {
+		return err
+	}
+	var conflicts pythonConflicts
+	if err = json.Unmarshal(data, &conflicts); err != nil {
+		return err
+	}
+	if len(conflicts) > 0 {
+		return conflicts
 	}
 	return nil
 }

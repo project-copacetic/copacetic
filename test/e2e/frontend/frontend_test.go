@@ -130,8 +130,9 @@ func TestFrontendPatch(t *testing.T) {
 			baseImage:  frontendPythonBaseImage,
 			localImage: "localhost:5000/python:3.11.9-slim-bookworm",
 			extraOpts: map[string]string{
-				"pkg-types":           "os,library",
-				"library-patch-level": "minor",
+				"pkg-types": "os,library",
+				// The fixture has no eligible minor fixes under the 0.x policy.
+				"library-patch-level": "major",
 			},
 		},
 	}

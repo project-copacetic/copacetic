@@ -149,21 +149,7 @@ Due to the nature of app-level patching, it may not be as comprehensive as OS-le
 
 #### Dependency Resolution
 
-Copa does not perform dependency resolution for application-level packages. It applies updates based on the scanner results without checking for compatibility with other packages in the environment. This means that while Copa can update vulnerable packages, it may not resolve all dependency conflicts that arise from those updates.
-
-For example, if a package has a strict version requirement that conflicts with the updated version, you may encounter errors like:
-
-```shell
-#8 8.971 ERROR: Cannot install azure-cli and paramiko==3.4.0 because these package versions have conflicting dependencies.
-#8 8.971
-#8 8.971 The conflict is caused by:
-#8 8.971     The user requested paramiko==3.4.0
-#8 8.971     azure-cli-core 2.40.0 depends on paramiko<3.0.0 and >=2.0.8
-#8 8.971
-#8 8.971 To fix this you could try to:
-#8 8.971 1. loosen the range of package versions you've specified
-#8 8.971 2. remove package versions to allow pip attempt to solve the dependency conflict
-```
+Copa installs the selected versions without automatically upgrading their dependencies. It checks runtime requirements before accepting the result. For an explicit system site-packages directory, if some updates require missing or incompatible dependencies, Copa retries the remaining updates once from the original image and reports the excluded packages as skipped. If validation still fails, Copa discards the candidate.
 
 #### Python Version Compatibility
 
@@ -179,9 +165,7 @@ Trivy provides vulnerability data for Python dependencies using [GitHub Security
 
 #### Virtual Environment and Package Manager Support
 
-Currently, only Python packages managed by `pip` are supported. We have not evaluated or implemented support for virtual environments, or other Python package managers like `conda` or `poetry` and others. This might break compatibility with applications that use these package managers.
-
-Copa installs only the requested packages and checks their dependency requirements before accepting a batch. If the resulting environment has unsatisfied requirements, the batch fails. With `--ignore-errors`, Copa retains the prior state for that batch and reports its packages as unpatched.
+Copa supports packages managed by `pip`, including virtual environments identified by the report. It does not manage environments through Conda or Poetry. With `--ignore-errors`, Copa retains the prior state for a failed batch and reports its packages as unpatched.
 
 #### Replacing PyPI
 
