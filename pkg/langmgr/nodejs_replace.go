@@ -45,10 +45,10 @@ const (
 // step mounts the output of the previous one, so state holds the combined record of
 // every step run through it.
 type npmReport struct {
-	state llb.State
-	used  bool
-	// unplaced lists the updates that have no PkgPath to locate their application by.
-	unplaced []string
+	state    llb.State
+	used     bool
+	appRoots []string // Application manifests outside node_modules.
+	unplaced []string // Updates with no usable application path.
 }
 
 func newNpmReport() *npmReport {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,7 @@ import (
 )
 
 const (
+	nodeModulesSegment          = "/node_modules/"
 	npmInstallTimeoutSeconds    = 600
 	npmCheckFile                = "/copa-npm-check"
 	packageJSONDetectFile       = "/copa-package-json-path"
@@ -345,7 +347,7 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 			continue
 		}
 
-		if strings.Count(u.PkgPath, "/node_modules/") > 1 {
+		if strings.Count(u.PkgPath, nodeModulesSegment) > 1 {
 			// This is likely a dependency of a global package, not a user app.
 			// Let the upgradeGlobalPackages function handle it.
 			continue
@@ -358,7 +360,7 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 		}
 
 		// Find node_modules in path and extract everything before it
-		if idx := strings.Index(pkgPath, "/node_modules/"); idx != -1 {
+		if idx := strings.Index(pkgPath, nodeModulesSegment); idx != -1 {
 			appPath := pkgPath[:idx]
 			pathMap[appPath] = true
 		}
@@ -371,25 +373,44 @@ func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string
 	return paths
 }
 
-// unplacedAppUpdates returns the names of the updates that extractAppPathsFromUpdates
-// cannot place in an application directory: no PkgPath, or a PkgPath without a
-// node_modules directory. Nested dependencies (more than one node_modules) are left to
-// the global package handling and are not reported here.
-//
-// An unplaced update is still passed to installNodePackages along with the placed ones,
-// so when another update gives an application directory, a package of the same name can
-// be replaced there anyway and still be reported as not patched. That errs on the safe side.
-func unplacedAppUpdates(updates unversioned.LangUpdatePackages) []string {
-	var names []string
+// appDependencies separates dependency updates from the application's own
+// package.json. Copa can replace packages in node_modules, not the application
+// itself. Keep root manifests out of the installer even in mixed reports.
+func (r *npmReport) appDependencies(updates unversioned.LangUpdatePackages) unversioned.LangUpdatePackages {
+	var deps unversioned.LangUpdatePackages
 	for _, u := range updates {
-		if strings.Count(u.PkgPath, "/node_modules/") > 1 {
-			continue
-		}
-		if !strings.Contains("/"+u.PkgPath, "/node_modules/") {
-			names = append(names, u.Name)
+		pkgPath := "/" + u.PkgPath
+		switch {
+		case strings.Contains(pkgPath, nodeModulesSegment):
+			// Preserve the existing handling of nested dependencies.
+			deps = append(deps, u)
+		case strings.HasSuffix(pkgPath, "/package.json"):
+			r.appRoots = append(r.appRoots, u.Name)
+		default:
+			r.unplaced = append(r.unplaced, u.Name)
 		}
 	}
-	return utils.DeduplicateStringSlice(names)
+	r.appRoots = utils.DeduplicateStringSlice(r.appRoots)
+	r.unplaced = utils.DeduplicateStringSlice(r.unplaced)
+	return deps
+}
+
+// Application roots are unsupported, but do not prevent dependency patching.
+// Missing or unusable paths are report errors unless explicitly ignored.
+func (r *npmReport) unpatchedApps(ignoreErrors bool) ([]string, error) {
+	if len(r.appRoots) > 0 {
+		log.Warnf("Node.js application roots cannot be replaced as dependencies, left unpatched: %v", r.appRoots)
+	}
+	names := utils.DeduplicateStringSlice(slices.Concat(r.appRoots, r.unplaced))
+	if len(r.unplaced) > 0 {
+		err := fmt.Errorf("%d Node.js package(s) have no usable pkgPath in the report, left unpatched: %v",
+			len(r.unplaced), r.unplaced)
+		if !ignoreErrors {
+			return names, err
+		}
+		log.Warn(err)
+	}
+	return names, nil
 }
 
 // filterNodePackages returns only the packages that are Node.js packages.
@@ -489,13 +510,10 @@ func (nm *nodejsManager) InstallUpdates(
 			len(failedDownloads), failedDownloads)
 	}
 
-	if len(report.unplaced) > 0 {
-		errPkgsReported = append(errPkgsReported, report.unplaced...)
-		if !ignoreErrors {
-			return currentState, utils.DeduplicateStringSlice(errPkgsReported), fmt.Errorf(
-				"%d Node.js package(s) have no pkgPath in the report, so they could not be patched: %v",
-				len(report.unplaced), report.unplaced)
-		}
+	unpatched, err := report.unpatchedApps(ignoreErrors)
+	errPkgsReported = append(errPkgsReported, unpatched...)
+	if err != nil {
+		return currentState, utils.DeduplicateStringSlice(errPkgsReported), err
 	}
 
 	// Report packages left at their installed version as not patched instead of
@@ -563,14 +581,7 @@ func (nm *nodejsManager) upgradePackages(
 
 	updatedState := *currentState
 
-	// Updates without a usable PkgPath can't be placed in an application, so nothing
-	// would patch them. Record them to be reported as not patched.
-	if unplaced := unplacedAppUpdates(userAppUpdates); len(unplaced) > 0 {
-		log.Warnf("Node.js package(s) %v have no pkgPath in the report, so their application directory is unknown "+
-			"and they were not patched", unplaced)
-		report.unplaced = append(report.unplaced, unplaced...)
-	}
-
+	userAppUpdates = report.appDependencies(userAppUpdates)
 	appPaths := extractAppPathsFromUpdates(userAppUpdates)
 	if len(appPaths) > 0 {
 		log.Infof("Detected Node.js application paths from vulnerability report: %v", appPaths)

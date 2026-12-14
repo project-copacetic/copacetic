@@ -209,6 +209,10 @@ copa patch \
 
 #### Node.js Limitations
 
+When npm is installed in the image, Copa uses each dependency’s `pkgPath` to locate it under `node_modules`. A missing or unusable path stops patching by default. With `--ignore-errors`, Copa reports the affected package as unpatched and continues.
+
+A `package.json` outside `node_modules` identifies the application itself. Copa reports the application as unpatched and continues patching its dependencies. To update the application itself, use an image with a fixed application version.
+
 ##### Node.js Dependency Resolution
 
 Like Python, Copa does not perform full dependency resolution. It applies updates based on scanner results without checking for compatibility conflicts.

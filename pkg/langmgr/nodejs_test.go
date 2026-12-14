@@ -418,9 +418,9 @@ func TestUnplacedAppUpdates(t *testing.T) {
 			want: []string{"lodash"},
 		},
 		{
-			name: "pkgPath without node_modules",
+			name: "unusable pkgPath",
 			updates: unversioned.LangUpdatePackages{
-				{Name: "lodash", PkgPath: "app/package.json"},
+				{Name: "lodash", PkgPath: "app/package-lock.json"},
 			},
 			want: []string{"lodash"},
 		},
@@ -443,7 +443,49 @@ func TestUnplacedAppUpdates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, unplacedAppUpdates(tt.updates))
+			report := newNpmReport()
+			report.appDependencies(tt.updates)
+			names, err := report.unpatchedApps(false)
+			assert.Equal(t, tt.want, names)
+			if len(tt.want) > 0 {
+				assert.ErrorContains(t, err, "no usable pkgPath")
+			} else {
+				assert.NoError(t, err)
+			}
+			names, err = report.unpatchedApps(true)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, names)
 		})
 	}
+}
+
+func TestNodeAppRootManifest(t *testing.T) {
+	for _, root := range []string{"var/lib/ghost/versions/6.60.0/package.json", "/app/package.json", "package.json"} {
+		t.Run(root, func(t *testing.T) {
+			report := newNpmReport()
+			updates := unversioned.LangUpdatePackages{
+				{Name: "ghost", PkgPath: root},
+				{Name: "lodash", PkgPath: "app/node_modules/lodash/package.json"},
+			}
+			assert.Equal(t, updates[1:], report.appDependencies(updates))
+			names, err := report.unpatchedApps(false)
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"ghost"}, names)
+		})
+	}
+}
+
+func TestNodeAppRootWithMissingPath(t *testing.T) {
+	report := newNpmReport()
+	deps := report.appDependencies(unversioned.LangUpdatePackages{
+		{Name: "ghost", PkgPath: "app/package.json"},
+		{Name: "lodash"},
+	})
+	assert.Empty(t, deps)
+	names, err := report.unpatchedApps(false)
+	assert.ErrorContains(t, err, "no usable pkgPath")
+	assert.ElementsMatch(t, []string{"ghost", "lodash"}, names)
+	names, err = report.unpatchedApps(true)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []string{"ghost", "lodash"}, names)
 }
