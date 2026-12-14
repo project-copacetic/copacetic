@@ -4,16 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client"
+	"github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/vex"
@@ -21,9 +27,19 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// patchPlatformImage patches one platform of a multi-platform image.
-// Tests replace it to feed per-platform results through patchMultiPlatformImage.
-var patchPlatformImage = patchSingleArchImage
+var (
+	resolveImageSource     = buildkit.ResolveImageSource
+	errRecordedIndexOrigin = errors.New("cannot recover recorded patch origin index; restore the original index before re-patching")
+)
+
+// patchPlatformImage patches one platform of a multi-platform image from its
+// captured source inputs, and preflightPlatformOrigins validates those inputs
+// before any platform runs. Tests replace them to feed per-platform results
+// through patchMultiPlatformImage.
+var (
+	patchPlatformImage       = patchSingleArchImageWithSourceAndUpdates
+	preflightPlatformOrigins = preflightMultiPlatformOrigins
+)
 
 // patchMultiPlatformImage patches a multi-platform image across all discovered platforms.
 func patchMultiPlatformImage(
@@ -33,16 +49,46 @@ func patchMultiPlatformImage(
 ) error {
 	image := opts.Image
 	reportDir := opts.Report
-	ignoreError := opts.IgnoreError
-	log.Debugf("Handling platform specific errors with ignore-errors=%t", ignoreError)
 
 	var platforms []types.PatchPlatform
 	if reportDir != "" {
-		// Using report directory - discover platforms from reports
-		var err error
-		platforms, err = buildkit.DiscoverPlatforms(image, reportDir, opts.Scanner)
-		if err != nil {
-			return err
+		// Using report directory - discover platforms from the selected image
+		// source, then mark only platforms with reports for patching.
+		if opts.OCISource == nil {
+			var err error
+			platforms, err = buildkit.DiscoverPlatformsWithContext(ctx, image, reportDir, opts.Scanner)
+			if err != nil {
+				return err
+			}
+		} else {
+			var err error
+			platforms, err = discoverPlatformsForOptions(ctx, opts)
+			if err != nil {
+				return err
+			}
+			reportPlatforms, err := buildkit.DiscoverPlatformsFromReportStrict(reportDir, opts.Scanner)
+			if err != nil {
+				return err
+			}
+			reportFiles := make(map[string]string, len(reportPlatforms))
+			for _, platform := range reportPlatforms {
+				match, err := resolveOCIReportDirPlatform(platforms, &platform)
+				if err != nil {
+					return fmt.Errorf("report %s: %w", platform.ReportFile, err)
+				}
+				if !isSupportedPatchPlatform(&match.Platform) {
+					return fmt.Errorf("unsupported scan report platform %q in report %s", buildkit.FormatPlatform(match.Platform), platform.ReportFile)
+				}
+				key := buildkit.PlatformKey(match.Platform)
+				if _, exists := reportFiles[key]; exists {
+					return fmt.Errorf("multiple reports target OCI platform %s", buildkit.FormatPlatform(match.Platform))
+				}
+				reportFiles[key] = platform.ReportFile
+			}
+			for i := range platforms {
+				platforms[i].ReportFile = reportFiles[buildkit.PlatformKey(platforms[i].Platform)]
+				platforms[i].ShouldPreserve = platforms[i].ShouldPreserve || platforms[i].ReportFile == ""
+			}
 		}
 		if len(platforms) == 0 {
 			return fmt.Errorf("no patchable platforms found for image %s", image)
@@ -55,7 +101,16 @@ func patchMultiPlatformImage(
 
 		if len(opts.Platforms) > 0 {
 			// Filter platforms based on user specification and validate
-			patchPlatforms := filterPlatforms(discoveredPlatforms, opts.Platforms)
+			var patchPlatforms []types.PatchPlatform
+			if opts.OCISource != nil {
+				var err error
+				patchPlatforms, err = filterOCIPlatforms(discoveredPlatforms, opts.Platforms)
+				if err != nil {
+					return err
+				}
+			} else {
+				patchPlatforms = filterPlatforms(discoveredPlatforms, opts.Platforms)
+			}
 			if len(patchPlatforms) == 0 {
 				return fmt.Errorf("none of the specified platforms %v are available in the image", opts.Platforms)
 			}
@@ -82,14 +137,104 @@ func patchMultiPlatformImage(
 				platforms = append(platforms, platformCopy)
 			}
 		} else {
-			// Patch all available platforms since no specific platforms were requested
+			// Patch supported platforms, retaining any source preservation decisions.
 			for _, p := range discoveredPlatforms {
 				platformCopy := p
 				platformCopy.ReportFile = "" // No vulnerability report, just patch with latest packages
-				platformCopy.ShouldPreserve = false
 				platforms = append(platforms, platformCopy)
 			}
 			log.Infof("Patching all available platforms")
+		}
+	}
+
+	return patchPreparedMultiPlatformImage(ctx, opts, platforms)
+}
+
+// patchPreparedMultiPlatformImage patches and preserves the already classified
+// platforms. Keeping orchestration separate from discovery lets a single scan
+// report target one platform in an OCI layout without dropping its siblings.
+func patchPreparedMultiPlatformImage(
+	ctx context.Context,
+	opts *types.Options,
+	platforms []types.PatchPlatform,
+) error {
+	image := opts.Image
+	reportDir := opts.Report
+	ignoreError := opts.IgnoreError
+	log.Debugf("Handling platform specific errors with ignore-errors=%t", ignoreError)
+
+	if err := rejectPatchedOCITargets(ctx, opts.OCISource, platforms); err != nil {
+		return err
+	}
+	ociDirAtomic, err := checkOCIDir(opts)
+	if err != nil {
+		return err
+	}
+
+	// OCI layout input is read only from the layout, so it has no registry or
+	// daemon source to capture and records no patch origin.
+	var source *multiPlatformSource
+	sourceImages := make(map[string]string, len(platforms))
+	sourceDescriptors := make(map[string]*ispec.Descriptor, len(platforms))
+	var sourceAnnotations map[string]map[string]string
+	var capturedRoot digest.Digest
+	if opts.OCISource == nil {
+		var err error
+		source, err = captureMultiPlatformSource(ctx, image)
+		if err != nil {
+			return fmt.Errorf("capture source index metadata for %s: %w", image, err)
+		}
+		capturedRoot = source.Current.Descriptor.Digest
+
+		// Pin every selected platform before any platform can publish. A source
+		// selection failure cannot fall back to a later mutable-tag lookup.
+		for _, p := range platforms {
+			key := buildkit.PlatformKey(p.Platform)
+			ref, err := platformSourceReference(source.Current, &p.Platform)
+			if err != nil {
+				return fmt.Errorf("capture source platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
+			}
+			desc, err := sourcePlatformDescriptor(source.Current, &p.Platform)
+			if err != nil {
+				return fmt.Errorf("capture source descriptor %s: %w", buildkit.FormatPlatform(p.Platform), err)
+			}
+			sourceImages[key], sourceDescriptors[key] = ref, desc
+		}
+
+		// Capture annotations through the locally named index, or through the
+		// immutable remote child, before any platform can publish or move the tag.
+		sourceAnnotations, err = captureSelectedSourceAnnotations(ctx, image, source.local, platforms, sourceImages, sourceDescriptors)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Preserve report errors and no-update exits, while validating every child
+	// that can actually patch before starting any worker or exporter.
+	patchInputs := make(map[string]platformPatchInput, len(platforms))
+	for _, p := range platforms {
+		if p.ShouldPreserve {
+			continue
+		}
+		key := buildkit.PlatformKey(p.Platform)
+		patchOpts := *opts
+		patchOpts.Report = p.ReportFile
+		if reportDir == "" {
+			patchOpts.Report = ""
+		}
+		updates, reportErr := preparePatchUpdates(&patchOpts, &p, nil)
+		input := platformPatchInput{updates: updates, reportErr: reportErr}
+		if source != nil {
+			input.image = sourceImages[key]
+			input.locator = multiPlatformBaseImageLocator(image, source.Current, sourceImages[key])
+			input.digest = sourceDescriptors[key].Digest
+			input.annotations = sourceAnnotations[key]
+		}
+		patchInputs[key] = input
+	}
+	if source != nil {
+		if err := preflightPlatformOrigins(ctx, opts, platforms, patchInputs, capturedRoot); err != nil {
+			return err
 		}
 	}
 
@@ -136,6 +281,7 @@ func patchMultiPlatformImage(
 		// rebind
 		p := p //nolint
 		platformKey := buildkit.PlatformKey(p.Platform)
+		platformLabel := buildkit.FormatPlatform(p.Platform)
 		g.Go(func() error {
 			select {
 			case sem <- struct{}{}:
@@ -149,11 +295,11 @@ func patchMultiPlatformImage(
 				log.Debugf("Platform %s marked for preservation, preserving original in manifest", p.OS+"/"+p.Architecture)
 
 				// Parse the original image reference for the result
-				originalRef, err := reference.ParseNormalizedNamed(image)
+				originalRef, _, _, err := resolvePatchNames(opts)
 				if err != nil {
 					mu.Lock()
 					summaryMap[platformKey] = &types.MultiPlatformSummary{
-						Platform: platformKey,
+						Platform: platformLabel,
 						Status:   "Error",
 						Ref:      "",
 						Message:  fmt.Sprintf("failed to parse original image reference: %v", err),
@@ -165,13 +311,13 @@ func patchMultiPlatformImage(
 				}
 
 				// Handle Windows platform without push enabled
-				if !opts.Push && p.OS == "windows" {
+				if opts.OCISource == nil && !opts.Push && p.OS == "windows" {
 					mu.Lock()
 					defer mu.Unlock()
 					summaryMap[platformKey] = &types.MultiPlatformSummary{
-						Platform: platformKey,
+						Platform: platformLabel,
 						Status:   "Ignored",
-						Ref:      originalRef.String() + " (original reference)",
+						Ref:      sourceDisplayName(opts) + " (original reference)",
 						Message:  "Windows images are not patched and will be preserved as-is",
 					}
 					log.Warn("Cannot save Windows platform image without pushing to registry. Use --push flag to save Windows images to a registry.")
@@ -179,11 +325,22 @@ func patchMultiPlatformImage(
 				}
 
 				// Get the original platform descriptor from the manifest
-				originalDesc, err := getPlatformDescriptorFromManifest(image, &p)
+				var originalDesc *ispec.Descriptor
+				switch {
+				case opts.OCISource != nil:
+					originalDesc, err = opts.OCISource.PlatformDescriptor(gctx, &p.Platform)
+				case source != nil && source.Current != nil:
+					originalDesc, err = source.Current.PlatformDescriptor(&p.Platform)
+				default:
+					originalDesc, err = getPlatformDescriptorFromManifest(gctx, image, &p)
+				}
 				if err != nil {
+					if err := gctx.Err(); err != nil {
+						return err
+					}
 					mu.Lock()
 					summaryMap[platformKey] = &types.MultiPlatformSummary{
-						Platform: platformKey,
+						Platform: platformLabel,
 						Status:   "Error",
 						Ref:      "",
 						Message:  fmt.Sprintf("failed to get original descriptor for platform %s: %v", p.OS+"/"+p.Architecture, err),
@@ -199,21 +356,25 @@ func patchMultiPlatformImage(
 					OriginalRef: originalRef,
 					PatchedRef:  originalRef,
 					PatchedDesc: originalDesc,
+					OCISource:   opts.OCISource,
 				}
 
 				mu.Lock()
 				patchResults = append(patchResults, result)
 				var preserveReason string
-				if reportDir != "" && p.ReportFile == "" {
+				switch {
+				case !isSupportedPatchPlatform(&p.Platform):
+					preserveReason = "Unsupported patch platform"
+				case reportDir != "" && p.ReportFile == "":
 					preserveReason = "No scan report for platform"
-				} else {
+				default:
 					preserveReason = "Not in --platform list"
 				}
 				// Add summary entry for unpatched platform
 				summaryMap[platformKey] = &types.MultiPlatformSummary{
-					Platform: platformKey,
+					Platform: platformLabel,
 					Status:   "Not Patched",
-					Ref:      originalRef.String() + " (original reference)",
+					Ref:      sourceDisplayName(opts) + " (original reference)",
 					Message:  preserveReason,
 				}
 				mu.Unlock()
@@ -234,7 +395,13 @@ func patchMultiPlatformImage(
 			patchedAttempts++
 			mu.Unlock()
 
-			res, err := patchPlatformImage(gctx, patchOpts, p, true, sharedProgressCh)
+			input := patchInputs[platformKey]
+			var res *types.PatchResult
+			err := input.reportErr
+			if err == nil {
+				res, err = patchPlatformImage(gctx, patchOpts, p, true, sharedProgressCh, input.updates,
+					input.image, input.locator, input.annotations, capturedRoot)
+			}
 
 			// Track completion to know when to close shared channel
 			if completedCount.Add(1) == patchingPlatformCount {
@@ -244,13 +411,19 @@ func patchMultiPlatformImage(
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
+				if errors.Is(err, errOriginIntegrity) {
+					return fmt.Errorf("platform %s: %w", platformLabel, err)
+				}
 				if errors.Is(err, types.ErrNoUpdatesFound) {
+					if res != nil && source != nil {
+						res.PatchedDesc = sourceDescriptors[platformKey]
+					}
 					patchResults = append(patchResults, *res)
 					markPlatformPreserved(platforms, platformKey)
 					summaryMap[platformKey] = &types.MultiPlatformSummary{
-						Platform: platformKey,
+						Platform: platformLabel,
 						Status:   "Up-to-date",
-						Ref:      res.OriginalRef.String() + " (original)",
+						Ref:      sourceDisplayName(opts) + " (original)",
 						Message:  "Already up-to-date",
 					}
 					patchedSuccesses++ // Count up-to-date as success
@@ -260,9 +433,21 @@ func patchMultiPlatformImage(
 				status := "Error"
 				if ignoreError {
 					status = "Ignored"
+					if opts.OCISource != nil {
+						originalRef, _, _, resolveErr := resolvePatchNames(opts)
+						if resolveErr != nil {
+							return resolveErr
+						}
+						original, preserveErr := createOriginalImageResult(gctx, originalRef, &p, image, opts.OCISource)
+						if preserveErr != nil {
+							return fmt.Errorf("preserve failed platform %s: %w", platformLabel, preserveErr)
+						}
+						patchResults = append(patchResults, *original)
+						markPlatformPreserved(platforms, platformKey)
+					}
 				}
 				summaryMap[platformKey] = &types.MultiPlatformSummary{
-					Platform: platformKey,
+					Platform: platformLabel,
 					Status:   status,
 					Ref:      "",
 					Message:  err.Error(),
@@ -273,7 +458,7 @@ func patchMultiPlatformImage(
 			}
 			if res == nil {
 				summaryMap[platformKey] = &types.MultiPlatformSummary{
-					Platform: platformKey,
+					Platform: platformLabel,
 					Status:   "Error",
 					Ref:      "",
 					Message:  "patchSingleArchImage returned nil result",
@@ -287,7 +472,7 @@ func patchMultiPlatformImage(
 				vexByPlatform[platformKey] = res.VEX
 			}
 			summaryMap[platformKey] = &types.MultiPlatformSummary{
-				Platform: platformKey,
+				Platform: platformLabel,
 				Status:   "Patched",
 				Ref:      res.PatchedRef.String(),
 				Message:  "Successfully patched",
@@ -297,12 +482,10 @@ func patchMultiPlatformImage(
 		})
 	}
 
-	// Wait for all goroutines to complete (don't fail early on errors if ignoring errors)
-	if err := g.Wait(); err != nil && !ignoreError {
-		// g.Wait() will return the first non-nil error from any goroutine
-		// But since we're now returning nil from all goroutines, this should only
-		// happen if context is canceled
-		// Ensure the progress channel is closed on early exit
+	// Origin-integrity, context and OCI source-preservation failures abort
+	// remaining workers even with ignore-errors. Ordinary platform failures
+	// were recorded above.
+	if err := g.Wait(); err != nil {
 		closeProgressOnce.Do(func() { close(sharedProgressCh) })
 		_ = displayEg.Wait()
 		return err
@@ -343,13 +526,7 @@ func patchMultiPlatformImage(
 		return fmt.Errorf("all platform patches failed")
 	}
 
-	// resolve image ref
-	imageName, err := reference.ParseNormalizedNamed(image)
-	if err != nil {
-		return fmt.Errorf("failed to parse reference: %w", err)
-	}
-
-	resolvedImage, resolvedPatchedTag, err := common.ResolvePatchedImageName(imageName, opts.PatchedTag, opts.Suffix)
+	_, resolvedImage, resolvedPatchedTag, err := resolvePatchNames(opts)
 	if err != nil {
 		return err
 	}
@@ -364,14 +541,20 @@ func patchMultiPlatformImage(
 		return fmt.Errorf("failed to parse patched image name: %w", err)
 	}
 
+	var originalIndexAnnotations map[string]string
+	if source != nil && source.Current != nil && source.Current.Index != nil {
+		originalIndexAnnotations = source.Current.Index.Annotations
+	}
+	indexLineage := commonBaseIndexLineage(ctx, source, patchResults)
+
 	if opts.Push {
-		err = createMultiPlatformManifest(ctx, patchedImageName, patchResults, image)
+		err = createMultiPlatformManifest(ctx, patchedImageName, patchResults, originalIndexAnnotations, indexLineage)
 		if err != nil {
 			return fmt.Errorf("manifest list creation failed: %w", err)
 		}
 	}
 
-	if !opts.Push {
+	if !opts.Push && opts.OCISource == nil {
 		// Show push commands only for actually patched images (not preserved originals)
 		log.Debugf("Total patch results: %d", len(patchResults))
 		patchedOnlyResults := make([]types.PatchResult, 0)
@@ -429,30 +612,367 @@ func patchMultiPlatformImage(
 	if !anySuccesses && len(summaryMap) > 0 {
 		return types.ErrNoUpdatesFound
 	}
-	if err := writeMultiPlatformVEX(platforms, vexByPlatform, opts.Format, opts.Output); err != nil {
-		return err
+	// OCI layout input has no final manifest digests until the export below,
+	// so writeOCIVEX writes its document after the export instead.
+	if opts.OCISource == nil {
+		if err := writeMultiPlatformVEX(platforms, vexByPlatform, opts.Format, opts.Output); err != nil {
+			return err
+		}
 	}
 	// Create OCI layout if requested and not pushing to registry
 	if opts.OCIDir != "" && !opts.Push {
-		compression := opts.Compression
-		if compression == "" {
-			compression = DefaultLocalExportCompression
+		exportOpts, err := ociExportOptions(ctx, opts, patchedImageName.String())
+		if err != nil {
+			return err
 		}
-		if err := buildkit.CreateOCILayoutFromResultsWithOptions(
+		if source != nil {
+			exportOpts.IndexAnnotations = multiPlatformIndexAnnotations(patchedImageName, originalIndexAnnotations, indexLineage, time.Now().UTC())
+			exportOpts.PreservedSourceRef, err = immutableCurrentIndexReference(source)
+			if err != nil {
+				return fmt.Errorf("failed to identify immutable source for preserved platforms: %w", err)
+			}
+			// Export re-solves states that read their inputs by digest. Keep
+			// the policy decision for the requested image applicable to them,
+			// as each platform's patch solve did.
+			exportOpts.SourcePolicy, err = authorizePinnedInput(ctx, exportOpts.SourcePolicy, image, slices.Collect(maps.Values(sourceImages))...)
+			if err != nil {
+				return err
+			}
+		}
+		if opts.OCISource == nil {
+			exportOpts.Atomic = ociDirAtomic && !pathExists(opts.OCIDir)
+		}
+		if err := buildkit.CreateOCILayoutFromResultsWithContext(ctx,
 			opts.OCIDir,
 			patchResults,
 			platforms,
-			buildkit.OCILayoutExportOptions{
-				Compression:      compression,
-				ForceCompression: opts.ForceCompression,
-			},
+			exportOpts,
 		); err != nil {
 			log.Warnf("Failed to create OCI layout: %v", err)
 			return fmt.Errorf("failed to create OCI layout: %w", err)
 		}
 	}
 
+	if opts.OCIDir != "" && opts.OCISource != nil {
+		return writeOCIVEX(ctx, opts, resultsInPlatformOrder(platforms, patchResults), patchedImageName.String())
+	}
 	return nil
+}
+
+// checkOCIDir runs before any platform is patched. For the --oci-dir export
+// of a named image, it rejects a path that is not a directory of its own, such
+// as "." or a parent of the current directory, and decides whether the export
+// can be staged beside --oci-dir and published with a no-replace rename, so
+// that a failed, timed out or canceled export never leaves a partial layout
+// there. Otherwise, for example for an existing directory, a mount point, or a
+// filesystem without that rename, the export writes into --oci-dir next to
+// what it holds and removes what it added if it fails. Layout input is always
+// published atomically and is not checked here.
+func checkOCIDir(opts *types.Options) (bool, error) {
+	if opts.OCIDir == "" || opts.Push || opts.OCISource != nil {
+		return false, nil
+	}
+	if err := ocilayout.ValidateOutputDirectory(opts.OCIDir); err != nil {
+		return false, err
+	}
+	staged, reason := buildkit.CanPublishOCILayoutAtomically(opts.OCIDir)
+	if staged {
+		log.Debugf("The OCI layout will be staged beside %s and published once complete", opts.OCIDir)
+	} else {
+		log.Debugf("The OCI layout will be written into %s in place: %v", opts.OCIDir, reason)
+	}
+	return staged, nil
+}
+
+// pathExists reports whether anything exists at path. The --oci-dir export
+// writes in place if something, such as a VEX document, a working folder or
+// TMPDIR inside it, or another bulk job, created --oci-dir after
+// checkOCIDir checked it.
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return !os.IsNotExist(err)
+}
+
+// resolveOCIReportDirPlatform matches a report in a report directory to a
+// layout platform. As with a single report, a report without platform
+// metadata applies only when the layout has exactly one platform.
+func resolveOCIReportDirPlatform(discovered []types.PatchPlatform, report *types.PatchPlatform) (types.PatchPlatform, error) {
+	if strings.TrimSpace(report.Architecture) == "" {
+		if len(discovered) != 1 {
+			return types.PatchPlatform{}, fmt.Errorf("scan report has no platform metadata; it can only target an OCI image with one platform, not %d", len(discovered))
+		}
+		return discovered[0], nil
+	}
+	return resolveOCIPlatform(discovered, &report.Platform)
+}
+
+func platformsForSingleReport(
+	discovered []types.PatchPlatform,
+	target *types.PatchPlatform,
+	reportFile string,
+) ([]types.PatchPlatform, error) {
+	resolved, err := resolveOCIPlatform(discovered, &target.Platform)
+	if err != nil {
+		return nil, err
+	}
+	if !isSupportedPatchPlatform(&resolved.Platform) {
+		return nil, fmt.Errorf("unsupported scan report platform %q", buildkit.FormatPlatform(resolved.Platform))
+	}
+	targetKey := buildkit.PlatformKey(resolved.Platform)
+	available := make([]string, 0, len(discovered))
+	platforms := make([]types.PatchPlatform, 0, len(discovered))
+	matched := false
+	for _, platform := range discovered {
+		platformCopy := platform
+		key := buildkit.PlatformKey(platform.Platform)
+		available = append(available, buildkit.FormatPlatform(platform.Platform))
+		if key == targetKey {
+			platformCopy.ReportFile = reportFile
+			platformCopy.ShouldPreserve = false
+			matched = true
+		} else {
+			platformCopy.ReportFile = ""
+			platformCopy.ShouldPreserve = true
+		}
+		platforms = append(platforms, platformCopy)
+	}
+	if !matched {
+		return nil, fmt.Errorf(
+			"report target platform %s is not available in the selected OCI image; available platforms: %s",
+			buildkit.FormatPlatform(resolved.Platform),
+			strings.Join(available, ", "),
+		)
+	}
+	return platforms, nil
+}
+
+// captureSelectedSourceAnnotations captures each patching platform's source
+// annotations. A locally named index is read once for all of them through the
+// operation's shared local source.
+func captureSelectedSourceAnnotations(
+	ctx context.Context, image string, local localSource, platforms []types.PatchPlatform,
+	sourceImages map[string]string, sourceDescriptors map[string]*ispec.Descriptor,
+) (map[string]map[string]string, error) {
+	readLocal := localManifestAnnotations
+	if local != nil {
+		readLocal = local.ManifestAnnotations
+	}
+	sourceAnnotations := make(map[string]map[string]string, len(platforms))
+	for _, p := range platforms {
+		if p.ShouldPreserve {
+			continue
+		}
+		key := buildkit.PlatformKey(p.Platform)
+		annotations, err := captureSourceAnnotationsWith(ctx, image, sourceImages[key], sourceDescriptors[key], &p.Platform, readLocal)
+		if err != nil {
+			return nil, fmt.Errorf("capture source annotations for platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
+		}
+		sourceAnnotations[key] = annotations
+	}
+	return sourceAnnotations, nil
+}
+
+// multiPlatformBaseImageLocator returns the BaseImage label for a patched child.
+// Copa has always named the child of a locally inspected index by digest there,
+// because BuildKit may not resolve a local tag for every platform. Other
+// sources keep the supplied locator.
+func multiPlatformBaseImageLocator(image string, current *buildkit.ImageSource, child string) string {
+	if current != nil && !current.Registry {
+		return child
+	}
+	named, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return image
+	}
+	return named.String()
+}
+
+type multiPlatformSource struct {
+	Current      *buildkit.ImageSource
+	Base         *buildkit.ImageSource
+	IndexLineage *types.SourceLineage
+	// local and baseLocal read each locally named source's archive at most
+	// once for the operation, bound to its captured root digest.
+	local, baseLocal localSource
+}
+
+func captureMultiPlatformSource(ctx context.Context, image string) (*multiPlatformSource, error) {
+	current, err := resolveImageSource(ctx, image)
+	if err != nil {
+		return nil, err
+	}
+	if current.Index == nil {
+		// Report directories also support ordinary single-manifest images.
+		// They have per-image origin metadata, but no original index claim.
+		return &multiPlatformSource{Current: current, local: newLocalSource(current.Name, current.Descriptor.Digest)}, nil
+	}
+	return captureIndexSource(ctx, current)
+}
+
+// captureIndexSource also validates index origins when a one-child index is
+// dispatched through the single-platform patch path.
+func captureIndexSource(ctx context.Context, current *buildkit.ImageSource) (*multiPlatformSource, error) {
+	return captureIndexSourceWithAccess(ctx, current, sourceAccess{resolve: resolveImageSource, readMetadata: readIndexChildMetadata})
+}
+
+func captureIndexSourceWithAccess(ctx context.Context, current *buildkit.ImageSource, access sourceAccess) (*multiPlatformSource, error) {
+	if current.Index == nil {
+		return nil, fmt.Errorf("source %s is not an image index", current.Name)
+	}
+
+	source := &multiPlatformSource{Current: current, local: newLocalSource(current.Name, current.Descriptor.Digest)}
+	annotations := current.Index.Annotations
+	_, hasKind := annotations[types.AnnotationPatchOriginKind]
+	_, hasName := annotations[types.AnnotationPatchOriginName]
+	_, hasDigest := annotations[types.AnnotationPatchOriginDigest]
+	if !hasKind && !hasName && !hasDigest {
+		// Legacy and deliberately omitted common origins are not recovery claims.
+		// An unmarked index is only a candidate original; final aggregation
+		// must verify unchanged children before publishing a common origin.
+		if _, repatch := annotations[copaAnnotationKeyPrefix+".patched"]; !repatch {
+			source.Base, source.baseLocal = current, source.local
+			source.IndexLineage = &types.SourceLineage{Kind: types.PatchOriginImage, Name: current.Name, Digest: current.Descriptor.Digest}
+		}
+		return source, nil
+	}
+
+	recorded := sourceLineageFromAnnotations(annotations)
+	if !recorded.Valid() {
+		return nil, fmt.Errorf("%w: invalid origin metadata", errRecordedIndexOrigin)
+	}
+	pinned, err := immutableLineageReference(recorded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errRecordedIndexOrigin, err)
+	}
+	base, err := access.resolve(ctx, pinned)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve %s: %w", errRecordedIndexOrigin, pinned, &indexLookupError{error: err, source: current})
+	}
+	if base == nil || base.Index == nil || base.Descriptor.Digest != recorded.Digest {
+		return nil, fmt.Errorf("%w: %s did not resolve to the recorded index", errRecordedIndexOrigin, pinned)
+	}
+	source.Base, source.baseLocal = base, newLocalSource(base.Name, base.Descriptor.Digest)
+	source.IndexLineage = recorded
+	if err := validateRecordedIndexChildrenWithReader(ctx, source, access.readMetadata); err != nil {
+		var lookup *indexLookupError
+		if errors.As(err, &lookup) {
+			err = &indexLookupError{error: err, source: current}
+		}
+		return nil, fmt.Errorf("%w: %w", errRecordedIndexOrigin, err)
+	}
+	return source, nil
+}
+
+func sourceLineageFromAnnotations(annotations map[string]string) *types.SourceLineage {
+	return types.SourceLineageFromAnnotations(annotations)
+}
+
+func immutableLineageReference(lineage *types.SourceLineage) (string, error) {
+	if !lineage.Valid() || lineage.Kind != types.PatchOriginImage {
+		return "", errors.New("source lineage is incomplete")
+	}
+	name, err := reference.ParseNormalizedNamed(lineage.Name)
+	if err != nil {
+		return "", err
+	}
+	pinned, err := reference.WithDigest(reference.TrimNamed(name), lineage.Digest)
+	if err != nil {
+		return "", err
+	}
+	return pinned.String(), nil
+}
+
+func immutableCurrentIndexReference(source *multiPlatformSource) (reference.Canonical, error) {
+	if source == nil || source.Current == nil {
+		return nil, nil
+	}
+	if err := source.Current.Descriptor.Digest.Validate(); err != nil {
+		return nil, fmt.Errorf("current index digest is invalid: %w", err)
+	}
+	name, err := reference.ParseNormalizedNamed(source.Current.Name)
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := reference.WithDigest(reference.TrimNamed(name), source.Current.Descriptor.Digest)
+	if err != nil {
+		return nil, err
+	}
+	return pinned, nil
+}
+
+func sourcePlatformDescriptor(source *buildkit.ImageSource, platform *ispec.Platform) (*ispec.Descriptor, error) {
+	if source == nil || platform == nil {
+		return nil, errors.New("source and platform are required")
+	}
+	if source.Index != nil {
+		return source.PlatformDescriptor(platform)
+	}
+	descriptor := source.Descriptor
+	descriptor.Platform = platform
+	return &descriptor, nil
+}
+
+func platformSourceReference(source *buildkit.ImageSource, platform *ispec.Platform) (string, error) {
+	if source == nil {
+		return "", errors.New("source is nil")
+	}
+	descriptor, err := sourcePlatformDescriptor(source, platform)
+	if err != nil {
+		return "", err
+	}
+	name, err := reference.ParseNormalizedNamed(source.Name)
+	if err != nil {
+		return "", err
+	}
+	pinned, err := reference.WithDigest(reference.TrimNamed(name), descriptor.Digest)
+	if err != nil {
+		return "", err
+	}
+	return pinned.String(), nil
+}
+
+func commonBaseIndexLineage(ctx context.Context, source *multiPlatformSource, items []types.PatchResult) *types.SourceLineage {
+	if source == nil || source.Base == nil || !source.IndexLineage.Valid() || len(items) == 0 {
+		log.Debug("Omitting index source lineage: source index identity is incomplete")
+		return nil
+	}
+	for i := range items {
+		item := &items[i]
+		if item.PatchedDesc == nil || item.PatchedDesc.Platform == nil {
+			log.Debug("Omitting index source lineage: result descriptor platform is unavailable")
+			return nil
+		}
+		expected, err := source.Base.PlatformDescriptor(item.PatchedDesc.Platform)
+		if err != nil {
+			log.Debugf("Omitting index source lineage: source descriptor for platform %s is unavailable: %v", buildkit.FormatPlatform(*item.PatchedDesc.Platform), err)
+			return nil
+		}
+
+		patched := item.PatchedState != nil || (item.PatchedRef != nil && item.OriginalRef != nil && item.PatchedRef.String() != item.OriginalRef.String())
+		if patched {
+			lineage := sourceLineageFromAnnotations(item.PatchedDesc.Annotations)
+			if !lineage.Valid() || lineage.Kind != source.IndexLineage.Kind ||
+				!sameOriginRepository(lineage.Name, source.IndexLineage.Name) ||
+				(lineage.Digest != expected.Digest && lineage.Digest != source.IndexLineage.Digest) {
+				log.Debugf("Omitting index source lineage: patched platform %s does not map to source descriptor %s", buildkit.FormatPlatform(*item.PatchedDesc.Platform), expected.Digest)
+				return nil
+			}
+			continue
+		}
+		if item.PatchedDesc.Digest == expected.Digest {
+			if !unpatchedIndexChild(ctx, source.baseLocal, source.Base, expected) {
+				log.Debugf("Omitting index source lineage: unchanged platform %s has unverified original ancestry", buildkit.FormatPlatform(*item.PatchedDesc.Platform))
+				return nil
+			}
+			continue
+		}
+		// Preserved descriptor annotations are unverified ancestry assertions.
+		// Only unchanged original bytes establish this child's common origin.
+		log.Debugf("Omitting index source lineage: preserved platform %s differs from original descriptor %s", buildkit.FormatPlatform(*item.PatchedDesc.Platform), expected.Digest)
+		return nil
+	}
+	lineage := *source.IndexLineage
+	return &lineage
 }
 
 // platformBuildOptions copies opts for one platform build in a multi-platform run.
@@ -521,10 +1041,8 @@ func buildPatchingPlan(opts *types.Options, platforms []types.PatchPlatform) tui
 
 	// Use the same resolution logic as the actual patching to get accurate name
 	patchedName := opts.Image + "-patched" // fallback
-	if ref, err := reference.ParseNormalizedNamed(opts.Image); err == nil {
-		if imageName, tag, err := common.ResolvePatchedImageName(ref, opts.PatchedTag, opts.Suffix); err == nil {
-			patchedName = fmt.Sprintf("%s:%s", imageName, tag)
-		}
+	if _, imageName, tag, err := resolvePatchNames(opts); err == nil {
+		patchedName = fmt.Sprintf("%s:%s", imageName, tag)
 	}
 
 	return tui.PatchingPlan{
@@ -532,4 +1050,13 @@ func buildPatchingPlan(opts *types.Options, platforms []types.PatchPlatform) tui
 		PatchedImageName:   patchedName,
 		PreservedPlatforms: preservedPlatforms,
 	}
+}
+
+func sameOriginRepository(left, right string) bool {
+	a, err := reference.ParseNormalizedNamed(left)
+	if err != nil {
+		return false
+	}
+	b, err := reference.ParseNormalizedNamed(right)
+	return err == nil && a.Name() == b.Name()
 }

@@ -2,6 +2,7 @@ package langmgr
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/moby/buildkit/client/llb"
@@ -347,6 +348,25 @@ func TestGetNpmTarballURL(t *testing.T) {
 	}
 }
 
+func TestNodeDownloadScript(t *testing.T) {
+	script := nodeDownloadScript("https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz", "/tmp/lodash-4.17.21.tgz")
+
+	// Node.js only honors HTTP_PROXY/HTTPS_PROXY/NO_PROXY when NODE_USE_ENV_PROXY=1.
+	assert.True(t, strings.HasPrefix(script, `NODE_USE_ENV_PROXY=1 node -e "`), script)
+	assert.Contains(t, script, `dl('\''https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz'\'')`)
+	assert.Contains(t, script, `f.createWriteStream('\''/tmp/lodash-4.17.21.tgz'\'')`)
+}
+
+func TestParseDownloadFailures(t *testing.T) {
+	data := []byte("WARN: failed to download lodash@4.17.21, skipping\n" +
+		"INFO: Replacing @babel/core in node_modules/@babel/core with version 7.26.0\n" +
+		"WARN: failed to download @babel/core@7.26.0, skipping\n" +
+		"WARN: failed to download lodash@4.17.21, skipping\n")
+	assert.Equal(t, []string{"lodash", "@babel/core"}, parseDownloadFailures(data))
+	assert.Empty(t, parseDownloadFailures(nil))
+	assert.Empty(t, parseDownloadFailures([]byte("nothing here\n")))
+}
+
 func TestShellQuote(t *testing.T) {
 	tests := []struct {
 		name string
@@ -370,4 +390,102 @@ func TestShellQuote(t *testing.T) {
 			assert.Equal(t, tt.want, shellQuote(tt.in))
 		})
 	}
+}
+
+func TestUnplacedAppUpdates(t *testing.T) {
+	tests := []struct {
+		name    string
+		updates unversioned.LangUpdatePackages
+		want    []string
+	}{
+		{
+			name:    "no updates",
+			updates: nil,
+			want:    nil,
+		},
+		{
+			name: "pkgPath inside an application",
+			updates: unversioned.LangUpdatePackages{
+				{Name: "lodash", PkgPath: "app/node_modules/lodash/package.json"},
+			},
+			want: nil,
+		},
+		{
+			name: "no pkgPath",
+			updates: unversioned.LangUpdatePackages{
+				{Name: "lodash"},
+			},
+			want: []string{"lodash"},
+		},
+		{
+			name: "unusable pkgPath",
+			updates: unversioned.LangUpdatePackages{
+				{Name: "lodash", PkgPath: "app/package-lock.json"},
+			},
+			want: []string{"lodash"},
+		},
+		{
+			name: "nested node_modules is out of scope",
+			updates: unversioned.LangUpdatePackages{
+				{Name: "a", PkgPath: "app/node_modules/b/node_modules/a/package.json"},
+			},
+			want: nil,
+		},
+		{
+			name: "mixed, names are deduplicated",
+			updates: unversioned.LangUpdatePackages{
+				{Name: "lodash", PkgPath: "app/node_modules/lodash/package.json"},
+				{Name: "minimist"},
+				{Name: "minimist", PkgPath: ""},
+			},
+			want: []string{"minimist"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := newNpmReport()
+			report.appDependencies(tt.updates)
+			names, err := report.unpatchedApps(false)
+			assert.Equal(t, tt.want, names)
+			if len(tt.want) > 0 {
+				assert.ErrorContains(t, err, "no usable pkgPath")
+			} else {
+				assert.NoError(t, err)
+			}
+			names, err = report.unpatchedApps(true)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, names)
+		})
+	}
+}
+
+func TestNodeAppRootManifest(t *testing.T) {
+	for _, root := range []string{"var/lib/ghost/versions/6.60.0/package.json", "/app/package.json", "package.json"} {
+		t.Run(root, func(t *testing.T) {
+			report := newNpmReport()
+			updates := unversioned.LangUpdatePackages{
+				{Name: "ghost", PkgPath: root},
+				{Name: "lodash", PkgPath: "app/node_modules/lodash/package.json"},
+			}
+			assert.Equal(t, updates[1:], report.appDependencies(updates))
+			names, err := report.unpatchedApps(false)
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"ghost"}, names)
+		})
+	}
+}
+
+func TestNodeAppRootWithMissingPath(t *testing.T) {
+	report := newNpmReport()
+	deps := report.appDependencies(unversioned.LangUpdatePackages{
+		{Name: "ghost", PkgPath: "app/package.json"},
+		{Name: "lodash"},
+	})
+	assert.Empty(t, deps)
+	names, err := report.unpatchedApps(false)
+	assert.ErrorContains(t, err, "no usable pkgPath")
+	assert.ElementsMatch(t, []string{"ghost", "lodash"}, names)
+	names, err = report.unpatchedApps(true)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []string{"ghost", "lodash"}, names)
 }

@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,13 +22,13 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			name:                  "FAIL: No flags provided",
 			args:                  []string{},
 			expectValidationError: true,
-			expectedErrorContains: "one of --image, --config, or --chart must be provided",
+			expectedErrorContains: "one of --image, --input-oci-layout, --config, or --chart must be provided",
 		},
 		{
 			name:                  "FAIL: Conflicting flags (--config and --image)",
 			args:                  []string{"--config", "config.yaml", "--image", "alpine"},
 			expectValidationError: true,
-			expectedErrorContains: "--image, --config, and --chart are mutually exclusive",
+			expectedErrorContains: "--image/--input-oci-layout, --config, and --chart are mutually exclusive",
 		},
 		{
 			name:                  "FAIL: Conflicting flags (--config and --chisel-release)",
@@ -48,6 +50,30 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			name:                  "PASS: Bulk mode validation",
 			args:                  []string{"--config", "config.yaml"},
 			expectValidationError: false, // This combination of flags is valid.
+		},
+		{
+			name:                  "FAIL: OCI input requires image mode",
+			args:                  []string{"--config", "config.yaml", "--input-oci-layout", "./input", "--oci-dir", "./output"},
+			expectValidationError: true,
+			expectedErrorContains: "--image/--input-oci-layout, --config, and --chart are mutually exclusive",
+		},
+		{
+			name:                  "FAIL: OCI input requires OCI output",
+			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input"},
+			expectValidationError: true,
+			expectedErrorContains: "--input-oci-layout requires --oci-dir",
+		},
+		{
+			name:                  "FAIL: OCI input rejects push",
+			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input", "--oci-dir", "./output", "--push"},
+			expectValidationError: true,
+			expectedErrorContains: "--input-oci-layout cannot be used with --push",
+		},
+		{
+			name:                  "FAIL: OCI input rejects daemon loader",
+			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input", "--oci-dir", "./output", "--loader", "docker"},
+			expectValidationError: true,
+			expectedErrorContains: "--input-oci-layout cannot be used with --loader",
 		},
 	}
 
@@ -76,6 +102,14 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewPatchCmdOCILayoutFlags(t *testing.T) {
+	cmd := NewPatchCmd()
+	input := cmd.Flags().Lookup("input-oci-layout")
+	require.NotNil(t, input)
+	assert.Contains(t, input.Usage, "requires --oci-dir")
+	require.NotNil(t, cmd.Flags().Lookup("oci-dir"))
 }
 
 func TestNewPatchCmdChiselReleaseFlag(t *testing.T) {
@@ -124,6 +158,45 @@ func TestChartModeValidatesRequiredFlags(t *testing.T) {
 			cmd := NewPatchCmd()
 			cmd.SetArgs(tt.args)
 			assert.ErrorContains(t, cmd.Execute(), tt.want)
+		})
+	}
+}
+
+func TestOCIInputEntersImageModeWithoutImageFlag(t *testing.T) {
+	cmd := NewPatchCmd()
+	cmd.SetArgs([]string{"--input-oci-layout", t.TempDir(), "--oci-dir", t.TempDir() + "/output", "--tag", "example.invalid/output:patched"})
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "read oci-layout", "must reach local layout validation without requiring --image")
+}
+
+// TestNewPatchCmdLibraryPatchLevel checks that the level reaches the options only when the flag is set,
+// so plugin reports keep their own fixed versions by default.
+func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	originalPatchImage := patchImage
+	t.Cleanup(func() { patchImage = originalPatchImage })
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "flag unset", args: []string{"--pkg-types", "os,library"}, want: ""},
+		{name: "explicit patch", args: []string{"--pkg-types", "os,library", "--library-patch-level", "patch"}, want: "patch"},
+		{name: "explicit minor", args: []string{"--pkg-types", "os,library", "--library-patch-level", "minor"}, want: "minor"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got *types.Options
+			patchImage = func(_ context.Context, opts *types.Options) error {
+				got = opts
+				return nil
+			}
+			cmd := NewPatchCmd()
+			cmd.SetArgs(append([]string{"--image", "alpine:latest"}, tt.args...))
+			require.NoError(t, cmd.Execute())
+			require.NotNil(t, got)
+			assert.Equal(t, tt.want, got.LibraryPatchLevel)
 		})
 	}
 }

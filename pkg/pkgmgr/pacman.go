@@ -62,13 +62,21 @@ func validatePacmanPackageVersions(updates unversioned.UpdatePackages, cmp Versi
 
 	for _, update := range updates {
 		if lineIndex >= len(lines) {
-			log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", update.Name)
+			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
+				log.Error(err)
+				errorPkgs = append(errorPkgs, update.Name)
+				allErrors = append(allErrors, err)
+			}
 			continue
 		}
 		line := lines[lineIndex]
 		nameLen := len(update.Name)
 		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != ' ' {
-			log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", update.Name)
+			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
+				log.Error(err)
+				errorPkgs = append(errorPkgs, update.Name)
+				allErrors = append(allErrors, err)
+			}
 			continue
 		}
 
@@ -163,7 +171,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		// 2. Explicitly construct the command args (safer than Shlex for complex scripts)
 		// We use /bin/sh because it is the universal shell path (even on Arch)
 		stateWithCheck := pacmanUpdated.Run(
-			llb.Args([]string{"/bin/sh", "-c", shellScript}),
+			llb.Args([]string{shellPath, "-c", shellScript}),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 

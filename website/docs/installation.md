@@ -15,7 +15,7 @@ You can download the latest and previous versions of `copa` from the [GitHub rel
 ## Development Setup
 
 ### Prerequisites
-- [Go](https://go.dev/doc/install)
+- [Go](https://go.dev/doc/install) (the version in the `go` directive of [go.mod](https://github.com/project-copacetic/copacetic/blob/main/go.mod))
 - [Docker](https://docs.docker.com/engine/install/)
 - [Trivy](https://trivy.dev/docs/latest/getting-started/installation/) (optional as a scanner)
 
