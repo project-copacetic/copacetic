@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -28,6 +27,10 @@ const (
 	unpackPath       = "/" + copaPrefix + "unpacked"
 	resultManifest   = "results.manifest"
 	imageCachePrefix = "ghcr.io/project-copacetic/copacetic"
+
+	// Shells used to run package manager and Chisel scripts in tooling images.
+	shellPath = "/bin/sh"
+	bashName  = "bash"
 
 	ChiselReleaseAnnotation        = "sh.copa.chisel.release"
 	ChiselVersionAnnotation        = "sh.copa.chisel.version"
@@ -102,7 +105,8 @@ func GetPackageManagerWithOptions(osType string, osVersion string, config *build
 			osType:        canonicalOSType,
 			chiselRelease: managerOptions.ChiselRelease,
 		}, nil
-	case utils.OSTypeCBLMariner, utils.OSTypeAzureLinux, utils.OSTypeCentOS, utils.OSTypeOracle, utils.OSTypeRedHat, utils.OSTypeRocky, utils.OSTypeAmazon, utils.OSTypeAlma, utils.OSTypeAlmaLinux:
+	case utils.OSTypeCBLMariner, utils.OSTypeAzureLinux, utils.OSTypeCentOS, utils.OSTypeOracle, utils.OSTypeRedHat,
+		utils.OSTypeRocky, utils.OSTypeFedora, utils.OSTypeAmazon, utils.OSTypeAlma, utils.OSTypeAlmaLinux:
 		return &rpmManager{
 			config:        config,
 			workingFolder: workingFolder,
@@ -130,7 +134,27 @@ func GetPackageManagerWithOptions(osType string, osVersion string, config *build
 
 // validOSPackageNamePattern matches valid OS package names across dpkg, rpm, apk, and pacman.
 // Allows alphanumeric characters plus . + - : ~ _ (common in Debian epochs, RPM release tags, etc.).
-var validOSPackageNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+\-:~_]*$`)
+const validOSPackageNamePattern = `^[a-zA-Z0-9][a-zA-Z0-9.+\-:~_]*$`
+
+func isValidOSPackageName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		if i > 0 {
+			switch c {
+			case '.', '+', '-', ':', '~', '_':
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
 
 // ValidateOSPackageNames validates that all package names in the update list are safe
 // for interpolation into shell commands. Returns an error if any name is invalid.
@@ -142,14 +166,24 @@ func ValidateOSPackageNames(updates unversioned.UpdatePackages) error {
 		if len(u.Name) > 256 {
 			return fmt.Errorf("package name too long (max 256 characters): %s", u.Name)
 		}
-		if !validOSPackageNamePattern.MatchString(u.Name) {
-			return fmt.Errorf("invalid OS package name %q: must match %s", u.Name, validOSPackageNamePattern.String())
-		}
-		if strings.ContainsAny(u.Name, ";&|`$(){}[]<>\"'\\") {
-			return fmt.Errorf("OS package name contains unsafe shell characters: %s", u.Name)
+		if !isValidOSPackageName(u.Name) {
+			return fmt.Errorf("invalid OS package name %q: must match %s", u.Name, validOSPackageNamePattern)
 		}
 	}
 	return nil
+}
+
+func splitManifestLines(b []byte) []string {
+	if len(b) == 0 {
+		return nil
+	}
+	s := string(b)
+	s = strings.TrimSuffix(s, "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	return lines
 }
 
 type VersionComparer struct {
@@ -164,7 +198,7 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 		return unversioned.UpdatePackages{}, nil
 	}
 
-	dict := make(map[string]string)
+	dict := make(map[string]string, len(updates))
 	var allErrors *multierror.Error
 	for _, u := range updates {
 		if cmp.IsValid(u.FixedVersion) {
@@ -185,7 +219,7 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 		return nil, allErrors.ErrorOrNil()
 	}
 
-	out := unversioned.UpdatePackages{}
+	out := make(unversioned.UpdatePackages, 0, len(dict))
 	for k, v := range dict {
 		out = append(out, unversioned.UpdatePackage{Name: k, FixedVersion: v})
 	}
@@ -312,4 +346,24 @@ func isMarkerMissingErr(err *buildkit.ReadFileErr, markerPath string) bool {
 	markerBase := strings.ToLower(filepath.Base(markerPath))
 
 	return strings.Contains(errString, markerPath) || strings.Contains(errString, markerBase)
+}
+
+// absentPackageError classifies a requested update that is missing from the post-patch
+// results manifest. Two absences are legitimate: a package the scanner never saw
+// installed may simply have been removed during the upgrade, and a package already at or
+// above the requested version needs no new archive, so the upgrade leaves it untouched.
+// Any other absence means copa was asked to patch an installed package and cannot show
+// that it did, which must not be reported as a successful update.
+func absentPackageError(name, installedVersion, fixedVersion string, cmp VersionComparer) error {
+	if installedVersion == "" {
+		log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", name)
+		return nil
+	}
+
+	if cmp.IsValid(installedVersion) && !cmp.LessThan(installedVersion, fixedVersion) {
+		log.Infof("Validated unchanged package %s version %s meets requested version %s", name, installedVersion, fixedVersion)
+		return nil
+	}
+
+	return fmt.Errorf("installed package %s was not present in the patch result", name)
 }

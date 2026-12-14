@@ -85,9 +85,14 @@ instead.
 
 Azure Linux based images will use `ghcr.io/project-copacetic/copacetic/azurelinux/base/core` with the same version as the image being patched.
 
-#### CBL-Mariner (Azure Linux 1 and 2), CentOS, Oracle Linux, Rocky Linux, Alma Linux, and Amazon Linux
+#### CBL-Mariner (Azure Linux 1 and 2), CentOS, Oracle Linux, Rocky Linux, Alma Linux, Fedora, and Amazon Linux
 
 These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0`
+
+Fedora images without package-management tools use `fedora:<version>` for the
+chroot update operation. Copa reads repository definitions from the target
+image, including Fedora 45's `/usr/share/dnf5/repos.d`, rather than the tooling
+image's repositories.
 
 #### SUSE (SLES and BCI)
 These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/bci/bci-base` with the same version as the image being patched. In case the mirrored image version isn't available, it will fallback to the upstream image `registry.suse.com/bci/bci-base`.
@@ -101,6 +106,10 @@ These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/opensuse/t
 ### APK (Alpine)
 
 APK-based images never use a tooling image, as Copa does not patch distroless alpine images.
+
+### Pacman (Arch Linux)
+
+Pacman-based images never use a tooling image either. Copa runs the image's own `/usr/bin/pacman` directly in the image layer (`-Sy` to sync the database, then `-S --noconfirm` for the selected updates), so the patches are applied by the same package manager the image ships.
 
 ### Python
 
@@ -164,6 +173,8 @@ export EXPERIMENTAL_BUILDKIT_SOURCE_POLICY=source-policy.json
 ```
 
 > The tooling image for Debian-based images can be `ghcr.io/project-copacetic/copacetic/debian:11-slim` or `ghcr.io/project-copacetic/copacetic/debian:12-slim` depending on the target image version. RPM-based repos use `ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0`. For more details, see [How does Copa determine what tooling image to use?](#how-does-copa-determine-what-tooling-image-to-use).
+
+Input-image `CONVERT` rules are applied before Copa captures the source digest. The policy-selected image is used for patching and recorded as the recovery locator and patch origin; the requested output repository and tag are unchanged. This also keeps exact tag selectors effective after Copa pins the input by digest. A policy that sets attributes on the patch input, such as `image.resolvemode`, is rejected with an error.
 
 For more information on source policies, see [Buildkit Source Policies](https://docs.docker.com/build/building/env-vars/#experimental_buildkit_source_policy).
 

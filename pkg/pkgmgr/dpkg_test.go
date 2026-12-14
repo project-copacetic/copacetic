@@ -3625,3 +3625,20 @@ func writeDPKGTestFile(t *testing.T, path string, contents []byte, mode os.FileM
 	assert.NoError(t, os.WriteFile(path, contents, 0o600))
 	assert.NoError(t, os.Chmod(path, mode))
 }
+
+func TestTargetedDPKGWithChiselManifest(t *testing.T) {
+	probe := dpkgProbeResult{hasManifest: true, hasStatus: true, missingTools: []string{"apt-get"}}
+	mode, err := classifyDPKGForPatch(probe, true)
+	require.NoError(t, err)
+	require.Equal(t, dpkgInstallationModeExternalFullStatus, mode)
+	mode, err = classifyDPKGForPatch(probe, false)
+	require.NoError(t, err)
+	require.Equal(t, dpkgInstallationModeNativeChisel, mode)
+	probe.hasAdministrativeState = true
+	_, err = classifyDPKGForPatch(probe, true)
+	require.ErrorContains(t, err, "administrative state")
+	probe.hasStatus = false
+	mode, err = classifyDPKGForPatch(probe, true)
+	require.NoError(t, err)
+	require.Equal(t, dpkgInstallationModeNativeChisel, mode)
+}

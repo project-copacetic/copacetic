@@ -56,3 +56,54 @@ source the selected `buildkitenvs` script, and run `load` before the singlearch
 tests. Run `cleanup` afterward with the recorded environment. The pinned recipe
 is the source of truth; do not add a registry digest for this generated fixture
 to `test-images.json`.
+
+## AlmaLinux repository fixtures
+
+The stock AlmaLinux images resolve their repositories through the geo-located
+mirrorlist, which sometimes hands the CI runners a mirror slow enough to push
+the AlmaLinux cases past their deadlines. The same `build` phase therefore also
+builds two copies from [`almalinux-baseurl/Dockerfile`](almalinux-baseurl/Dockerfile),
+which only switches the `.repo` files from `mirrorlist=` to the `baseurl=` on
+`repo.almalinux.org` that they already carry:
+
+| Variable | Base image | Used by |
+| --- | --- | --- |
+| `COPA_TEST_ALMALINUX9_IMAGE` | `docker.io/library/almalinux:9` | AlmaLinux cases in the gateway tests |
+| `COPA_TEST_ALMALINUX94_IMAGE` | The pinned `test-images.json` entry whose `imageEnv` names it | That entry in `TestPatch` |
+
+Both are pushed to the same loopback registry and exported with their manifest
+digests, and `load` verifies them in the custom-unix daemon's registry. When a
+variable is unset, as in a plain local run, the tests use the stock image. The
+gateway jobs that run the AlmaLinux cases call the same `build`, `load` and
+`cleanup` phases.
+
+The copies are single-platform `linux/amd64` images, so with
+`COPA_TEST_ALMALINUX94_IMAGE` set, the 9.4 entry patches a plain image instead
+of selecting a platform from the multi-platform index. The other
+`isManifestList` entries still cover that path.
+
+`build` always builds all four fixtures, including the Fedora one below, and
+`load` requires all four variables, so every job that calls the script gets the
+full set. The `buildkitenvs` scripts select a host-network BuildKit when
+`COPA_TEST_OPENSSL_IMAGE` is set, and the AlmaLinux and Fedora cases rely on
+that switch to reach the loopback registry as well.
+
+## Fedora 45 repository fixtures
+
+The pinned Fedora 45 image (`Fedora45Image` in
+[`integration/common/fedora.go`](../../common/fedora.go)) resolves its
+repositories through the Fedora metalink, which can hand dnf a community mirror
+that is mid-sync or doesn't yet carry the update `TestPatchFedora45` expects.
+[`fedora-baseurl/Dockerfile`](fedora-baseurl/Dockerfile) copies that image with
+the `fedora` and `updates` repositories pointed at `dl.fedoraproject.org` and
+the other repositories disabled. Pass `--build-arg FEDORA_MIRROR=<url>` to use
+another server with the same layout.
+
+| Variable | Built by | Used by |
+| --- | --- | --- |
+| `COPA_TEST_FEDORA45_IMAGE` | `build`, as a `linux/amd64` image in the loopback registry | `TestPatchFedora45` in the gateway tests |
+| `COPA_TEST_FEDORA45_INDEX` | `fedora-index IMAGE`, as a `linux/amd64` and `linux/arm64` index pushed to `IMAGE` | `TestPatchFedora45` in the multiarch tests |
+
+The multiarch Fedora job runs `fedora-index localhost:5000/copa-fedora:45-baseurl`
+against the registry it already starts. When a variable is unset, as in a plain
+local run, the tests use the stock image.

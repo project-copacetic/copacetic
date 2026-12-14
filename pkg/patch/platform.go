@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/containerd/platforms"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/exp/slices"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -26,7 +28,7 @@ const (
 // For testing: allow stubbing descriptor lookups.
 var (
 	localPlatformDescriptor = utils.LocalPlatformDescriptor
-	getVerifiedRemoteIndex  = buildkit.GetVerifiedRemoteIndex
+	getVerifiedRemoteIndex  = buildkit.GetVerifiedRemoteIndexWithContext
 )
 
 var validPlatforms = []string{
@@ -43,30 +45,27 @@ var validPlatforms = []string{
 	"linux/riscv64",
 }
 
+var (
+	validArchTagSuffixes = buildArchTagSuffixes()
+	validPlatformSpecs   = buildValidPlatformSpecs()
+)
+
 func isSupportedPatchPlatform(candidate *ispec.Platform) bool {
 	if candidate == nil {
 		return false
 	}
 	normalizedCandidate := platforms.Normalize(*candidate)
-	for _, supported := range validPlatforms {
-		parsed, err := platforms.Parse(supported)
-		if err != nil {
-			continue
-		}
-		parsed = platforms.Normalize(parsed)
-		if normalizedCandidate.OS == parsed.OS &&
-			normalizedCandidate.Architecture == parsed.Architecture &&
-			normalizedCandidate.Variant == parsed.Variant {
+	for _, supported := range validPlatformSpecs {
+		if normalizedCandidate.OS == supported.OS &&
+			normalizedCandidate.Architecture == supported.Architecture &&
+			normalizedCandidate.Variant == supported.Variant {
 			return true
 		}
 	}
 	return false
 }
 
-// ArchTagSuffixes returns the set of architecture suffixes that Copa appends to base
-// tags when pushing per-architecture images (e.g. "386", "amd64", "arm-v7").
-// The list is derived from validPlatforms so it stays in sync automatically.
-func ArchTagSuffixes() []string {
+func buildArchTagSuffixes() []string {
 	suffixes := make([]string, 0, len(validPlatforms))
 	for _, p := range validPlatforms {
 		spec, err := platforms.Parse(p)
@@ -82,12 +81,33 @@ func ArchTagSuffixes() []string {
 	return suffixes
 }
 
+func buildValidPlatformSpecs() map[string]ispec.Platform {
+	platformSpecs := make(map[string]ispec.Platform, len(validPlatforms))
+	for _, p := range validPlatforms {
+		spec, err := platforms.Parse(p)
+		if err != nil {
+			continue
+		}
+		platformSpecs[p] = platforms.Normalize(spec)
+	}
+	return platformSpecs
+}
+
+// ArchTagSuffixes returns the set of architecture suffixes that Copa appends to base
+// tags when pushing per-architecture images (e.g. "386", "amd64", "arm-v7").
+// The list is derived from validPlatforms so it stays in sync automatically.
+func ArchTagSuffixes() []string {
+	suffixes := make([]string, len(validArchTagSuffixes))
+	copy(suffixes, validArchTagSuffixes)
+	return suffixes
+}
+
 // archTag returns "patched-arm64" or "patched-arm-v7" etc.
 func archTag(base, arch, variant string) string {
 	if variant != "" {
-		return fmt.Sprintf("%s-%s-%s", base, arch, variant)
+		return base + "-" + arch + "-" + variant
 	}
-	return fmt.Sprintf("%s-%s", base, arch)
+	return base + "-" + arch
 }
 
 // normalizeConfigForPlatform adjusts the image configuration for a specific platform.
@@ -114,42 +134,47 @@ func normalizeConfigForPlatform(j []byte, p *types.PatchPlatform) ([]byte, error
 
 // filterPlatforms filters discovered platforms based on user-specified target platforms.
 func filterPlatforms(discoveredPlatforms []types.PatchPlatform, targetPlatforms []string) []types.PatchPlatform {
-	var filtered []types.PatchPlatform
+	filtered := make([]types.PatchPlatform, 0, len(targetPlatforms))
+	discoveredByPlatform := make(map[string]types.PatchPlatform, len(discoveredPlatforms))
+	for _, discovered := range discoveredPlatforms {
+		key := platformMatchKey(discovered.OS, discovered.Architecture, discovered.Variant)
+		if _, ok := discoveredByPlatform[key]; !ok {
+			discoveredByPlatform[key] = discovered
+		}
+	}
 
 	for _, target := range targetPlatforms {
 		// Validate platform against allowed list
-		if !slices.Contains(validPlatforms, target) {
+		targetPlatform, ok := validPlatformSpecs[target]
+		if !ok {
 			log.Warnf("Platform %s is not in the list of valid platforms: %v", target, validPlatforms)
 			continue
 		}
 
-		targetPlatform, err := platforms.Parse(target)
-		if err != nil {
-			log.Warnf("Invalid platform format %s: %v", target, err)
-			continue
-		}
-		targetPlatform = platforms.Normalize(targetPlatform)
-
-		for _, discovered := range discoveredPlatforms {
-			// Use exact matching instead of platforms.Match to avoid cross-architecture matching
-			// This will prevent matching amd64 with 386 even though they're both x86 family
-			if targetPlatform.OS == discovered.OS &&
-				targetPlatform.Architecture == discovered.Architecture &&
-				targetPlatform.Variant == discovered.Variant {
-				filtered = append(filtered, discovered)
-				break
-			}
+		// Use exact matching instead of platforms.Match to avoid cross-architecture matching.
+		// This prevents matching amd64 with 386 even though they're both x86 family.
+		if discovered, ok := discoveredByPlatform[platformMatchKey(targetPlatform.OS, targetPlatform.Architecture, targetPlatform.Variant)]; ok {
+			filtered = append(filtered, discovered)
 		}
 	}
 
 	return filtered
 }
 
-// getPlatformDescriptorFromManifest gets the descriptor for a specific platform from a multi-arch manifest.
+func platformMatchKey(os, architecture, variant string) string {
+	return os + "\x00" + architecture + "\x00" + variant
+}
+
+// getPlatformDescriptorFromManifest gets the descriptor for a specific platform
+// from an index or a single image manifest.
 func getPlatformDescriptorFromManifest(
+	ctx context.Context,
 	imageRef string,
 	targetPlatform *types.PatchPlatform,
 ) (*ispec.Descriptor, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ref, err := name.ParseReference(imageRef)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing reference %q: %w", imageRef, err)
@@ -163,7 +188,7 @@ func getPlatformDescriptorFromManifest(
 	// path for air-gapped patching of images loaded into the daemon (e.g. via
 	// `docker load`) without ever being pushed to a registry.
 	if localDesc, ok, lerr := localPlatformDescriptor(
-		context.Background(),
+		ctx,
 		imageRef,
 		&ispec.Platform{
 			OS:           targetPlatform.OS,
@@ -184,8 +209,11 @@ func getPlatformDescriptorFromManifest(
 		// preserved-platform resolution cannot disagree with discovery. Mutable
 		// local tags remain authoritative and never trigger a remote lookup.
 		if digestRef, immutable := ref.(name.Digest); immutable {
-			desc, err = getVerifiedRemoteIndex(digestRef)
+			desc, err = getVerifiedRemoteIndex(ctx, digestRef)
 			if err != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				log.Debugf("Could not verify matching remote index for locally cached %s: %v", imageRef, err)
 				desc = nil
 			} else {
@@ -209,16 +237,22 @@ func getPlatformDescriptorFromManifest(
 			)
 		}
 	} else {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if lerr != nil {
 			log.Debugf("Local platform descriptor lookup for %s failed: %v", imageRef, lerr)
 		}
 
 		// Image is not available locally — fall back to the legacy local manifest
 		// helper (multi-platform manifest list only) and then to the remote registry.
-		desc, err = buildkit.TryGetManifestFromLocal(ref)
+		desc, err = buildkit.TryGetManifestFromLocalWithContext(ctx, ref)
 		if err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			log.Debugf("Failed to get descriptor from local daemon: %v, trying remote registry", err)
-			desc, err = remote.Get(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain))
+			desc, err = remote.Get(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
 			if err != nil {
 				return nil, fmt.Errorf("error fetching descriptor for %q from both local daemon and remote registry: %w", imageRef, err)
 			}
@@ -228,23 +262,45 @@ func getPlatformDescriptorFromManifest(
 		}
 	}
 
-	if !desc.MediaType.IsIndex() {
-		return nil, fmt.Errorf("expected multi-platform image but got single-platform image")
+	if pinned, ok := ref.(name.Digest); ok && desc.Digest.String() != pinned.DigestStr() {
+		return nil, fmt.Errorf("descriptor for %q does not match the requested digest", imageRef)
 	}
 
-	index, err := desc.ImageIndex()
-	if err != nil {
-		return nil, fmt.Errorf("error getting image index: %w", err)
-	}
-
-	manifest, err := index.IndexManifest()
-	if err != nil {
-		return nil, fmt.Errorf("error getting manifest: %w", err)
+	var candidates []v1.Descriptor
+	if desc.MediaType.IsIndex() {
+		index, err := desc.ImageIndex()
+		if err != nil {
+			return nil, fmt.Errorf("error getting image index: %w", err)
+		}
+		manifest, err := index.IndexManifest()
+		if err != nil {
+			return nil, fmt.Errorf("error getting manifest: %w", err)
+		}
+		candidates = manifest.Manifests
+	} else {
+		// Captured platform sources are immutable child manifests. Their
+		// platform is in the config, not in a parent index descriptor.
+		img, err := desc.Image()
+		if err != nil {
+			return nil, fmt.Errorf("error getting platform image: %w", err)
+		}
+		config, err := img.ConfigFile()
+		if err != nil {
+			return nil, fmt.Errorf("error getting platform image config: %w", err)
+		}
+		manifest, err := img.Manifest()
+		if err != nil {
+			return nil, fmt.Errorf("error getting platform image manifest: %w", err)
+		}
+		candidate := desc.Descriptor
+		candidate.Platform = config.Platform()
+		candidate.Annotations = manifest.Annotations
+		candidates = []v1.Descriptor{candidate}
 	}
 
 	// Find the descriptor for the target platform
-	for i := range manifest.Manifests {
-		m := &manifest.Manifests[i]
+	for i := range candidates {
+		m := &candidates[i]
 		if m.Platform == nil {
 			continue
 		}
@@ -282,4 +338,59 @@ func getPlatformDescriptorFromManifest(
 	}
 
 	return nil, fmt.Errorf("platform %s/%s not found in manifest", targetPlatform.OS, targetPlatform.Architecture)
+}
+
+// resolveOCIPlatform applies a CLI/report constraint without dropping the
+// complete identity obtained from the source. Unspecified fields never justify
+// choosing the first of multiple source identities.
+func resolveOCIPlatform(discovered []types.PatchPlatform, target *ispec.Platform) (types.PatchPlatform, error) {
+	constraint := platforms.Normalize(*target)
+	var matches []types.PatchPlatform
+	var available []string
+	for _, candidate := range discovered {
+		actual := platforms.Normalize(candidate.Platform)
+		available = append(available, buildkit.FormatPlatform(actual))
+		if actual.OS != constraint.OS || actual.Architecture != constraint.Architecture || actual.Variant != constraint.Variant {
+			continue
+		}
+		if constraint.OSVersion != "" && actual.OSVersion != constraint.OSVersion {
+			continue
+		}
+		if len(constraint.OSFeatures) > 0 && !slices.Equal(actual.OSFeatures, constraint.OSFeatures) {
+			continue
+		}
+		matches = append(matches, candidate)
+	}
+	if len(matches) != 1 {
+		return types.PatchPlatform{}, fmt.Errorf(
+			"target platform %s matches %d platforms in the selected OCI image; available platforms: %s",
+			buildkit.FormatPlatform(constraint), len(matches), strings.Join(available, ", "),
+		)
+	}
+	return matches[0], nil
+}
+
+func filterOCIPlatforms(discovered []types.PatchPlatform, targets []string) ([]types.PatchPlatform, error) {
+	var selected []types.PatchPlatform
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		parsed, err := platforms.Parse(target)
+		if err != nil {
+			return nil, fmt.Errorf("parse platform %q: %w", target, err)
+		}
+		if !isSupportedPatchPlatform(&parsed) {
+			return nil, fmt.Errorf("unsupported platform %q", target)
+		}
+		match, err := resolveOCIPlatform(discovered, &parsed)
+		if err != nil {
+			return nil, err
+		}
+		key := buildkit.PlatformKey(match.Platform)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		selected = append(selected, match)
+	}
+	return selected, nil
 }

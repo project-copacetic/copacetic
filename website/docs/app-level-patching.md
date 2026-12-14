@@ -66,6 +66,8 @@ copa patch -i $IMAGE --pkg-types library --library-patch-level major ...
 
 Please note that the `--library-patch-level` flag requires the `--pkg-types library` option to be set. Default behavior is `patch` level if not specified.
 
+With a [scanner plugin](./scanner-plugins.md) report, Copa applies the patch level only when you set `--library-patch-level`. Otherwise it installs the fixed versions the plugin reports, and uses `patch` only for a package whose fixed version lists several versions (such as `2.6.1, 2.7.0`).
+
 ### Patch Level Behavior
 
 The patch level determines the maximum version bump allowed for library updates:
@@ -206,6 +208,10 @@ copa patch \
 ```
 
 #### Node.js Limitations
+
+When npm is installed in the image, Copa uses each dependency’s `pkgPath` to locate it under `node_modules`. A missing or unusable path stops patching by default. With `--ignore-errors`, Copa reports the affected package as unpatched and continues.
+
+A `package.json` outside `node_modules` identifies the application itself. Copa reports the application as unpatched and continues patching its dependencies. To update the application itself, use an image with a fixed application version.
 
 ##### Node.js Dependency Resolution
 

@@ -97,7 +97,7 @@ func isValidVersion(ver string) error {
 		return errors.New("upstream_version must start with digit")
 	}
 
-	allowedSymbols := ".-+~:_"
+	allowedSymbols := ".-+~:^_"
 	for _, s := range ver {
 		if !unicode.IsDigit(s) && !unicode.IsLetter(s) && !strings.ContainsRune(allowedSymbols, s) {
 			return fmt.Errorf("upstream_version %s includes invalid character %q", ver, s)
@@ -163,12 +163,14 @@ func getRPMImageName(manifest *unversioned.UpdateManifest, osType string, osVers
 // getChrootToolImage returns a tooling image suitable for chroot-based patching
 // of RPM images that lack their own package management tools. The tooling image
 // must contain dnf. We use the target image's own repo configuration via
-// --setopt=reposdir so exact repo compatibility of the tooling image is not
-// required; it only needs to provide the dnf binary.
+// --setopt=reposdir. Fedora needs release-matched tooling for its DNF5
+// repository layout and RPM database compatibility.
 func getChrootToolImage(osType string, osVersion string) string {
 	majorVersion := strings.Split(osVersion, ".")[0]
 
 	switch osType {
+	case utils.OSTypeFedora:
+		return fmt.Sprintf("fedora:%s", osVersion)
 	case utils.OSTypeRedHat:
 		// AlmaLinux is binary-compatible with RHEL and freely available.
 		return fmt.Sprintf("almalinux:%s", majorVersion)
@@ -191,21 +193,21 @@ func getChrootToolImage(osType string, osVersion string) string {
 }
 
 func parseRPMTools(b []byte) (rpmToolPaths, error) {
-	buf := bytes.NewBuffer(b)
 	// rpmTools file is expected contain a string map in the format of:
 	// <tool name>:<tool path | `notfound`>
 	// ...
-	rpmTools := rpmToolPaths{}
-	fs := bufio.NewScanner(buf)
+	rpmTools := make(rpmToolPaths, bytes.Count(b, []byte("\n"))+1)
+	fs := bufio.NewScanner(bytes.NewReader(b))
 	for fs.Scan() {
-		kv := strings.Split(fs.Text(), `:`)
-		if len(kv) != 2 {
-			err := fmt.Errorf("unexpected %s file entry: %s", rpmToolsFile, fs.Text())
+		line := fs.Text()
+		key, value, ok := strings.Cut(line, `:`)
+		if !ok || strings.Contains(value, `:`) {
+			err := fmt.Errorf("unexpected %s file entry: %s", rpmToolsFile, line)
 			log.Error(err)
 			return nil, err
 		}
-		if kv[1] != "notfound" && kv[1] != "" {
-			rpmTools[kv[0]] = kv[1]
+		if value != "notfound" && value != "" {
+			rpmTools[key] = value
 		}
 	}
 	return rpmTools, nil
@@ -505,25 +507,23 @@ func (rm *rpmManager) generateToolInstallCmd(ctx context.Context, toolsListed *l
 }
 
 func parseManifestFile(file string) (map[string]string, error) {
-	// split into lines
 	file = strings.TrimSuffix(file, "\n")
-	lines := strings.Split(file, "\n")
+	resultMap := make(map[string]string, strings.Count(file, "\n")+1)
 
-	resultMap := make(map[string]string)
-
-	// iterate over lines
-	for _, line := range lines {
-		// split line into columns
-		columns := strings.Split(line, "\t")
-
-		if len(columns) >= 2 {
-			// get package name and version
-			name := columns[0]
-			version := columns[1]
-			resultMap[name] = version
-		} else {
+	for {
+		line, rest, ok := strings.Cut(file, "\n")
+		name, version, hasVersion := strings.Cut(line, "\t")
+		if !hasVersion {
 			return nil, errors.New("unexpected format when parsing rpm manifest file")
 		}
+		if versionEnd := strings.IndexByte(version, '\t'); versionEnd >= 0 {
+			version = version[:versionEnd]
+		}
+		resultMap[name] = version
+		if !ok {
+			break
+		}
+		file = rest
 	}
 	return resultMap, nil
 }
@@ -565,12 +565,16 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		}
 		if updates == nil {
 			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache --refresh -y; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			if err := rm.checkForUpgrades(ctx, dnfTooling, checkUpdateTemplate); err != nil {
+			stateWithCheck, err := rm.checkForUpgrades(ctx, dnfTooling, checkUpdateTemplate)
+			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 				}
 				return nil, nil, types.ErrNoUpdatesFound
 			}
+			// Upgrade on top of the check so dnf reuses the metadata cache it built.
+			// --refresh then only re-fetches repomd.xml for unchanged repositories.
+			imageStateCurrent = stateWithCheck
 		}
 
 		const dnfInstallTemplate = `sh -c '%[1]s upgrade --refresh %[2]s -y && %[1]s clean all'`
@@ -578,12 +582,15 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	case rm.rpmTools["yum"] != "":
 		if updates == nil {
 			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache fast; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			if err := rm.checkForUpgrades(ctx, rm.rpmTools["yum"], checkUpdateTemplate); err != nil {
+			stateWithCheck, err := rm.checkForUpgrades(ctx, rm.rpmTools["yum"], checkUpdateTemplate)
+			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 				}
 				return nil, nil, types.ErrNoUpdatesFound
 			}
+			// Upgrade on top of the check so yum reuses the metadata cache it built.
+			imageStateCurrent = stateWithCheck
 		}
 
 		const yumInstallTemplate = `sh -c '%[1]s upgrade %[2]s -y && %[1]s clean all'`
@@ -591,7 +598,9 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	case rm.rpmTools["microdnf"] != "":
 		if updates == nil {
 			checkUpdateTemplate := `sh -c "%[1]s install dnf -y; dnf clean all && dnf makecache --refresh -y;  dnf check-update -y; if [ $? -ne 0 ]; then echo >> /updates.txt; fi;"`
-			if err := rm.checkForUpgrades(ctx, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
+			// The check installs dnf, so the upgrade can't run on top of it without
+			// leaving dnf in the patch layer.
+			if _, err := rm.checkForUpgrades(ctx, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 				}
@@ -643,7 +652,8 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		// Diff the base image and pat[]ched image to get previous patches
 		prevPatchDiff := llb.Diff(rm.config.ImageState, rm.config.PatchedImageState)
 
-		// Diff the current image state and new patches
+		// Diff the current image state and new patches. In update-all mode imageStateCurrent is
+		// the check step's state, so the check's marker and metadata cache stay out of the patch.
 		newPatchDiff := llb.Diff(imageStateCurrent, installed)
 
 		// Merging these two diffs will discard everything in the filesystem that hasn't changed
@@ -657,14 +667,18 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		return &completePatchMerge, resultBytes, nil
 	}
 
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(rm.config.ImageState, installed)
+	// Diff the installed updates and merge that into the target image. In update-all mode
+	// imageStateCurrent is the check step's state, so the check's marker and metadata cache
+	// stay out of the patch.
+	patchDiff := llb.Diff(imageStateCurrent, installed)
 	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
 
 	return &patchMerge, resultBytes, nil
 }
 
-func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdateTemplate string) error {
+// checkForUpgrades runs the check command and returns its state, which still
+// holds the repository metadata cache and the updates marker.
+func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdateTemplate string) (llb.State, error) {
 	imageStateCurrent := rm.config.ImageState
 	if rm.config.PatchedConfigData != nil {
 		imageStateCurrent = rm.config.PatchedImageState
@@ -679,12 +693,12 @@ func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdat
 	_, err := buildkit.TryExtractFileFromState(ctx, rm.config.Client, &stateWithCheck, updatesAvailableMarker)
 	if err != nil {
 		if isMarkerMissingErr(err, updatesAvailableMarker) {
-			return types.ErrNoUpdatesFound
+			return llb.State{}, types.ErrNoUpdatesFound
 		}
-		return err
+		return llb.State{}, err
 	}
 
-	return nil
+	return stateWithCheck, nil
 }
 
 func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, platform *ocispecs.Platform, ignoreErrors bool) (*llb.State, []byte, error) {
@@ -731,7 +745,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		busyboxCopied = busyboxCopied.Run(
 			llb.AddEnv("PACKAGES_PRESENT", string(jsonPackageData)),
 			llb.Args([]string{
-				`bash`, `-c`, `
+				bashName, `-c`, `
                                 json_str=$PACKAGES_PRESENT
                                 update_packages=""
 
@@ -764,7 +778,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		llb.AddEnv("PACKAGES_PRESENT_ALL", string(jsonPackageData)),
 		llb.AddEnv("OS_VERSION", rm.osVersion),
 		llb.Args([]string{
-			`bash`, `-xec`, `
+			bashName, `-xec`, `
 								json_str=$PACKAGES_PRESENT_ALL
 								packages_formatted=""
 
@@ -1083,6 +1097,11 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 
 	chrootDir := "/tmp/rootfs"
 	manifestFile := "/tmp/manifest"
+	reposDir := chrootDir + "/etc/yum.repos.d"
+	if rm.osType == utils.OSTypeFedora {
+		// Fedora 45 moved vendor repository definitions out of /etc.
+		reposDir += "," + chrootDir + "/usr/share/dnf5/repos.d"
+	}
 
 	// If specific updates provided, parse into pkg names, else will update all
 	if updates != nil {
@@ -1107,7 +1126,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		dnfCmd = `
                 if ! [[ -d "${COPA_CHROOT_DIR}/var/lib/rpm" ]]; then echo "RPM DB not found"; exit 1; fi
                 output=$(dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_CHROOT_DIR}/etc/yum.repos.d" \
+                    --setopt=reposdir="${COPA_REPOS_DIR}" \
                     --releasever="${COPA_RELEASE_VER}" \
                     --nogpgcheck \
                     upgrade -y %s 2>&1) || true
@@ -1116,7 +1135,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
                     echo "updates_applied" > "${COPA_UPDATES_MARKER}"
                 fi
                 dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_CHROOT_DIR}/etc/yum.repos.d" \
+                    --setopt=reposdir="${COPA_REPOS_DIR}" \
                     clean all 2>/dev/null || true
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
                 rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
@@ -1125,7 +1144,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		dnfCmd = `
                 if ! [[ -d "${COPA_CHROOT_DIR}/var/lib/rpm" ]]; then echo "RPM DB not found"; exit 1; fi
                 output=$(dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_CHROOT_DIR}/etc/yum.repos.d" \
+                    --setopt=reposdir="${COPA_REPOS_DIR}" \
                     --releasever="${COPA_RELEASE_VER}" \
                     --nogpgcheck \
                     upgrade -y %s 2>&1)
@@ -1136,7 +1155,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
                     echo "updates_applied" > "${COPA_UPDATES_MARKER}"
                 fi
                 dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_CHROOT_DIR}/etc/yum.repos.d" \
+                    --setopt=reposdir="${COPA_REPOS_DIR}" \
                     clean all 2>/dev/null || true
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
                 rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
@@ -1153,6 +1172,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 
 	run := toolingBase.Run(
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
+		llb.AddEnv("COPA_REPOS_DIR", reposDir),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
 		llb.AddEnv("COPA_MANIFEST_FILE", filepath.Join(chrootDir, manifestFile)),
 		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
@@ -1206,16 +1226,7 @@ func rpmReadResultsManifest(b []byte) ([]string, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil result manifest buffer")
 	}
-
-	buf := bytes.NewBuffer(b)
-
-	var lines []string
-	fs := bufio.NewScanner(buf)
-	for fs.Scan() {
-		lines = append(lines, fs.Text())
-	}
-
-	return lines, nil
+	return splitManifestLines(b), nil
 }
 
 func getJSONPackageData(packageInfo map[string]string) ([]byte, error) {
@@ -1227,6 +1238,12 @@ func getJSONPackageData(packageInfo map[string]string) ([]byte, error) {
 	return data, nil
 }
 
+// stripRPMEpoch drops a leading epoch from a version string. A report may specify one,
+// but the RPM naming scheme used in the results manifest does not carry it.
+func stripRPMEpoch(version string) string {
+	return version[strings.Index(version, ":")+1:]
+}
+
 func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionComparer, resultsBytes []byte, ignoreErrors bool) ([]string, error) {
 	lines, err := rpmReadResultsManifest(resultsBytes)
 	if err != nil {
@@ -1235,14 +1252,12 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 
 	// Not strictly necessary, but sort the two lists to not take a dependency on the
 	// ordering behavior of rpm -qa output
-	sort.SliceStable(updates, func(i, j int) bool {
+	sort.Slice(updates, func(i, j int) bool {
 		return updates[i].Name < updates[j].Name
 	})
 	log.Debugf("Required updates: %s", updates)
 
-	sort.SliceStable(lines, func(i, j int) bool {
-		return lines[i] < lines[j]
-	})
+	sort.Strings(lines)
 	log.Debugf("Resulting updates: %s", lines)
 
 	// Assert rpm info list doesn't contain more entries than expected
@@ -1259,16 +1274,36 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	var errorPkgs []string
 	lineIndex := 0
 	for _, update := range updates {
-		expectedPrefix := update.Name + "\t"
-		if lineIndex >= len(lines) || !strings.HasPrefix(lines[lineIndex], expectedPrefix) {
-			log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", update.Name)
+		if lineIndex >= len(lines) {
+			if err := absentPackageError(update.Name, stripRPMEpoch(update.InstalledVersion), stripRPMEpoch(update.FixedVersion), cmp); err != nil {
+				log.Error(err)
+				errorPkgs = append(errorPkgs, update.Name)
+				allErrors = multierror.Append(allErrors, err)
+			}
+			continue
+		}
+		line := lines[lineIndex]
+		nameLen := len(update.Name)
+		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != '\t' {
+			if err := absentPackageError(update.Name, stripRPMEpoch(update.InstalledVersion), stripRPMEpoch(update.FixedVersion), cmp); err != nil {
+				log.Error(err)
+				errorPkgs = append(errorPkgs, update.Name)
+				allErrors = multierror.Append(allErrors, err)
+			}
 			continue
 		}
 
-		// Found a match, trim prefix- and drop the .arch suffix to get version string
-		archIndex := strings.LastIndex(lines[lineIndex], "\t")
-		version := strings.TrimPrefix(lines[lineIndex][:archIndex], expectedPrefix)
+		// Found a match, trim prefix and drop the arch suffix to get version string
+		archIndex := strings.LastIndexByte(line, '\t')
 		lineIndex++
+		if archIndex <= nameLen {
+			err := fmt.Errorf("unexpected result manifest entry %q for package %s: missing architecture", line, update.Name)
+			log.Error(err)
+			errorPkgs = append(errorPkgs, update.Name)
+			allErrors = multierror.Append(allErrors, err)
+			continue
+		}
+		version := line[nameLen+1 : archIndex]
 
 		if !cmp.IsValid(version) {
 			err := fmt.Errorf("invalid version %s found for package %s", version, update.Name)
@@ -1278,7 +1313,7 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 			continue
 		}
 		// Strip epoch from update.Version; report may specify it, but RPM naming scheme does not support epochs
-		expectedVersion := update.FixedVersion[strings.Index(update.FixedVersion, ":")+1:]
+		expectedVersion := stripRPMEpoch(update.FixedVersion)
 		if cmp.LessThan(version, expectedVersion) {
 			err = fmt.Errorf("downloaded package %s version %s lower than required %s for update", update.Name, version, update.FixedVersion)
 			log.Error(err)

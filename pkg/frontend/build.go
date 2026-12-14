@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	copabuildkit "github.com/project-copacetic/copacetic/pkg/buildkit"
 	copachisel "github.com/project-copacetic/copacetic/pkg/chisel"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/langmgr"
 	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -120,7 +122,7 @@ func frontendResultAnnotations(configData []byte, managerAnnotations map[string]
 	return annotations, nil
 }
 
-func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocispecs.Platform, managerAnnotations map[string]string) (map[string][]byte, error) {
+func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocispecs.Platform, managerAnnotations map[string]string, lineage *types.SourceLineage) (map[string][]byte, error) {
 	if patchedConfigData != nil {
 		merged, err := common.MergeImageRuntimeConfig(configData, patchedConfigData)
 		if err != nil {
@@ -129,14 +131,31 @@ func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocis
 		configData = merged
 	}
 
-	resultAnnotations, err := frontendResultAnnotations(configData, managerAnnotations)
+	// Replace the entire origin tuple after merging runtime config and manager
+	// annotations so a missing optional name or an unverified origin cannot
+	// retain stale values from the supplied image.
+	configLabels := maps.Clone(managerAnnotations)
+	for _, key := range []string{types.AnnotationPatchOriginKind, types.AnnotationPatchOriginName, types.AnnotationPatchOriginDigest} {
+		delete(configLabels, key)
+	}
+	if configLabels == nil {
+		configLabels = make(map[string]string)
+	}
+	maps.Copy(configLabels, lineage.Annotations())
+	var err error
+	configData, err = copabuildkit.RemoveImageConfigLabels(configData,
+		types.AnnotationPatchOriginKind, types.AnnotationPatchOriginName, types.AnnotationPatchOriginDigest)
 	if err != nil {
 		return nil, err
 	}
-	// Only manager-produced annotations are written into the config. Existing
+	resultAnnotations, err := frontendResultAnnotations(configData, configLabels)
+	if err != nil {
+		return nil, err
+	}
+	// Manager output and the validated origin are written into the config. Existing
 	// Chisel labels are already present and are merely mirrored back to the
 	// manifest metadata on no-op exports.
-	configData, err = common.AddImageConfigLabels(configData, managerAnnotations)
+	configData, err = common.AddImageConfigLabels(configData, configLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +309,7 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 		}
 	}
 
-	patchedState, updatesInstalled, err := installFrontendUpdates(ctx, config, pm, um, opts.IgnoreError)
+	patchedState, updatesInstalled, err := installFrontendUpdates(ctx, config, pm, um, opts.ToolchainPatchLevel, opts.Image, opts.IgnoreError)
 	if err != nil {
 		return llb.State{}, err
 	}
@@ -299,7 +318,7 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 	if updatesInstalled {
 		managerAnnotations = pkgmgr.GetPackageManagerAnnotations(pm)
 	}
-	metadata, err := frontendResultMetadata(config.ConfigData, config.PatchedConfigData, platform, managerAnnotations)
+	metadata, err := frontendResultMetadata(config.ConfigData, config.PatchedConfigData, platform, managerAnnotations, config.SourceLineage)
 	if err != nil {
 		return llb.State{}, errors.Wrap(err, "failed to prepare frontend image metadata")
 	}
@@ -368,15 +387,17 @@ func validateFrontendReportPlatform(updates *unversioned.UpdateManifest, targetP
 	return nil
 }
 
-// installFrontendUpdates applies OS updates and reports whether a new state was
-// produced. Empty scanner reports retain their existing fast path, while the
-// no-update sentinel is a successful idempotent result that returns the image
-// the caller actually supplied (which may itself be a previously patched image).
+// installFrontendUpdates applies OS updates, then library updates, and reports
+// whether the OS package manager produced a new state. Empty scanner reports
+// retain their existing fast path, while the no-update sentinel is a successful
+// idempotent result that returns the image the caller actually supplied (which
+// may itself be a previously patched image).
 func installFrontendUpdates(
 	ctx context.Context,
 	config *copabuildkit.Config,
 	pm pkgmgr.PackageManager,
 	manifest *unversioned.UpdateManifest,
+	toolchainPatchLevel, image string,
 	ignoreErrors bool,
 ) (llb.State, bool, error) {
 	if manifest != nil && len(manifest.OSUpdates) == 0 && len(manifest.LangUpdates) == 0 {
@@ -384,20 +405,40 @@ func installFrontendUpdates(
 		return currentFrontendImageState(config), false, nil
 	}
 
-	patchedState, _, err := pm.InstallUpdates(ctx, manifest, ignoreErrors)
-	if errors.Is(err, types.ErrNoUpdatesFound) {
-		bklog.G(ctx).WithField("component", "copa-frontend").Info("No package updates found, returning current image")
-		return currentFrontendImageState(config), false, nil
-	}
-	if err != nil {
-		if ignoreErrors {
+	state := currentFrontendImageState(config)
+	osUpdated := false
+	// Like the CLI, a report with only library updates skips the OS package manager.
+	if manifest == nil || len(manifest.OSUpdates) > 0 {
+		patchedState, _, err := pm.InstallUpdates(ctx, manifest, ignoreErrors)
+		switch {
+		case errors.Is(err, types.ErrNoUpdatesFound):
+			bklog.G(ctx).WithField("component", "copa-frontend").Info("No package updates found, returning current image")
+		case err != nil && ignoreErrors:
 			bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Warn("Failed to install updates (ignored)")
-			return currentFrontendImageState(config), false, nil
+		case err != nil:
+			return llb.State{}, false, errors.Wrap(err, "failed to install package updates")
+		default:
+			state = *patchedState
+			osUpdated = true
 		}
-		return llb.State{}, false, errors.Wrap(err, "failed to install package updates")
 	}
 
-	return *patchedState, true, nil
+	// Library updates go on top of the OS updates, in the same order as pkg/patch/core.go. The empty
+	// working folder and Go VCS URL are the CLI's defaults; the frontend has no options for them.
+	for _, manager := range langmgr.GetLanguageManagers(config, "", manifest, toolchainPatchLevel, "", image) {
+		newState, _, err := manager.InstallUpdates(ctx, &state, manifest, ignoreErrors)
+		if err != nil {
+			if !ignoreErrors {
+				return llb.State{}, false, errors.Wrap(err, "failed to install library updates")
+			}
+			bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Warn("Failed to install library updates (ignored)")
+		}
+		if newState != nil {
+			state = *newState
+		}
+	}
+
+	return state, osUpdated, nil
 }
 
 // extractReportFromContext extracts a report file or directory from the BuildKit context.
