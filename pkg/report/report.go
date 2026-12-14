@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -59,16 +58,60 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 	return manifest, nil
 }
 
-// applyLibraryPatchLevel picks one fixed version per plugin library package, the way the Trivy parser
+// applyLibraryPatchLevel picks one fixed version per plugin library package instance
+// (keyed by name, type, installed version, and pkgPath), the way the Trivy parser
 // does, from all the candidates its rows list (plugins write one row per vulnerability).
-// With no explicit level, only packages whose rows list several comma-separated candidates are
-// changed, using the default "patch", since such a value can't be installed as is.
+// Each advisory's combined fixed-version list is preserved in AdvisoryFixedVersions,
+// and a row only receives the selected target version if that version satisfies the
+// row's own advisory. With no explicit level, only packages whose rows list several
+// comma-separated candidates are changed, using the default "patch", since such a
+// value can't be installed as is.
 func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel string) {
-	type pkgKey struct{ name, pkgType, installed string }
-	candidates := map[pkgKey][]string{}
-	for _, u := range updates {
-		k := pkgKey{u.Name, u.Type, u.InstalledVersion}
-		candidates[k] = append(candidates[k], u.FixedVersion)
+	// Deduplicate advisories by vulnerability ID per package instance so
+	// duplicate scanner rows for the same CVE cannot skew coverage selection.
+	type pkgKey struct{ name, pkgType, installed, pkgPath string }
+	type pkgAdvisories struct {
+		hasAlternatives bool
+		byID            map[string]string
+		ids             []string
+		unIDed          []string
+	}
+	byPkg := make(map[pkgKey]*pkgAdvisories)
+	for i := range updates {
+		u := &updates[i]
+		if u.FixedVersion == "" {
+			continue
+		}
+		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
+		pa := byPkg[k]
+		if pa == nil {
+			pa = &pkgAdvisories{byID: make(map[string]string)}
+			byPkg[k] = pa
+		}
+		// Only scanner-provided lists require a default policy. Joining
+		// separate pins for attribution must not change an unset level.
+		if strings.Contains(u.FixedVersion, ",") {
+			pa.hasAlternatives = true
+		}
+		if u.VulnerabilityID == "" {
+			pa.unIDed = append(pa.unIDed, u.FixedVersion)
+			continue
+		}
+		if existing, seen := pa.byID[u.VulnerabilityID]; !seen {
+			pa.byID[u.VulnerabilityID] = u.FixedVersion
+			pa.ids = append(pa.ids, u.VulnerabilityID)
+		} else if existing != u.FixedVersion {
+			pa.byID[u.VulnerabilityID] = existing + ", " + u.FixedVersion
+		}
+	}
+	candidates := make(map[pkgKey][]string, len(byPkg))
+	for k, pa := range byPkg {
+		list := make([]string, 0, len(pa.ids)+len(pa.unIDed))
+		for _, id := range pa.ids {
+			list = append(list, pa.byID[id])
+		}
+		list = append(list, pa.unIDed...)
+		candidates[k] = list
 	}
 
 	for i := range updates {
@@ -77,10 +120,15 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if u.FixedVersion == "" {
 			continue
 		}
-		fixedVersions := candidates[pkgKey{u.Name, u.Type, u.InstalledVersion}]
+		k := pkgKey{u.Name, u.Type, u.InstalledVersion, u.PkgPath}
+		u.AdvisoryFixedVersions = u.FixedVersion
+		if u.VulnerabilityID != "" {
+			u.AdvisoryFixedVersions = byPkg[k].byID[u.VulnerabilityID]
+		}
+		fixedVersions := candidates[k]
 		level := libraryPatchLevel
 		if level == "" {
-			if !slices.ContainsFunc(fixedVersions, func(v string) bool { return strings.Contains(v, ",") }) {
+			if !byPkg[k].hasAlternatives {
 				continue
 			}
 			level = utils.PatchTypePatch
@@ -88,7 +136,12 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if specialLevel, ok := specialPackagePatchLevels[u.Name]; ok {
 			level = specialLevel
 		}
-		u.FixedVersion = FindOptimalFixedVersionWithPatchLevel(u.InstalledVersion, fixedVersions, level)
+		selected := SelectOptimalVersionForAdvisories(u.InstalledVersion, fixedVersions, level)
+		if selected != "" && AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, selected) {
+			u.FixedVersion = selected
+		} else {
+			u.FixedVersion = ""
+		}
 	}
 }
 

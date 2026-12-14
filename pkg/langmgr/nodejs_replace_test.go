@@ -565,3 +565,41 @@ func TestNpmCheckJS(t *testing.T) {
 		assert.Contains(t, out, "SyntaxError")
 	})
 }
+
+func TestNpmScopedReplacement(t *testing.T) {
+	env := newNpmTestEnv(t)
+	dir := filepath.Dir(env.checkJS)
+	tr := npmTree{t: t, env: env, root: dir}
+	const target = "app/node_modules/parent/node_modules/demo"
+	const old = `{"name":"demo","version":"1.0.0"}`
+	const updated = `{"name":"demo","version":"1.0.1"}`
+	tr.pkg("app", `{"name":"app"}`)
+	tr.pkg("app/node_modules/parent", `{"name":"parent","dependencies":{"demo":"^1.0.0"}}`)
+	tr.pkg(target, old)
+	tr.pkg("app/node_modules/demo", old)
+	tr.pkg("package", updated)
+	archive := exec.Command("tar", "-czf", "archive.tgz", "package")
+	archive.Dir = dir
+	require.NoError(t, archive.Run())
+	_, item, err := npmTarget(&unversioned.UpdatePackage{Name: "demo", InstalledVersion: "1.0.0", FixedVersion: "1.0.1", PkgPath: target + "/package.json"})
+	require.NoError(t, err)
+	items := strings.ReplaceAll(string(npmItemsFile([]npmReplaceItem{item})), "/tmp/", dir+"/")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "items"), []byte(items), 0o600))
+	script := strings.NewReplacer(npmScriptsMount, dir, npmReportMount, dir,
+		`$(npm root -g 2>/dev/null)`, dir,
+		`"${NPM_GLOBAL_ROOT:-/nonexistent}/npm/node_modules/semver"`, env.semver,
+		`sh -c '`+nodeDownloadScript(`$1`, `$2`)+`' copa-download "$URL" "$TB"`, `cp "$M/archive.tgz" "$TB"`).Replace(npmReplaceSh)
+	run := func() ([]byte, error) {
+		return exec.Command("sh", "-c", script, "replace", filepath.Join(dir, "app")).CombinedOutput() //nolint:gosec // generated fixture script
+	}
+	out, err := run()
+	require.NoError(t, err, string(out))
+	out, err = run()
+	require.Error(t, err)
+	require.Contains(t, string(out), "unexpected installed package")
+	for path, want := range map[string]string{target: updated, "app/node_modules/demo": old, "app": `{"name":"app"}`} {
+		got, err := os.ReadFile(filepath.Join(dir, path, "package.json"))
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
+	}
+}

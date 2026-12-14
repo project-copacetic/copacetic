@@ -75,10 +75,12 @@ type Result struct {
 	Result *gwclient.Result
 
 	// Package manager information
-	PackageType      string
-	ErroredPackages  []string
-	ValidatedUpdates []unversioned.UpdatePackage
-	Annotations      map[string]string
+	PackageType             string
+	ErroredPackages         []string
+	ValidatedUpdates        []unversioned.UpdatePackage
+	LangTargetOutcomes      []unversioned.TargetOutcome
+	LangOutcomePackageTypes []string
+	Annotations             map[string]string
 
 	// BuildKit state and config (only set if ReturnState is true)
 	PatchedState *llb.State
@@ -201,6 +203,8 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 	// For normal Docker export, continue with solving but preserve states
 	// Handle Language Specific Updates
+	var langTargetOutcomes []unversioned.TargetOutcome
+	var langOutcomePackageTypes []string
 	if updates != nil && len(updates.LangUpdates) > 0 {
 		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, opts.ImageName)
 		var langErrPkgsFromAllManagers []string
@@ -216,8 +220,10 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 			// Call InstallUpdates on the individual language manager instance
 			newState, tempErrPkgs, tempErr = individualLangManager.InstallUpdates(ctx, currentProcessingState, updates, ignoreError)
-
-			currentProcessingState = newState // Update state for the next manager or final result
+			if outcomes, handledTypes := langmgr.TargetOutcomesFromManager(individualLangManager); len(handledTypes) > 0 {
+				langTargetOutcomes = append(langTargetOutcomes, outcomes...)
+				langOutcomePackageTypes = append(langOutcomePackageTypes, handledTypes...)
+			}
 
 			if tempErr != nil {
 				log.Errorf("Error applying updates with language manager %T: %v", individualLangManager, tempErr)
@@ -230,6 +236,11 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 					trySendError(opts.ErrorChannel, combinedLangError)
 					return nil, combinedLangError
 				}
+				// Under --ignore-errors, discard the failed manager's candidate state
+				// and continue from the last verified state rather than a partially
+				// mutated tree.
+			} else if newState != nil {
+				currentProcessingState = newState // Update state for the next manager or final result
 			}
 			if len(tempErrPkgs) > 0 {
 				langErrPkgsFromAllManagers = append(langErrPkgsFromAllManagers, tempErrPkgs...)
@@ -281,13 +292,15 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// If ReturnState is true, return the state without solving
 	if opts.ReturnState {
 		return &Result{
-			Result:           nil, // No result when returning state
-			PackageType:      packageType(manager),
-			ErroredPackages:  errPkgs,
-			ValidatedUpdates: getValidatedUpdates(opts.Updates, errPkgs),
-			Annotations:      resultAnnotations,
-			PatchedState:     preservedState,
-			ConfigData:       preservedConfig,
+			Result:                  nil, // No result when returning state
+			PackageType:             packageType(manager),
+			ErroredPackages:         errPkgs,
+			ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
+			LangTargetOutcomes:      langTargetOutcomes,
+			LangOutcomePackageTypes: langOutcomePackageTypes,
+			Annotations:             resultAnnotations,
+			PatchedState:            preservedState,
+			ConfigData:              preservedConfig,
 		}, nil
 	}
 
@@ -321,13 +334,15 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// Return result with BOTH the solved result AND preserved states
 	// This enables Docker export (from result) AND OCI layout (from states)
 	return &Result{
-		Result:           res,
-		PackageType:      packageType(manager),
-		ErroredPackages:  errPkgs,
-		ValidatedUpdates: getValidatedUpdates(opts.Updates, errPkgs),
-		Annotations:      resultAnnotations,
-		PatchedState:     preservedState,  // Always preserve for OCI export
-		ConfigData:       preservedConfig, // Always preserve for OCI export
+		Result:                  res,
+		PackageType:             packageType(manager),
+		ErroredPackages:         errPkgs,
+		ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
+		LangTargetOutcomes:      langTargetOutcomes,
+		LangOutcomePackageTypes: langOutcomePackageTypes,
+		Annotations:             resultAnnotations,
+		PatchedState:            preservedState,  // Always preserve for OCI export
+		ConfigData:              preservedConfig, // Always preserve for OCI export
 	}, nil
 }
 

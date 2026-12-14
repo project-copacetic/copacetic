@@ -21,6 +21,9 @@ linters:
     gocritic:
       enabled-tags:
         - performance
+      settings:
+        rangeValCopy:
+          sizeThreshold: 256
     goconst:
       # Protocol, JSON field and CLI words that repeat by nature, not by copy-paste.
       ignore-string-values:

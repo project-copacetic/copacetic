@@ -70,7 +70,9 @@ With a [scanner plugin](./scanner-plugins.md) report, Copa applies the patch lev
 
 ### Patch Level Behavior
 
-The patch level determines the maximum version bump allowed for library updates:
+Copa chooses the lowest allowed version that fixes the most reported advisories. A scanner can list alternative fixes on several release lines for one advisory. Copa checks each advisory against the fix on the selected version’s closest release line.
+
+For pre-1.0 packages, changing the minor version (for example, `0.37.4` → `0.59.1`) or changing a `0.0.z` version requires `--library-patch-level major`. This includes Go modules such as `golang.org/x/crypto` when the fix crosses minor versions. A patch within a stable minor line such as `0.37.4` → `0.37.7` remains eligible at `patch`.
 
 #### `patch` Level (Recommended)
 
@@ -82,14 +84,14 @@ The patch level determines the maximum version bump allowed for library updates:
 
 - **Allows**: `2.6.0` → `2.6.1` (preferred) or `2.7.0`
 - **Blocks**: `2.6.0` → `3.0.0`
-- **Preference**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` (patch) over `2.7.0` (minor)
+- **Preference**: If both versions fix the same advisories, Copa chooses `2.6.1`. If only `2.7.0` covers another advisory too, Copa chooses `2.7.0`.
 - **Use case**: Moderate updates, some new features acceptable
 
 #### `major` Level
 
 - **Allows**: Any version update
-- **Preference**: When comma-separated versions are available, prefers Patch > Minor > Major for compatibility. When no comma-separated versions exist, picks the highest version to fix all CVEs.
-- **Example**: If both `2.6.1` and `2.7.0` are available, it will choose `2.6.1` for better compatibility
+- **Preference**: Maximize advisory coverage, then prefer the smallest version change.
+- **Example**: If both `2.6.1` and `2.7.0` fix the same advisories, Copa chooses `2.6.1`.
 - **Use case**: Aggressive updates, all fixes applied regardless of compatibility risk
 
 :::warning
@@ -147,21 +149,7 @@ Due to the nature of app-level patching, it may not be as comprehensive as OS-le
 
 #### Dependency Resolution
 
-Copa does not perform dependency resolution for application-level packages. It applies updates based on the scanner results without checking for compatibility with other packages in the environment. This means that while Copa can update vulnerable packages, it may not resolve all dependency conflicts that arise from those updates.
-
-For example, if a package has a strict version requirement that conflicts with the updated version, you may encounter errors like:
-
-```shell
-#8 8.971 ERROR: Cannot install azure-cli and paramiko==3.4.0 because these package versions have conflicting dependencies.
-#8 8.971
-#8 8.971 The conflict is caused by:
-#8 8.971     The user requested paramiko==3.4.0
-#8 8.971     azure-cli-core 2.40.0 depends on paramiko<3.0.0 and >=2.0.8
-#8 8.971
-#8 8.971 To fix this you could try to:
-#8 8.971 1. loosen the range of package versions you've specified
-#8 8.971 2. remove package versions to allow pip attempt to solve the dependency conflict
-```
+Copa installs the selected versions without automatically upgrading their dependencies. It checks runtime requirements before accepting the result. For an explicit system site-packages directory, if some updates require missing or incompatible dependencies, Copa retries the remaining updates once from the original image and reports the excluded packages as skipped. If validation still fails, Copa discards the candidate.
 
 #### Python Version Compatibility
 
@@ -177,7 +165,9 @@ Trivy provides vulnerability data for Python dependencies using [GitHub Security
 
 #### Virtual Environment and Package Manager Support
 
-Currently, only Python packages managed by `pip` are supported. We have not evaluated or implemented support for virtual environments, or other Python package managers like `conda` or `poetry` and others. This might break compatibility with applications that use these package managers.
+When the target interpreter owns the reported system package directory, Copa uses its pip to regenerate console commands. If the tooling fallback encounters a package that supplies console commands, it rejects the update because the correct launcher path cannot be guaranteed.
+
+Copa supports packages managed by `pip`, including virtual environments identified by the report. It does not manage environments through Conda or Poetry. With `--ignore-errors`, Copa retains the prior state for a failed batch and reports its packages as unpatched.
 
 #### Replacing PyPI
 
@@ -209,15 +199,13 @@ copa patch \
 
 #### Node.js Limitations
 
-When npm is installed in the image, Copa uses each dependency’s `pkgPath` to locate it under `node_modules`. A missing or unusable path stops patching by default. With `--ignore-errors`, Copa reports the affected package as unpatched and continues.
+Copa uses each dependency’s `pkgPath` to locate it under `node_modules`. A missing or unusable path stops patching by default. With `--ignore-errors`, Copa reports the affected package as unpatched and continues.
 
 A `package.json` outside `node_modules` identifies the application itself. Copa reports the application as unpatched and continues patching its dependencies. To update the application itself, use an image with a fixed application version.
 
 ##### Node.js Dependency Resolution
 
-Like Python, Copa does not perform full dependency resolution. It applies updates based on scanner results without checking for compatibility conflicts.
-
-More importantly, the `npm overrides` strategy is only capable of patching **transitive dependencies** (dependencies of your dependencies). It **cannot** patch a package that is listed as a **direct dependency** in your application's `package.json`. Attempting to do so will result in an `EOVERRIDE` error from `npm`, and the patch for that package will be skipped.
+Copa stages replacement tarballs together and checks the dependency tree before applying them. A replacement that would break the tree is reported as unpatched. When the image lacks npm, Copa uses a tooling container to stage the same checks and copies only the verified package directories back into the image.
 
 ##### Patching Core Tooling (npm, corepack)
 
@@ -575,20 +563,13 @@ Copa supports patching .NET applications by replacing vulnerable DLLs in-place. 
 
 ##### Application Discovery
 
-Copa automatically locates your application by searching for `*.deps.json` files across the entire filesystem, excluding system paths that contain SDK tooling and cached packages:
+Copa uses the reported `*.deps.json` path to identify each application independently. For multi-application images, supply the manifest path for every update. A nonempty path to a DLL or another unsupported file fails validation, even when the image contains only one application.
 
-```
-find / -name "*.deps.json" | grep -v "^/usr/share/" | grep -v "^/usr/local/share/" | grep -v "^/root/.nuget" | grep -v "^/tmp/"
-```
-
-This approach:
-- Works for any deployment location (including custom `-o` output paths)
-- Automatically handles images where apps are deployed to `/app`, `/home`, `/opt`, or any other directory
-- Excludes SDK tools, NuGet cache, and temporary files from discovery
+When a report omits the path, Copa requires exactly one application manifest after excluding SDK tools, the NuGet cache and temporary files. With `--ignore-errors`, unresolved targets remain unpatched and receive no fixed VEX claim.
 
 ##### Patching Process
 
-1. **Discovery**: Searches filesystem for `*.deps.json`, extracts framework version (e.g., `8.0.11`)
+1. Copa locates the application manifest and extracts the framework version (for example, `8.0.11`).
 2. **SDK Container**: Creates temporary SDK container with matching framework version, with a default of `8.0` (e.g., `mcr.microsoft.com/dotnet/sdk:8.0.11`)
 3. **Build Fixed Packages**: Creates temp project with `PackageReference` entries for fixed versions, runs `dotnet publish` to download and compile
 4. **DLL Replacement**: Copies patched DLLs to app directory, only replacing files that already exist (won't add new DLLs)

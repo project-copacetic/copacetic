@@ -282,11 +282,22 @@ copy_info() {
 while read -r N V TOP URL TB SEL <&3; do
   FOUND=0
   if sh -c '` + nodeDownloadScript(`$1`, `$2`) + `' copa-download "$URL" "$TB"; then
+    case "$SEL" in
+    path:*)
+      TARGET=${SEL#path:}
+      EXPECTED=${TARGET%%:*}
+      DIRS=${TARGET#*:}
+      node -e 'const fs=require("fs"), dir=process.argv[1], p=JSON.parse(fs.readFileSync(dir+"/package.json"));
+        if(fs.realpathSync(dir)!==require("path").resolve(dir) || p.name!==process.argv[2] || p.version!==process.argv[3]) process.exit(1)' "$DIRS" "$N" "$EXPECTED" ||
+        { echo "ERROR: unexpected installed package at $DIRS" >&2; exit 1; } ;;
+    *)
     if [ "$TOP" = 1 ]; then
       DIRS="node_modules/$N"
     else
       DIRS=$(find "$FIND_BASE" -type d -path "*/node_modules/$N" 2>/dev/null)
     fi
+    ;;
+    esac
     for dir in $DIRS; do
       case "$dir" in *.copa-new/*) continue ;; esac
       if [ -L "$dir" ]; then
@@ -306,6 +317,9 @@ while read -r N V TOP URL TB SEL <&3; do
         sh -c '` + safeTarExtractScript(`"$1"`, `"$2"`) + `' copa-extract "$TB" "$STAGE" &&
         [ -f "$STAGE/package.json" ]; } ||
         { rm -rf "$STAGE"; echo "ERROR: extraction failed for $N in $dir" >&2; exit 1; }
+      node -e 'const fs=require("fs"), p=JSON.parse(fs.readFileSync(process.argv[1]));
+        if(p.name!==process.argv[2] || p.version!==process.argv[3]) process.exit(1)' "$STAGE/package.json" "$N" "$V" ||
+        { echo "ERROR: unexpected tarball for $N@$V" >&2; exit 1; }
       echo "$N $dir" >> "$R/plan"
       FOUND=$((FOUND+1))
     done

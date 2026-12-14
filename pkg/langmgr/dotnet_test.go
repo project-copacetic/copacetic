@@ -1,8 +1,14 @@
 package langmgr
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/moby/buildkit/client/llb"
+	"github.com/stretchr/testify/require"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -402,4 +408,120 @@ func TestBuildUpdateDepsJsonScript_EmptyUpdates(t *testing.T) {
 	got := dnm.buildUpdateDepsJsonScript(unversioned.LangUpdatePackages{})
 	assert.Equal(t, `echo "No updates to apply to deps.json"`, got,
 		"empty updates should produce a no-op script")
+}
+
+func TestDotnetManifestReadback(t *testing.T) {
+	updates := unversioned.LangUpdatePackages{{Name: "Example", InstalledVersion: "1.0.0", FixedVersion: "1.1.0"}}
+	for _, version := range []string{"", "1.0.0", "1.1.0-beta"} {
+		require.Error(t, validateResolvedDotnetVersions(updates, map[string]string{"example": version}))
+	}
+	require.NoError(t, validateResolvedDotnetVersions(updates, map[string]string{"example": "1.2.0"}))
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq unavailable")
+	}
+	original := `{"targets":{"net":{"Example/1.0.0":{},"App/1":{"dependencies":{"Example":"1.0.0"}}}},"libraries":{"Example/1.0.0":{}}}`
+	generated := `{"targets":{"net":{"Example/1.2.0":{}}},"libraries":{"Example/1.2.0":{}}}`
+	for _, tc := range []struct {
+		name, generated string
+		valid           bool
+	}{
+		{"resolved", generated, true},
+		{"wrong-library", strings.Replace(generated, `"libraries":{"Example/1.2.0"`, `"libraries":{"Example/1.3.0"`, 1), false},
+		{"missing-target", strings.Replace(generated, `"Example/1.2.0":{}`, `"Example/1.2.0":null`, 1), false},
+		{"unsatisfied", strings.Replace(generated, `"Example/1.2.0":{}`, `"Example/1.2.0":{"dependencies":{"Other":"3.0.0"}}`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := (&dotnetManager{}).buildUpdateDepsJsonScript(updates)
+			script = strings.NewReplacer("/output/", "./", "/runtime-tmp/", "./", "/tmp/copa-resolved-keys", "./keys").Replace(script)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "original.deps.json"), []byte(original), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "patch.deps.json"), []byte(tc.generated), 0o600))
+			cmd := exec.Command("sh", "-c", script) //nolint:gosec // exercise the generated manifest updater in a temporary directory
+			cmd.Dir = dir
+			output, err := cmd.CombinedOutput()
+			if !tc.valid {
+				require.Error(t, err, string(output))
+				return
+			}
+			require.NoError(t, err, string(output))
+			data, err := os.ReadFile(filepath.Join(dir, ".copa-resolved-versions"))
+			require.NoError(t, err)
+			assert.Equal(t, "Example/1.2.0\n", string(data))
+		})
+	}
+}
+
+func TestDotnetRequiredRuntimeAssets(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq unavailable")
+	}
+	for _, rid := range []string{"linux-x64", "linux-arm64", "win-x64", "unix-x64"} {
+		t.Run(rid, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, sub := range []string{"app", "output", "tmp"} {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, sub), 0o700))
+			}
+			write := func(name, data string) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+			}
+			write("tmp/app_dir", dir+"/app")
+			write("tmp/deps_file_path", "")
+			write("app/Demo.dll", "old")
+			write("output/Demo.dll", "new")
+			write("output/patch.deps.json", strings.ReplaceAll(`{"targets":{"net":{"Demo/1":{"runtime":{"lib/Demo.dll":{}},
+ "runtimeTargets":{"runtimes/RID/native/new.so":{"rid":"RID","assetType":"native"}}}}}}`, "RID", rid))
+			extract := buildDotnetExtractPlannedAssetsScript([]string{"Demo"})
+			copyAssets := buildDotnetCopyDLLsScript([]string{"Demo"})
+			script := extract + "\n" + strings.Replace(copyAssets, "dotnet --info", "echo RID: linux-x64", 1)
+			script = strings.NewReplacer("/output", dir+"/output", "/tmp/", dir+"/tmp/").Replace(script)
+			cmd := exec.Command("sh", "-c", script) //nolint:gosec // generated fixture script
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if rid == "linux-x64" || rid == "unix-x64" {
+				require.Error(t, err)
+				require.Contains(t, string(out), "Required runtime asset")
+			} else {
+				require.NoError(t, err, string(out))
+			}
+		})
+	}
+}
+
+func TestUnsupportedDotnetPathNeverTriggersDiscovery(t *testing.T) {
+	state := llb.Scratch()
+	for _, pkgPath := range []string{"/app-b/Foo.dll", "app-b/../app-a/App.deps.json", "/app/Bad\nName.deps.json"} {
+		for _, ignore := range []bool{false, true} {
+			manager := &dotnetManager{}
+			updates := unversioned.LangUpdatePackages{{Name: "Foo", PkgPath: pkgPath, FixedVersion: "2.0.0"}}
+			got, _, err := manager.upgradePackages(t.Context(), &state, updates, ignore)
+			if ignore {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "unsupported .NET package path")
+			}
+			require.Same(t, &state, got)
+			outcomes := manager.LastTargetOutcomes()
+			require.Len(t, outcomes, 1)
+			require.Equal(t, unversioned.TargetStatusFailed, outcomes[0].Status)
+			require.Equal(t, pkgPath, outcomes[0].PkgPath)
+		}
+	}
+}
+
+func TestPathlessDotnetDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.NewReplacer("find / -path", "find . -path", "^/tmp/", "^/tmp/", "/tmp/", "./").Replace(dotnetFindDepsScript)
+	for _, file := range []string{"", "App.deps.json", "Other.deps.json"} {
+		if file != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte("{}"), 0o600))
+		}
+		cmd := exec.Command("sh", "-c", script, "discover", "") //nolint:gosec // generated fixture script
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if file == "App.deps.json" {
+			require.NoError(t, err, string(out))
+		} else {
+			require.Error(t, err, string(out))
+		}
+	}
 }

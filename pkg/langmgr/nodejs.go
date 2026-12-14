@@ -20,19 +20,40 @@ import (
 )
 
 const (
-	nodeModulesSegment          = "/node_modules/"
-	npmInstallTimeoutSeconds    = 600
-	npmCheckFile                = "/copa-npm-check"
-	packageJSONDetectFile       = "/copa-package-json-path"
-	globalNodeModulesDetectFile = "/copa-global-node-modules-path"
-	defaultToolingNodeTag       = "lts-alpine" // Latest Active LTS (automatically tracks current LTS version)
-	toolingNodeTemplate         = "docker.io/library/node:%s"
-	npmVersionLatest            = "latest" // Fallback npm version when Node.js version is unknown
+	nodeModulesSegment    = "/node_modules/"
+	npmCheckFile          = "/copa-npm-check"
+	defaultToolingNodeTag = "lts-alpine" // Latest Active LTS (automatically tracks current LTS version)
+	toolingNodeTemplate   = "docker.io/library/node:%s"
+	npmVersionLatest      = "latest" // Fallback npm version when Node.js version is unknown
 )
 
 type nodejsManager struct {
-	config        *buildkit.Config
-	workingFolder string
+	config         *buildkit.Config
+	workingFolder  string
+	targetOutcomes []unversioned.TargetOutcome
+}
+
+func (nm *nodejsManager) LastTargetOutcomes() []unversioned.TargetOutcome {
+	out := make([]unversioned.TargetOutcome, len(nm.targetOutcomes))
+	copy(out, nm.targetOutcomes)
+	return out
+}
+
+func (nm *nodejsManager) HandledPackageTypes() []string {
+	return []string{utils.NodePackages}
+}
+
+func (nm *nodejsManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+	nm.targetOutcomes = append(nm.targetOutcomes, unversioned.TargetOutcome{
+		Type:             u.Type,
+		Name:             u.Name,
+		PkgPath:          u.PkgPath,
+		InstalledVersion: u.InstalledVersion,
+		SelectedVersion:  u.FixedVersion,
+		ObservedVersion:  observed,
+		Status:           status,
+		Reason:           reason,
+	})
 }
 
 // validNodePackageNamePattern defines the regex pattern for valid npm package names
@@ -215,65 +236,6 @@ func isLessThanNodeVersion(v1, v2 string) bool {
 	return ver1.LessThan(ver2)
 }
 
-// getDirectDependencies reads a package.json from the image state and returns a set of its direct dependencies.
-func getDirectDependencies(ctx context.Context, c gwclient.Client, st *llb.State, workDir string) (map[string]bool, error) {
-	deps := make(map[string]bool)
-	pkgJSONPath := filepath.Join(workDir, "package.json")
-
-	reader := st.File(llb.Copy(*st, pkgJSONPath, "/tmp/package.json.out", &llb.CopyInfo{AllowWildcard: true}))
-
-	def, err := reader.Marshal(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal state for reading package.json: %w", err)
-	}
-
-	// Step 1: Solve the state to get a result.
-	result, err := c.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB()})
-	if err != nil {
-		return nil, fmt.Errorf("could not solve for package.json in %s: %w", workDir, err)
-	}
-
-	// Step 2: Get the file reference from the result.
-	ref, err := result.SingleRef()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get reference from solved package.json: %w", err)
-	}
-
-	// Step 3: Read the file from the reference.
-	data, err := ref.ReadFile(ctx, gwclient.ReadRequest{Filename: "/tmp/package.json.out"})
-	if err != nil {
-		return nil, fmt.Errorf("could not read package.json from %s: %w", workDir, err)
-	}
-
-	var pkg struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	if err := json.Unmarshal(data, &pkg); err != nil {
-		return nil, fmt.Errorf("could not parse package.json from %s: %w", workDir, err)
-	}
-
-	for dep := range pkg.Dependencies {
-		deps[dep] = true
-	}
-	for dep := range pkg.DevDependencies {
-		deps[dep] = true
-	}
-
-	return deps, nil
-}
-
-// hasNpmVulnerabilities checks if any updates target npm's dependencies.
-// Returns true if any vulnerability is in npm's dependency tree.
-func hasNpmVulnerabilities(updates unversioned.LangUpdatePackages) bool {
-	for _, u := range updates {
-		if strings.Contains(u.PkgPath, "/node_modules/npm/") {
-			return true
-		}
-	}
-	return false
-}
-
 // selectNpmVersionForNode returns the appropriate npm version for a given Node.js major version.
 // This ensures compatibility between npm and Node.js versions.
 func selectNpmVersionForNode(nodeVersion string) string { //nolint:unused // kept for potential future use
@@ -335,44 +297,6 @@ func selectToolingNodeVersion(detectedVersion string) string {
 	return toolingTag
 }
 
-// extractAppPathsFromUpdates derives application directories from vulnerability PkgPath fields.
-// Example: "var/lib/ghost/versions/6.2.0/node_modules/@babel/runtime/package.json"
-//
-//	-> "/var/lib/ghost/versions/6.2.0".
-func extractAppPathsFromUpdates(updates unversioned.LangUpdatePackages) []string {
-	pathMap := make(map[string]bool)
-
-	for _, u := range updates {
-		if u.PkgPath == "" {
-			continue
-		}
-
-		if strings.Count(u.PkgPath, nodeModulesSegment) > 1 {
-			// This is likely a dependency of a global package, not a user app.
-			// Let the upgradeGlobalPackages function handle it.
-			continue
-		}
-
-		// Ensure leading slash
-		pkgPath := u.PkgPath
-		if !strings.HasPrefix(pkgPath, "/") {
-			pkgPath = "/" + pkgPath
-		}
-
-		// Find node_modules in path and extract everything before it
-		if idx := strings.Index(pkgPath, nodeModulesSegment); idx != -1 {
-			appPath := pkgPath[:idx]
-			pathMap[appPath] = true
-		}
-	}
-
-	var paths []string
-	for p := range pathMap {
-		paths = append(paths, p)
-	}
-	return paths
-}
-
 // appDependencies separates dependency updates from the application's own
 // package.json. Copa can replace packages in node_modules, not the application
 // itself. Keep root manifests out of the installer even in mixed reports.
@@ -380,8 +304,11 @@ func (r *npmReport) appDependencies(updates unversioned.LangUpdatePackages) unve
 	var deps unversioned.LangUpdatePackages
 	for _, u := range updates {
 		pkgPath := "/" + u.PkgPath
+		root, rel, inside := strings.Cut(pkgPath, nodeModulesSegment)
 		switch {
-		case strings.Contains(pkgPath, nodeModulesSegment):
+		case inside && globalNodePrefix(root) && !strings.Contains(rel, nodeModulesSegment) && strings.HasSuffix(rel, "/package.json"):
+			r.appRoots = append(r.appRoots, u.Name)
+		case inside:
 			// Preserve the existing handling of nested dependencies.
 			deps = append(deps, u)
 		case strings.HasSuffix(pkgPath, "/package.json"):
@@ -431,6 +358,7 @@ func (nm *nodejsManager) InstallUpdates(
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
+	nm.targetOutcomes = nil
 	var errPkgsReported []string
 
 	// Filter for Node.js packages only
@@ -486,6 +414,7 @@ func (nm *nodejsManager) InstallUpdates(
 		failedDownloads, upgradeErr = nm.readDownloadFailures(ctx, report)
 	}
 	if upgradeErr != nil {
+		nm.targetOutcomes = nil
 		log.Errorf("Failed to upgrade Node.js packages: %v", upgradeErr)
 		if !ignoreErrors {
 			for _, u := range updatesToAttempt {
@@ -520,6 +449,11 @@ func (nm *nodejsManager) InstallUpdates(
 	// counting them as fixed. This does not fail the run (see reportSkippedPackages).
 	errPkgsReported = utils.DeduplicateStringSlice(append(errPkgsReported, reportSkippedPackages(skipped)...))
 
+	for _, outcome := range nm.targetOutcomes {
+		if outcome.Status != unversioned.TargetStatusVerified && !slices.Contains(errPkgsReported, outcome.Name) {
+			errPkgsReported = append(errPkgsReported, outcome.Name)
+		}
+	}
 	if len(errPkgsReported) > 0 {
 		log.Infof("Node.js packages reported as problematic: %v", errPkgsReported)
 	} else {
@@ -537,104 +471,142 @@ func (nm *nodejsManager) upgradePackages(
 	ignoreErrors bool,
 	report *npmReport,
 ) (*llb.State, error) {
-	// Detect if npm exists in the target image
-	npmExists, detectErr := nm.detectNpm(ctx, currentState)
-	if detectErr != nil {
-		log.Warnf("npm detection encountered an issue; proceeding assuming npm absent: %v", detectErr)
+	hasNpm, _ := nm.detectNpm(ctx, currentState)
+	tooling := ""
+	if !hasNpm {
+		tooling = fmt.Sprintf(toolingNodeTemplate, selectToolingNodeVersion(metadata.NodeVersion))
 	}
-
-	if !npmExists {
-		log.Infof("npm not found in target image. Falling back to tooling container strategy for Node.js updates.")
-		return nm.upgradePackagesWithTooling(ctx, currentState, metadata, updates, ignoreErrors, report)
-	}
-
-	// Separate vulnerabilities into two lists
-	var userAppUpdates unversioned.LangUpdatePackages
-	var globalUpdates unversioned.LangUpdatePackages
-
-	// Get the global root path to distinguish between global and app vulnerabilities.
-	globalNodeModules, _ := nm.detectGlobalNodeModules(ctx, currentState)
-	globalPathSet := make(map[string]bool)
-	for _, p := range globalNodeModules {
-		globalPathSet[p] = true
-	}
-
-	for _, u := range updates {
-		isGlobal := false
-		// Normalize the package path to ensure it has a leading slash
-		pkgPath := u.PkgPath
-		if !strings.HasPrefix(pkgPath, "/") {
-			pkgPath = "/" + pkgPath
-		}
-
-		for pathPrefix := range globalPathSet {
-			if strings.HasPrefix(pkgPath, pathPrefix) || strings.Contains(pkgPath, "/node_modules/npm/") {
-				globalUpdates = append(globalUpdates, u)
-				isGlobal = true
-				break
+	groups := make(map[string]unversioned.LangUpdatePackages)
+	var roots []string
+	for _, u := range report.appDependencies(updates) {
+		root, _, err := npmTarget(&u)
+		if err != nil {
+			nm.recordOutcome(&u, "", unversioned.TargetStatusFailed, err.Error())
+			if !ignoreErrors {
+				return nil, err
 			}
+			continue
 		}
-		if !isGlobal {
-			userAppUpdates = append(userAppUpdates, u)
+		if _, exists := groups[root]; !exists {
+			roots = append(roots, root)
+		}
+		groups[root] = append(groups[root], u)
+	}
+	slices.Sort(roots)
+	state := *currentState
+	for _, root := range roots {
+		batch := groups[root]
+		before := report.snapshot()
+		next, err := nm.patchNodeTree(ctx, &state, root, tooling, batch, report)
+		if err != nil {
+			report.restore(&before)
+			if !ignoreErrors {
+				return nil, fmt.Errorf("patching npm tree %s: %w", root, err)
+			}
+			log.Warnf("Rolling back npm tree %s: %v", root, err)
+			for i := range batch {
+				nm.recordOutcome(&batch[i], "", unversioned.TargetStatusFailed, err.Error())
+			}
+			continue
+		}
+		state = next
+	}
+	return &state, nil
+}
+
+// Only conventional system prefixes imply global ownership. Applications
+// can have their own lib/node_modules tree.
+func globalNodePrefix(root string) bool {
+	switch filepath.Clean(root) {
+	case "/usr/lib", "/usr/local/lib", "/usr/share":
+		return true
+	}
+	return false
+}
+
+// npmTarget binds one report row to the installed copy under its owning root.
+// Paths go in the items file, never into generated shell source.
+func npmTarget(u *unversioned.UpdatePackage) (string, npmReplaceItem, error) {
+	dir := nodePackageDirFromPkgPath(u.PkgPath)
+	root, rel, ok := strings.Cut(dir, nodeModulesSegment)
+	if !ok || strings.ContainsAny(rel, " \t\r\n:*?[]\\") || !strings.HasSuffix(dir, nodeModulesSegment+u.Name) ||
+		u.InstalledVersion == "" || strings.ContainsAny(u.InstalledVersion, " \t\r\n:") {
+		return "", npmReplaceItem{}, fmt.Errorf("invalid npm target %q for %s@%s", u.PkgPath, u.Name, u.InstalledVersion)
+	}
+	if root == "" {
+		root = "/"
+	}
+	// Group dependencies of global packages (including npm) under their
+	// package root, so the tree check sees the owning package.json.
+	if globalNodePrefix(root) && strings.Contains(rel, nodeModulesSegment) {
+		owner, nested, _ := strings.Cut(rel, nodeModulesSegment)
+		root = filepath.Join(root, "node_modules", owner)
+		rel = nested
+	}
+	item := npmReplaceItem{Name: u.Name, Version: u.FixedVersion, Select: "path:" + u.InstalledVersion + ":node_modules/" + rel}
+	return root, item, nil
+}
+
+// patchNodeTree stages and checks all changes together. A tooling image gets
+// an isolated copy of the tree. Only verified target directories go back.
+func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, root, tooling string, batch unversioned.LangUpdatePackages, report *npmReport) (llb.State, error) {
+	state := *current
+	items := make([]npmReplaceItem, 0, len(batch))
+	for _, u := range batch {
+		_, item, err := npmTarget(&u)
+		if err != nil {
+			return state, err
+		}
+		items = append(items, item)
+	}
+	work, workRoot := state, root
+	if tooling != "" {
+		workRoot = "/copa-app"
+		work = llb.Image(tooling).File(llb.Copy(state, filepath.Join(root, "node_modules"), workRoot+"/node_modules", &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+		if _, err := buildkit.ExtractFileFromState(ctx, nm.config.Client, &state, filepath.Join(root, "package.json")); err == nil {
+			work = work.File(llb.Copy(state, filepath.Join(root, "package.json"), workRoot+"/package.json"))
 		}
 	}
-
-	updatedState := *currentState
-
-	userAppUpdates = report.appDependencies(userAppUpdates)
-	appPaths := extractAppPathsFromUpdates(userAppUpdates)
-	if len(appPaths) > 0 {
-		log.Infof("Detected Node.js application paths from vulnerability report: %v", appPaths)
-		for _, appPath := range appPaths {
-			if _, err := getDirectDependencies(ctx, nm.config.Client, &updatedState, appPath); err != nil {
-				log.Warnf("Path %s does not appear to be a valid Node.js project (missing package.json?), skipping.", appPath)
+	staged := report.run(&work, workRoot, items)
+	if err := nm.evaluateState(ctx, &staged); err != nil {
+		return state, err
+	}
+	candidate := staged
+	if tooling != "" {
+		candidate = state
+		for _, u := range batch {
+			dir := nodePackageDirFromPkgPath(u.PkgPath)
+			src := filepath.Join(workRoot, strings.TrimPrefix(dir, root))
+			observed, err := nm.readInstalledNodePackageVersion(ctx, &staged, src, u.Name)
+			if err != nil {
+				return state, err
+			}
+			if observed != u.FixedVersion {
 				continue
 			}
-			log.Infof("Updating packages in %s", appPath)
-			// Pass ONLY the user app updates to the installer.
-			updatedState = nm.installNodePackages(ctx, &updatedState, appPath, userAppUpdates, report)
+			candidate = candidate.File(llb.Rm(dir).Copy(staged, src, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 		}
-	} else {
-		log.Debug("No user application vulnerabilities found to patch.")
 	}
-
-	// --- Process Global Vulnerabilities ---
-	if len(globalUpdates) > 0 {
-		log.Info("Checking for globally installed Node.js packages with vulnerable dependencies...")
-		// Pass ONLY the global updates to the global patcher.
-		// The state is discarded on error, so must be what the replace steps recorded.
-		reportBefore := report.snapshot()
-		globalPatchedState, globalErr := nm.upgradeGlobalPackages(ctx, &updatedState, metadata, globalUpdates, ignoreErrors, report)
-		if globalErr != nil {
-			report.restore(&reportBefore)
-			if !ignoreErrors {
-				return nil, fmt.Errorf("failed to patch global packages: %w", globalErr)
-			}
-			log.Warnf("Failed to patch global packages but continuing due to ignore-errors: %v", globalErr)
+	observed := make([]string, len(batch))
+	for i, u := range batch {
+		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, nodePackageDirFromPkgPath(u.PkgPath), u.Name)
+		if err != nil {
+			return state, err
+		}
+		if version != u.FixedVersion && version != u.InstalledVersion {
+			return state, fmt.Errorf("unexpected version %s at %s", version, u.PkgPath)
+		}
+		observed[i] = version
+	}
+	for i := range batch {
+		u := &batch[i]
+		if observed[i] == u.FixedVersion {
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
 		} else {
-			updatedState = *globalPatchedState
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "installed version unchanged")
 		}
-	} else {
-		log.Debug("No global package vulnerabilities found to patch.")
 	}
-
-	// Clean up npm cache and remove old vulnerable package tarballs
-	// This is crucial to prevent Trivy from detecting old cached vulnerable packages
-	log.Info("Aggressively cleaning npm cache and removing all cached package files")
-	cleanupCmd := `sh -c '` +
-		// Run npm cache clean (may fail if npm not available, that's ok)
-		`npm cache clean --force 2>&1 || echo "WARN: npm cache clean command failed"; ` +
-		// Find and remove ALL .npm cache directories across the entire filesystem
-		`find / -type d -path "*/.npm/_cacache" -prune -exec rm -rf {} \; 2>&1 || echo "WARN: find command for .npm/_cacache failed"; ` +
-		// Also target common known cache locations explicitly
-		`rm -rf /root/.npm 2>&1 || echo "WARN: Failed to remove /root/.npm"; ` +
-		`rm -rf ~/.npm 2>&1 || echo "WARN: Failed to remove ~/.npm"; ` +
-		`rm -rf /home/*/.npm 2>&1 || echo "WARN: Failed to remove /home/*/.npm"; ` +
-		// Remove npm's global cache if it exists
-		`rm -rf /tmp/npm-* 2>&1 || echo "WARN: Failed to remove /tmp/npm-*"'`
-	updatedState = updatedState.Run(llb.Shlex(cleanupCmd), llb.WithProxy(utils.GetProxy())).Root()
-
-	return &updatedState, nil
+	return candidate, nil
 }
 
 // shellQuote wraps s in single quotes and escapes embedded single quotes so it can be
@@ -643,63 +615,71 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
-// installNodePackages updates both direct and transitive dependencies.
-// It uses npm install for direct dependencies and npm overrides for transitive dependencies.
-func (nm *nodejsManager) installNodePackages(
-	ctx context.Context,
-	currentState *llb.State,
-	workDir string,
-	updates unversioned.LangUpdatePackages,
-	report *npmReport,
-) llb.State {
-	if len(updates) == 0 {
-		return *currentState
+// nodePackageDirFromPkgPath resolves the exact package directory from a Trivy
+// PkgPath (e.g. "app/node_modules/a/node_modules/minimatch/package.json" ->
+// "/app/node_modules/a/node_modules/minimatch"). Returns "" when pkgPath does
+// not point to a concrete, normalized package directory under node_modules
+// (rejecting path traversal segments that escape node_modules).
+func nodePackageDirFromPkgPath(pkgPath string) string {
+	if pkgPath == "" || strings.Contains("/"+pkgPath+"/", "/../") || strings.Contains(pkgPath, "\x00") {
+		return ""
 	}
+	p := pkgPath
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimSuffix(p, "/package.json")
+	cleaned := filepath.Clean(p)
+	// Verify containment AFTER cleaning so "../" traversal cannot escape node_modules.
+	if !strings.Contains(cleaned, nodeModulesSegment) || strings.HasSuffix(cleaned, "/node_modules") {
+		return ""
+	}
+	return cleaned
+}
 
-	// Get the direct dependencies from the app's package.json
-	directDeps, err := getDirectDependencies(ctx, nm.config.Client, currentState, workDir)
+// readInstalledNodePackageVersion reads package.json at pkgDir from state and
+// verifies its name matches expectedName, returning the observed version.
+func (nm *nodejsManager) readInstalledNodePackageVersion(ctx context.Context, st *llb.State, pkgDir, expectedName string) (string, error) {
+	if nm.config == nil || nm.config.Client == nil {
+		return "", fmt.Errorf("buildkit client is nil")
+	}
+	data, err := buildkit.ExtractFileFromState(ctx, nm.config.Client, st, filepath.Join(pkgDir, "package.json"))
 	if err != nil {
-		log.Warnf("Could not determine direct dependencies for %s, proceeding without filtering: %v", workDir, err)
+		return "", err
 	}
-
-	state := *currentState
-
-	// Remove devDependencies from package.json to prevent them from being installed
-	// This ensures production images don't include development dependencies
-	log.Debugf("Removing devDependencies from package.json in %s", workDir)
-	removeDevDepsCmd := fmt.Sprintf(
-		`sh -c 'cd -- "$1" && `+
-			`node -e "const fs=require('\''fs'\''); const pkg=JSON.parse(fs.readFileSync('\''package.json'\'')); `+
-			`delete pkg.devDependencies; fs.writeFileSync('\''package.json'\'', JSON.stringify(pkg, null, 2));"' -- %s`,
-		shellQuote(workDir),
-	)
-	state = state.Run(llb.Shlex(removeDevDepsCmd), llb.WithProxy(utils.GetProxy())).Root()
-
-	// == Steps 1 and 2: Replace direct and transitive dependencies via tarball download ==
-	// Direct tarball replacement instead of npm install or npm overrides, which
-	// re-resolve the dependency tree and can introduce new vulnerabilities. Direct
-	// dependencies are replaced in node_modules/<name> only, transitive ones wherever
-	// they are found. All packages are replaced in one step so that packages updated
-	// together are checked against each other's new versions.
-	if items := npmReplaceItems(updates, directDeps, workDir); len(items) > 0 {
-		state = report.run(&state, workDir, items)
+	var pkg struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
 	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return "", err
+	}
+	if expectedName != "" && pkg.Name != expectedName {
+		return "", fmt.Errorf("package name mismatch at %s: got %q want %q", pkgDir, pkg.Name, expectedName)
+	}
+	return pkg.Version, nil
+}
 
-	// == Step 3: Final Cleanup ==
-	log.Infof("Running final cleanup for %s...", workDir)
-	cleanupCmd := fmt.Sprintf(
-		`sh -c 'cd -- "$1" && `+
-			`npm prune --omit=dev --legacy-peer-deps 2>&1 | grep -v "^npm warn" || true && `+
-			`npm dedupe --omit=dev --legacy-peer-deps 2>&1 | grep -v "^npm warn" || true && `+
-			`(rm -rf /root/.npm ~/.npm /home/*/.npm /tmp/npm-* 2>&1 || echo "WARN: Cache cleanup failed")' -- %s`,
-		shellQuote(workDir),
-	)
-	state = state.Run(
-		llb.Shlex(cleanupCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	return state
+// evaluateState forces BuildKit to execute state so failures surface
+// immediately during per-package installation rather than aborting the final
+// image export when --ignore-errors is set.
+func (nm *nodejsManager) evaluateState(ctx context.Context, st *llb.State) error {
+	if nm.config == nil || nm.config.Client == nil {
+		return nil
+	}
+	var marshalOpts []llb.ConstraintsOpt
+	if nm.config.Platform != nil {
+		marshalOpts = append(marshalOpts, llb.Platform(*nm.config.Platform))
+	}
+	def, err := st.Marshal(ctx, marshalOpts...)
+	if err != nil {
+		return err
+	}
+	_, err = nm.config.Client.Solve(ctx, gwclient.SolveRequest{
+		Definition: def.ToPB(),
+		Evaluate:   true,
+	})
+	return err
 }
 
 // detectNpm checks if npm exists in the target image.
@@ -711,294 +691,4 @@ func (nm *nodejsManager) detectNpm(ctx context.Context, currentState *llb.State)
 		return false, nil
 	}
 	return true, nil
-}
-
-// detectPackageJSON finds package.json files in the target image.
-// It uses a two-phase approach:
-// 1. First check common application directories (fast).
-// 2. If nothing found, do a broader filesystem search (slower but comprehensive).
-func (nm *nodejsManager) detectPackageJSON(ctx context.Context, currentState *llb.State) ([]string, error) {
-	// Phase 1: Check common application locations (fast path)
-	candidatePaths := []string{
-		"/app",
-		"/usr/src/app",
-		"/opt/app",
-		"/workspace",
-		"/home/node/app",
-		"/usr/local/lib/node",
-	}
-
-	var findCmd strings.Builder
-	findCmd.WriteString(`sh -c 'paths=""; for dir in`)
-	for _, p := range candidatePaths {
-		fmt.Fprintf(&findCmd, " %s", p)
-	}
-	findCmd.WriteString(`; do if [ -f "$dir/package.json" ]; then paths="$paths $dir"; fi; done; `)
-
-	// Phase 2: If no candidate paths found, do a broader search
-	// Search common root directories but exclude node_modules, .npm cache, etc.
-	findCmd.WriteString(`if [ -z "$paths" ]; then `)
-	findCmd.WriteString(`paths=$(find /var /home /usr /opt -maxdepth 6 -type f -name "package.json" 2>/dev/null | `)
-	findCmd.WriteString(`grep -v "/node_modules/" | grep -v "/.npm/" | grep -v "/test/" | grep -v "/tests/" | `)
-	findCmd.WriteString(`xargs -r dirname | sort -u | tr "\\n" " "); `)
-	findCmd.WriteString(`fi; `)
-
-	findCmd.WriteString(`if [ -n "$paths" ]; then echo "$paths" > `)
-	findCmd.WriteString(packageJSONDetectFile)
-	findCmd.WriteString(`; fi'`)
-
-	detected := currentState.Run(llb.Shlex(findCmd.String())).Root()
-	pathBytes, err := buildkit.ExtractFileFromState(ctx, nm.config.Client, &detected, packageJSONDetectFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to detect package.json files: %w", err)
-	}
-
-	pathsStr := strings.TrimSpace(string(pathBytes))
-	if pathsStr == "" {
-		return nil, nil
-	}
-
-	return strings.Fields(pathsStr), nil
-}
-
-// detectGlobalNodeModules finds globally installed npm packages in the target image.
-// It looks for the global node_modules directory and returns root-level package paths.
-func (nm *nodejsManager) detectGlobalNodeModules(ctx context.Context, currentState *llb.State) ([]string, error) {
-	// Find global node_modules path using npm root -g
-	// Then find all root-level packages (depth 1) with package.json
-	findCmd := fmt.Sprintf(
-		`sh -c 'if command -v npm >/dev/null 2>&1; then globalRoot=$(npm root -g 2>/dev/null); `+
-			`if [ -d "$globalRoot" ]; then find "$globalRoot" -mindepth 1 -maxdepth 1 -type d `+
-			`-exec sh -c "[ -f \"{}/package.json\" ] && echo \"{} \"" \; | tr -d \"\\n\" > %s; fi; fi'`,
-		globalNodeModulesDetectFile,
-	)
-
-	detected := currentState.Run(llb.Shlex(findCmd)).Root()
-	pathBytes, err := buildkit.ExtractFileFromState(ctx, nm.config.Client, &detected, globalNodeModulesDetectFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to detect global node_modules: %w", err)
-	}
-
-	pathsStr := strings.TrimSpace(string(pathBytes))
-	if pathsStr == "" {
-		return nil, nil
-	}
-
-	return strings.Fields(pathsStr), nil
-}
-
-// upgradePackagesWithTooling performs Node.js package upgrades using an external tooling container.
-func (nm *nodejsManager) upgradePackagesWithTooling(
-	ctx context.Context,
-	currentState *llb.State,
-	metadata *unversioned.Metadata,
-	updates unversioned.LangUpdatePackages,
-	ignoreErrors bool,
-	report *npmReport,
-) (*llb.State, error) {
-	// Try to detect package.json locations even without npm
-	pkgJSONPaths, err := nm.detectPackageJSON(ctx, currentState)
-	if err != nil || len(pkgJSONPaths) == 0 {
-		// If we can't detect any package.json files, this image doesn't have a Node.js app
-		// But we should still check for globally installed packages
-		log.Warn("No Node.js application detected in image (no package.json found).")
-		log.Info("Checking for globally installed Node.js packages...")
-
-		// Try to patch global packages even without an app
-		reportBefore := report.snapshot()
-		globalState, globalErr := nm.upgradeGlobalPackages(ctx, currentState, metadata, updates, ignoreErrors, report)
-		if globalErr != nil {
-			// The state is discarded on error, so must be what the replace steps recorded.
-			report.restore(&reportBefore)
-			if !ignoreErrors {
-				return nil, fmt.Errorf("failed to patch global packages: %w", globalErr)
-			}
-			log.Warnf("Failed to patch global packages: %v", globalErr)
-		}
-		return globalState, nil
-	}
-
-	// Select tooling image version based on detected Node.js version
-	toolingTag := selectToolingNodeVersion(metadata.NodeVersion)
-	toolingImage := fmt.Sprintf(toolingNodeTemplate, toolingTag)
-	if metadata.NodeVersion != "" {
-		log.Infof("Using tooling image %s for Node.js package operations (detected version: %s)", toolingImage, metadata.NodeVersion)
-	} else {
-		log.Infof("Using tooling image %s for Node.js package operations (no version detected, using LTS)", toolingImage)
-	}
-
-	state := *currentState
-
-	// For each package.json location, use a tooling container to update packages
-	for _, pkgPath := range pkgJSONPaths {
-		log.Infof("Attempting to update packages in %s using tooling container", pkgPath)
-
-		// Build install command in tooling container
-		var pkgSpecs []string
-		for _, u := range updates {
-			if u.FixedVersion != "" {
-				pkgSpecs = append(pkgSpecs, fmt.Sprintf("%s@%s", u.Name, u.FixedVersion))
-			}
-		}
-
-		if len(pkgSpecs) == 0 {
-			continue
-		}
-
-		// Copy package.json and package-lock.json to tooling container, install, then copy back
-		toolingInstallCmd := fmt.Sprintf(
-			`sh -c 'npm install --save --save-exact --no-audit --timeout=%d %s && npm install --package-lock-only --no-audit'`,
-			npmInstallTimeoutSeconds, strings.Join(pkgSpecs, " "))
-
-		// Create a tooling state that copies the package files, installs, and we copy back
-		toolingState := llb.Image(toolingImage)
-		toolingState = toolingState.File(
-			llb.Copy(state, pkgPath+"/package.json", "/app/package.json", &llb.CopyInfo{}),
-		)
-		toolingState = toolingState.File(
-			llb.Copy(state, pkgPath+"/package-lock.json", "/app/package-lock.json", &llb.CopyInfo{}),
-		)
-		toolingState = toolingState.Dir("/app").Run(
-			llb.Shlex(toolingInstallCmd),
-			llb.WithProxy(utils.GetProxy()),
-		).Root()
-
-		// Copy the updated node_modules and package files back
-		state = state.File(
-			llb.Copy(toolingState, "/app/node_modules", pkgPath+"/node_modules", &llb.CopyInfo{CopyDirContentsOnly: false, CreateDestPath: true}),
-		)
-		state = state.File(
-			llb.Copy(toolingState, "/app/package.json", pkgPath+"/package.json", &llb.CopyInfo{}),
-		)
-		state = state.File(
-			llb.Copy(toolingState, "/app/package-lock.json", pkgPath+"/package-lock.json", &llb.CopyInfo{}),
-		)
-	}
-
-	return &state, nil
-}
-
-// upgradeGlobalPackages patches globally installed npm packages (like eslint, pnpm) that have vulnerable dependencies.
-// This handles packages in the global node_modules directory (e.g., /usr/local/lib/node_modules/).
-//
-// Strategy: Replace vulnerable packages by downloading fixed-version tarballs from the npm registry
-// and extracting them directly into node_modules, avoiding npm install which re-resolves the
-// dependency tree and can introduce new vulnerabilities.
-func (nm *nodejsManager) upgradeGlobalPackages(
-	ctx context.Context,
-	currentState *llb.State,
-	metadata *unversioned.Metadata,
-	updates unversioned.LangUpdatePackages,
-	ignoreErrors bool,
-	report *npmReport,
-) (*llb.State, error) {
-	state := *currentState
-
-	// Check if npm itself has vulnerabilities - if so, replace the specific vulnerable
-	// packages within npm's node_modules via direct tarball download, instead of
-	// upgrading npm entirely (which re-resolves npm's dependency tree and can
-	// introduce new vulnerabilities).
-	if hasNpmVulnerabilities(updates) {
-		log.Info("Detected vulnerabilities in npm dependencies. Replacing vulnerable packages within npm...")
-
-		// Filter out npm-internal vulnerable packages for tarball replacement
-		var npmUpdates unversioned.LangUpdatePackages
-		var nonNpmUpdates unversioned.LangUpdatePackages
-		for _, u := range updates {
-			if strings.Contains(u.PkgPath, "/node_modules/npm/") {
-				npmUpdates = append(npmUpdates, u)
-			} else {
-				nonNpmUpdates = append(nonNpmUpdates, u)
-			}
-		}
-
-		// Replace vulnerable packages within npm's node_modules, all in one step.
-		if items := npmReplaceItems(npmUpdates, nil, "npm's node_modules"); len(items) > 0 {
-			state = report.run(&state, "", items)
-		}
-
-		updates = nonNpmUpdates
-
-		// If no more updates after filtering npm, we're done
-		if len(updates) == 0 {
-			log.Info("All vulnerabilities were in npm dependencies, which have been addressed by upgrading npm")
-			return &state, nil
-		}
-	}
-
-	// Detect global node_modules packages
-	globalPkgPaths, err := nm.detectGlobalNodeModules(ctx, &state)
-	if err != nil || len(globalPkgPaths) == 0 {
-		log.Debug("No global Node.js packages detected, skipping global patching")
-		return &state, nil
-	}
-
-	log.Infof("Detected %d globally installed Node.js package(s): %v", len(globalPkgPaths), globalPkgPaths)
-
-	var filteredGlobalPkgPaths []string
-	for _, pkgPath := range globalPkgPaths {
-		pkgName := filepath.Base(pkgPath)
-		if pkgName == "npm" || pkgName == "corepack" {
-			log.Infof("Skipping patching of core Node.js infrastructure package: %s", pkgName)
-			continue
-		}
-		filteredGlobalPkgPaths = append(filteredGlobalPkgPaths, pkgPath)
-	}
-	if len(filteredGlobalPkgPaths) == 0 {
-		log.Debug("No user-installed global packages to patch.")
-		return &state, nil
-	}
-
-	// Get unique updates
-	nodeComparer := VersionComparer{isValidNodeVersion, isLessThanNodeVersion}
-	uniqueUpdates, err := GetUniqueLatestUpdates(updates, nodeComparer, ignoreErrors)
-	if err != nil && !ignoreErrors {
-		return nil, fmt.Errorf("failed to get unique updates for global packages: %w", err)
-	}
-	if len(uniqueUpdates) == 0 {
-		log.Info("No valid Node.js package updates to apply to global packages")
-		return &state, nil
-	}
-
-	// For each globally installed package, handle both direct and transitive dependencies
-	for _, pkgPath := range filteredGlobalPkgPaths {
-		pkgName := ""
-		if idx := strings.LastIndex(pkgPath, "/"); idx != -1 {
-			pkgName = pkgPath[idx+1:]
-		}
-
-		log.Infof("Updating vulnerable dependencies in global package: %s at %s", pkgName, pkgPath)
-
-		// Get direct dependencies for this specific global package
-		directDeps, err := getDirectDependencies(ctx, nm.config.Client, &state, pkgPath)
-		if err != nil {
-			log.Warnf("Could not determine direct dependencies for global package %s, proceeding without filtering.", pkgName)
-		}
-
-		// Remove devDependencies from package.json to prevent them from being installed
-		// This ensures global packages don't include development dependencies
-		log.Debugf("Removing devDependencies from package.json for global package %s", pkgName)
-		removeDevDepsCmd := fmt.Sprintf(
-			`sh -c 'cd -- "$1" && `+
-				`node -e "const fs=require('\''fs'\''); const pkg=JSON.parse(fs.readFileSync('\''package.json'\'')); `+
-				`delete pkg.devDependencies; fs.writeFileSync('\''package.json'\'', JSON.stringify(pkg, null, 2));"' -- %s`,
-			shellQuote(pkgPath),
-		)
-		state = state.Run(llb.Shlex(removeDevDepsCmd), llb.WithProxy(utils.GetProxy())).Root()
-
-		// Replace direct (top-level only) and transitive dependencies via tarball download,
-		// all in one step, instead of npm overrides which re-resolve the entire tree.
-		items := npmReplaceItems(uniqueUpdates, directDeps, "global package "+pkgName)
-		if len(items) > 0 {
-			state = report.run(&state, pkgPath, items)
-		}
-
-		if len(items) > 0 {
-			log.Infof("Successfully updated dependencies in global package: %s", pkgName)
-		} else {
-			log.Infof("No applicable dependency updates for global package '%s'", pkgName)
-		}
-	}
-
-	return &state, nil
 }
