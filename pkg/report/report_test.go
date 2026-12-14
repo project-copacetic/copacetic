@@ -314,6 +314,7 @@ func TestTryParseScanReportPluginLibraryPatchLevel(t *testing.T) {
 		wantFixed []string // per row, in report order
 	}{
 		{"split fixes for one advisory credit both rows", row("requests", "2.31.1", "CVE-1") + "," + row("requests", "3.0.0", "CVE-1"), utils.PatchTypeMajor, []string{"2.31.1", "2.31.1"}},
+		{"unset level preserves separate plugin pins for the same advisory", row("requests", "2.32.0", "CVE-1") + "," + row("requests", "3.0.0", "CVE-1"), "", []string{"2.32.0", "3.0.0"}},
 		{"flag unset keeps the plugin's minor bump", row("requests", "2.32.0", "CVE-1"), "", []string{"2.32.0"}},
 		{"flag unset picks a patch from several candidates", row("requests", "2.31.1, 2.32.0", "CVE-1"), "", []string{"2.31.1"}},
 		{"explicit patch skips a minor-only fix", row("requests", "2.32.0", "CVE-1"), utils.PatchTypePatch, []string{""}},

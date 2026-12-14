@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -72,9 +71,10 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 	// duplicate scanner rows for the same CVE cannot skew coverage selection.
 	type pkgKey struct{ name, pkgType, installed, pkgPath string }
 	type pkgAdvisories struct {
-		byID   map[string]string
-		ids    []string
-		unIDed []string
+		hasAlternatives bool
+		byID            map[string]string
+		ids             []string
+		unIDed          []string
 	}
 	byPkg := make(map[pkgKey]*pkgAdvisories)
 	for i := range updates {
@@ -87,6 +87,11 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if pa == nil {
 			pa = &pkgAdvisories{byID: make(map[string]string)}
 			byPkg[k] = pa
+		}
+		// Only scanner-provided lists require a default policy. Joining
+		// separate pins for attribution must not change an unset level.
+		if strings.Contains(u.FixedVersion, ",") {
+			pa.hasAlternatives = true
 		}
 		if u.VulnerabilityID == "" {
 			pa.unIDed = append(pa.unIDed, u.FixedVersion)
@@ -123,7 +128,7 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		fixedVersions := candidates[k]
 		level := libraryPatchLevel
 		if level == "" {
-			if !slices.ContainsFunc(fixedVersions, func(v string) bool { return strings.Contains(v, ",") }) {
+			if !byPkg[k].hasAlternatives {
 				continue
 			}
 			level = utils.PatchTypePatch
