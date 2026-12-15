@@ -40,6 +40,9 @@ var probeDPKGScript []byte
 //go:embed scripts/finalize_dpkg_status.sh
 var finalizeDPKGStatusScript []byte
 
+//go:embed scripts/update_ca_certificates_shim.sh
+var updateCACertificatesShimScript []byte
+
 const (
 	dpkgLibPath        = "/var/lib/dpkg"
 	dpkgStatusPath     = dpkgLibPath + "/status"
@@ -1998,7 +2001,8 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 
 	updated = updated.
 		File(llb.Mkfile("/download.sh", 0o555, aptGetDownloadScript)).
-		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript))
+		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript)).
+		File(llb.Mkfile("/update_ca_certificates_shim.sh", 0o555, updateCACertificatesShimScript))
 
 	// Always base the temporary target root on the currently supplied image. In
 	// particular, a second Copa run must use the already-patched dpkg status and
