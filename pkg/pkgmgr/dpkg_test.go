@@ -3664,9 +3664,12 @@ func TestPruneStaleStatusdScript(t *testing.T) {
 		"Package: libexpat1\nVersion: 2.9.0-1~deb13u1+dhi5\nArchitecture: arm64\nStatus: install ok installed\n\n" +
 		"Package: libattr1\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.5.2-3+deb13u0+dhi2\n\n" +
 		"Package: tzdata\nStatus: install ok installed\nArchitecture: all\nVersion: 2026f-0+deb13u1+dhi0\n\n" +
-		"Package: multi\nArchitecture: amd64\nVersion: 1\n\n" +
-		"Package: multi\nArchitecture: arm64\nVersion: 2\n\n" +
-		"Package: noarch\nVersion: 3\n"
+		"Package: multi\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n" +
+		"Package: multi\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: noarch\nStatus: install ok installed\nVersion: 3\n\n" +
+		"Package: cfgonly\nStatus: deinstall ok config-files\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: halfinst\nStatus: install ok half-installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: nostatus\nArchitecture: arm64\nVersion: 2\n"
 
 	tests := []struct {
 		name     string
@@ -3711,6 +3714,23 @@ func TestPruneStaleStatusdScript(t *testing.T) {
 				{name: "noarch", contents: "Package: noarch\nVersion: 3\n"},
 			},
 			wantKept: []string{"noarch"},
+		},
+		{
+			name: "keeps records when status lists the other version but it is not installed",
+			records: []statusDirTestRecord{
+				{name: "cfgonly", contents: "Package: cfgonly\nArchitecture: arm64\nVersion: 1\n", md5sums: true},
+				{name: "halfinst", contents: "Package: halfinst\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "nostatus", contents: "Package: nostatus\nArchitecture: arm64\nVersion: 1\n"},
+			},
+			wantKept: []string{"cfgonly", "cfgonly.md5sums", "halfinst", "nostatus"},
+		},
+		{
+			name: "a name:arch record without Architecture uses the architecture from its name",
+			records: []statusDirTestRecord{
+				{name: "libc6:amd64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+				{name: "libc6:arm64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+			},
+			wantKept: []string{"libc6:amd64", "libc6:amd64.md5sums"},
 		},
 		{
 			name: "skips file names that are not plain package names",
