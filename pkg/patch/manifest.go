@@ -105,12 +105,40 @@ func createMultiPlatformManifest(
 	if err != nil {
 		return fmt.Errorf("invalid target reference %s: %w", imageName.String(), err)
 	}
+
+	// Preserved platforms still point at the source repository. Registries reject
+	// an index whose child manifests are not present in the target repository
+	// ("blob unknown"), so copy those children (with their blobs) first. Patched
+	// platforms were already pushed to the target repository by BuildKit.
+	if err := copyPreservedSources(ctx, resolver, srcRefs, target); err != nil {
+		return err
+	}
+
 	err = resolver.Push(ctx, target, desc, idxBytes)
 	if err != nil {
 		return fmt.Errorf("failed to push multi-platform manifest list: %w", err)
 	}
 
 	log.Infof("Successfully pushed multi-platform manifest list to %s", imageName.String())
+	return nil
+}
+
+// copyPreservedSources copies every source that lives outside the target
+// repository into it, so the pushed index only references content the target
+// registry already has.
+func copyPreservedSources(ctx context.Context, resolver *imagetools.Resolver, srcs []*imagetools.Source, target *imagetools.Location) error {
+	if !target.IsRegistry() {
+		return nil
+	}
+	for _, src := range srcs {
+		if !src.Ref.IsRegistry() || src.Ref.Named().Name() == target.Named().Name() {
+			continue
+		}
+		log.Infof("Copying preserved platform %s to %s", src.Ref.String(), target.Named().Name())
+		if err := resolver.Copy(ctx, src, target); err != nil {
+			return fmt.Errorf("failed to copy preserved platform %s to %s: %w", src.Ref.String(), target.Named().Name(), err)
+		}
+	}
 	return nil
 }
 
