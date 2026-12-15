@@ -36,17 +36,30 @@ case "$bundle_real" in
     *) echo "certificate bundle escapes the mounted root: $target_bundle" >&2; exit 1 ;;
 esac
 
-# Prints a certificate file, adding the trailing newline update-ca-certificates
-# guarantees between certificates.
+# Appends a certificate file to the new bundle, adding the trailing newline
+# update-ca-certificates guarantees between certificates. Sources are resolved
+# the way the target would see them and must be regular files inside the target
+# root, so ".." entries and absolute symlinks cannot pull in the tooling image's
+# own files.
 append_certificate() {
-    cat "$1"
-    if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then
-        printf '\n'
+    cert_real=$(readlink -f "$1" 2>/dev/null || true)
+    case "$cert_real" in
+        "$root_real"/*) ;;
+        *) echo "W: skipping $1: not inside the target root." >&2; return 0 ;;
+    esac
+    if [ ! -f "$cert_real" ]; then
+        echo "W: skipping $1: not a regular file." >&2
+        return 0
+    fi
+    cat "$cert_real" >> "$new_bundle"
+    if [ -s "$cert_real" ] && [ -n "$(tail -c 1 "$cert_real")" ]; then
+        printf '\n' >> "$new_bundle"
     fi
 }
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+bundle_tmp=
+trap 'rm -rf "$scratch"; [ -z "$bundle_tmp" ] || rm -f "$bundle_tmp"' EXIT
 
 certs_dir="$DPKG_ROOT/usr/share/ca-certificates"
 local_certs_dir="$DPKG_ROOT/usr/local/share/ca-certificates"
@@ -55,16 +68,17 @@ new_bundle="$scratch/ca-certificates.crt"
 
 sed -e '/^$/d' -e '/^#/d' -e '/^!/d' "$postinst_conf" > "$scratch/enabled"
 while IFS= read -r crt; do
-    if [ ! -f "$certs_dir/$crt" ]; then
+    if [ ! -e "$certs_dir/$crt" ]; then
         echo "W: $certs_dir/$crt not found, but listed in $postinst_conf." >&2
         continue
     fi
-    append_certificate "$certs_dir/$crt" >> "$new_bundle"
+    append_certificate "$certs_dir/$crt"
 done < "$scratch/enabled"
 if [ -d "$local_certs_dir" ]; then
-    find -L "$local_certs_dir" -type f -name '*.crt' | sort > "$scratch/local"
+    # No -L: symlinks are listed as links and vetted by append_certificate.
+    find "$local_certs_dir" \( -type f -o -type l \) -name '*.crt' | sort > "$scratch/local"
     while IFS= read -r crt; do
-        append_certificate "$crt" >> "$new_bundle"
+        append_certificate "$crt"
     done < "$scratch/local"
 fi
 
@@ -73,8 +87,11 @@ if [ ! -s "$new_bundle" ]; then
     exit 1
 fi
 
+# Replace the bundle atomically so a failed copy cannot leave it missing.
 mode=$(stat -c %a "$bundle_real" 2>/dev/null || stat -f %Lp "$bundle_real")
-rm -f "$bundle_real"
-cp "$new_bundle" "$bundle_real"
-chmod "$mode" "$bundle_real"
+bundle_tmp=$(mktemp "$(dirname "$bundle_real")/.ca-certificates.crt.XXXXXX")
+cp "$new_bundle" "$bundle_tmp"
+chmod "$mode" "$bundle_tmp"
+mv -f "$bundle_tmp" "$bundle_real"
+bundle_tmp=
 echo "Rebuilt $target_bundle from $certs_dir"

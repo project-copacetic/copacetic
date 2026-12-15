@@ -3825,3 +3825,108 @@ update-ca-certificates --hooksdir ""
 	assert.Contains(t, string(shimUsed), "maintainer-shims/update-ca-certificates")
 	assert.NoDirExists(t, filepath.Join(downloadDir, "maintainer-shims"), "the shim must not outlive the installation")
 }
+
+func TestUpdateCACertificatesShimKeepsSourcesInsideTargetRoot(t *testing.T) {
+	const (
+		goodCert    = "-----BEGIN CERTIFICATE-----\ngood\n-----END CERTIFICATE-----\n"
+		outsideCert = "-----BEGIN CERTIFICATE-----\ntooling\n-----END CERTIFICATE-----\n"
+		innerCert   = "-----BEGIN CERTIFICATE-----\ninner\n-----END CERTIFICATE-----\n"
+	)
+	write := func(t *testing.T, path, contents string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+	}
+	setup := func(t *testing.T) (root, outside, conf string) {
+		t.Helper()
+		base := t.TempDir()
+		root = filepath.Join(base, "root")
+		outside = filepath.Join(base, "tooling.crt")
+		write(t, outside, outsideCert)
+		write(t, filepath.Join(root, "usr/share/ca-certificates/mozilla/good.crt"), goodCert)
+		write(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale\n")
+		write(t, filepath.Join(root, "usr/sbin/update-ca-certificates"), "#!/bin/sh\nexit 0\n")
+		require.NoError(t, os.Chmod(filepath.Join(root, "usr/sbin/update-ca-certificates"), 0o700))
+		conf = filepath.Join(base, "ca-certificates.conf")
+		return root, outside, conf
+	}
+	run := func(t *testing.T, root, conf string) string {
+		t.Helper()
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+		})
+		require.NoError(t, err, "script output: %s", output)
+		return string(output)
+	}
+
+	t.Run("skips configuration entries that climb out of the root", func(t *testing.T) {
+		root, outside, conf := setup(t)
+		rel, err := filepath.Rel(filepath.Join(root, "usr/share/ca-certificates"), outside)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"+rel+"\n"), 0o600))
+		output := run(t, root, conf)
+		assert.Contains(t, output, "not inside the target root")
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert)
+	})
+
+	t.Run("skips absolute symlinks that resolve in the tooling image", func(t *testing.T) {
+		root, outside, conf := setup(t)
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/share/ca-certificates/mozilla/link.crt")))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/share/ca-certificates/mozilla/dir")))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/local/share/ca-certificates"), 0o750))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/local/share/ca-certificates/local-link.crt")))
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\nmozilla/link.crt\n"), 0o600))
+		output := run(t, root, conf)
+		assert.Contains(t, output, "not inside the target root")
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert)
+	})
+
+	t.Run("follows symlinks that stay inside the root", func(t *testing.T) {
+		root, _, conf := setup(t)
+		write(t, filepath.Join(root, "etc/ssl/inner.crt"), innerCert)
+		require.NoError(t, os.Symlink("../../../../etc/ssl/inner.crt", filepath.Join(root, "usr/share/ca-certificates/mozilla/rel.crt")))
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\nmozilla/rel.crt\n"), 0o600))
+		run(t, root, conf)
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert+innerCert)
+	})
+
+	t.Run("keeps the old bundle when the copy fails", func(t *testing.T) {
+		root, _, conf := setup(t)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"), 0o600))
+		binDir := t.TempDir()
+		writeTestExecutable(t, binDir, "cp", "#!/bin/sh\nexit 1\n")
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"PATH":      binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+		})
+		require.Error(t, err, "script output: %s", output)
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale\n")
+		entries, err := os.ReadDir(filepath.Join(root, "etc/ssl/certs"))
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "no temporary file may be left next to the bundle")
+	})
+
+	t.Run("replaces the bundle through a rename in its own directory", func(t *testing.T) {
+		root, _, conf := setup(t)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"), 0o600))
+		bundle := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+		require.NoError(t, os.Chmod(bundle, 0o555))
+		binDir := t.TempDir()
+		mvLog := filepath.Join(t.TempDir(), "mv.log")
+		writeTestExecutable(t, binDir, "mv", "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$MV_LOG\"\nexec /bin/mv \"$@\"\n")
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"PATH":      binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf, "MV_LOG": mvLog,
+		})
+		require.NoError(t, err, "script output: %s", output)
+		logged, err := os.ReadFile(mvLog)
+		require.NoError(t, err)
+		realBundle, err := filepath.EvalSymlinks(bundle)
+		require.NoError(t, err)
+		assert.Contains(t, string(logged), filepath.Dir(realBundle)+"/.ca-certificates.crt.")
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(string(logged)), realBundle))
+		info, err := os.Stat(bundle)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o555), info.Mode().Perm())
+	})
+}
