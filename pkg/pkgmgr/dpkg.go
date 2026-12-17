@@ -42,7 +42,7 @@ var finalizeDPKGStatusScript []byte
 
 const (
 	dpkgLibPath        = "/var/lib/dpkg"
-	dpkgStatusPath     = dpkgLibPath + "/status"
+	dpkgStatusPath     = DPKGStatusPath
 	dpkgStatusFolder   = dpkgLibPath + "/status.d"
 	chiselManifestPath = "/var/lib/chisel/manifest.wall"
 	dpkgDownloadPath   = "/copa-dpkg-downloads"
@@ -193,7 +193,7 @@ func (dm *dpkgManager) currentImageState() llb.State {
 }
 
 func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (*llb.State, []string, error) {
-	// Native Chisel metadata has highest precedence. Detect it directly before
+	// Native Chisel takes precedence without a report. Detect it before
 	// resolving an apt tooling image so native images never depend on target
 	// binaries or on the availability of a matching apt container.
 	currentState := dm.currentImageState()
@@ -201,7 +201,16 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	if err != nil {
 		return nil, nil, fmt.Errorf("probing for native Chisel manifest %s: %w", chiselManifestPath, err)
 	}
-	if hasNativeManifest {
+	if hasNativeManifest && manifest != nil {
+		hasStatus, err := stateFileExists(ctx, dm.config.Client, &currentState, dpkgStatusPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("probing for full dpkg status: %w", err)
+		}
+		if !hasStatus {
+			return nil, nil, ErrNativeChiselTargetedPatch
+		}
+	}
+	if hasNativeManifest && manifest == nil {
 		dm.installationMode = dpkgInstallationModeNativeChisel
 		log.Infof("Detected Debian installation mode: %s", dm.installationMode)
 		return dm.installNativeChiselUpdates(ctx, manifest)
@@ -218,7 +227,7 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	if _, err := tryImage(ctx, toolImageName, dm.config.Client, imagePlatform); err != nil {
 		toolImageName = getAPTImageName(dm.osType, dm.osVersion, false)
 	}
-	if err := dm.probeDPKGStatus(ctx, toolImageName, imagePlatform); err != nil {
+	if err := dm.probeDPKGStatus(ctx, toolImageName, imagePlatform, manifest != nil); err != nil {
 		return nil, nil, err
 	}
 
@@ -339,6 +348,15 @@ func isStateFileNotFound(err error, path string) bool {
 	return strings.Contains(errText, path) || strings.Contains(errText, strings.ToLower(filepath.Base(path)))
 }
 
+// A report can target the full inventory on a dual-marker image. Keep
+// the normal tool and administrative-state checks for that inventory.
+func classifyDPKGForPatch(result dpkgProbeResult, targeted bool) (dpkgInstallationMode, error) {
+	if targeted && result.hasStatus {
+		result.hasManifest = false
+	}
+	return classifyDPKGInstallationMode(result)
+}
+
 func classifyDPKGInstallationMode(result dpkgProbeResult) (dpkgInstallationMode, error) {
 	switch {
 	case result.hasManifest:
@@ -436,7 +454,7 @@ func parseDPKGProbeResult(b []byte) (dpkgProbeResult, error) {
 // Probe the target without invoking its shell or any of its binaries. A
 // temporary BusyBox from the tooling image executes the probe and only checks
 // target tool paths for executability.
-func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, platform *ocispecs.Platform) error {
+func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, platform *ocispecs.Platform, targeted bool) error {
 	imageStateCurrent := dm.currentImageState()
 
 	toolingBase := llb.Image(toolImage,
@@ -487,7 +505,7 @@ func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, pl
 		return fmt.Errorf("parsing Debian metadata probe results: %w", err)
 	}
 
-	mode, err := classifyDPKGInstallationMode(probeResult)
+	mode, err := classifyDPKGForPatch(probeResult, targeted)
 	if err != nil {
 		return err
 	}

@@ -172,6 +172,34 @@ func StateFileExists(ctx context.Context, c gwclient.Client, state *llb.State, p
 	return true, nil
 }
 
+// CheckTargetedNativeChiselForReport rejects report-driven patching only for
+// images whose native Chisel manifest is not accompanied by a full dpkg status
+// file. Microsoft .NET chiseled images carry both markers and must use the
+// apt-less targeted path (#1730).
+func CheckTargetedNativeChiselForReport(
+	ctx context.Context,
+	c gwclient.Client,
+	state *llb.State,
+	platform *ispec.Platform,
+) error {
+	manifestExists, err := StateFileExists(ctx, c, state, platform, pkgmgr.NativeChiselManifestPath)
+	if err != nil {
+		return fmt.Errorf("inspect target image for native Chisel metadata: %w", err)
+	}
+	if !manifestExists {
+		return nil
+	}
+
+	statusExists, err := StateFileExists(ctx, c, state, platform, pkgmgr.DPKGStatusPath)
+	if err != nil {
+		return fmt.Errorf("inspect target image for full dpkg status: %w", err)
+	}
+	if statusExists {
+		return nil
+	}
+	return pkgmgr.ErrNativeChiselTargetedPatch
+}
+
 func statePathStat(
 	ctx context.Context,
 	c gwclient.Client,

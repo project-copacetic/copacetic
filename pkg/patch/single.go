@@ -43,7 +43,7 @@ const (
 )
 
 var (
-	errNativeChiselTargetedPatch = errors.New(pkgmgr.NativeChiselTargetedPatchError)
+	errNativeChiselTargetedPatch = pkgmgr.ErrNativeChiselTargetedPatch
 	localSourceIndex             = utils.LocalImageIndex
 	localStoreKeepsManifests     = utils.LocalImageStoreKeepsManifests
 )
@@ -832,7 +832,7 @@ func prepareOCISourceSolve(solveOpt *client.SolveOpt, source *ocilayout.Source) 
 }
 
 func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuildClient, image string, platform *ispec.Platform, source *ocilayout.Source) error {
-	var manifestExists bool
+	var preflightErr error
 	solveOpt := authenticatedSolveOpt()
 	if source != nil {
 		source.AddToSolveOpt(&solveOpt)
@@ -843,25 +843,18 @@ func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuild
 			return nil, err
 		}
 
-		manifestExists, err = common.StateFileExists(
+		preflightErr = common.CheckTargetedNativeChiselForReport(
 			ctx,
 			c,
 			currentSuppliedImageState(config),
 			platform,
-			pkgmgr.NativeChiselManifestPath,
 		)
-		if err != nil {
-			return nil, err
-		}
 		return gwclient.NewResult(), nil
 	}, nil)
 	if err != nil {
 		return fmt.Errorf("inspect target image for native Chisel metadata: %w", err)
 	}
-	if manifestExists {
-		return errNativeChiselTargetedPatch
-	}
-	return nil
+	return preflightErr
 }
 
 // createPatchResultWithStates creates the final patch result with descriptor, annotations, preserved BuildKit states,

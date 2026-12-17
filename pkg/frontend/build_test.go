@@ -576,10 +576,14 @@ type frontendStatePathReference struct {
 	readErr       error
 	statCalls     int
 	readFileCalls int
+	missingPaths  map[string]bool
 }
 
 func (r *frontendStatePathReference) StatFile(_ context.Context, req gwclient.StatRequest) (*fstypes.Stat, error) {
 	r.statCalls++
+	if r.missingPaths[req.Path] {
+		return nil, status.Error(codes.NotFound, "missing "+req.Path)
+	}
 	if req.Path == pkgmgr.NativeChiselManifestPath && r.statErr != nil {
 		return nil, r.statErr
 	}
@@ -594,7 +598,9 @@ func (r *frontendStatePathReference) ReadFile(context.Context, gwclient.ReadRequ
 func TestBuildPatchedImageRejectsNativeChiselReportBeforeSetup(t *testing.T) {
 	for _, ignoreErrors := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ignore-errors=%t", ignoreErrors), func(t *testing.T) {
-			reference := &frontendStatePathReference{}
+			reference := &frontendStatePathReference{
+				missingPaths: map[string]bool{pkgmgr.DPKGStatusPath: true},
+			}
 			result := gwclient.NewResult()
 			result.SetRef(reference)
 			frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
@@ -606,7 +612,7 @@ func TestBuildPatchedImageRejectsNativeChiselReportBeforeSetup(t *testing.T) {
 			}, nil)
 
 			require.EqualError(t, err, pkgmgr.NativeChiselTargetedPatchError)
-			assert.Equal(t, 1, reference.statCalls)
+			assert.Equal(t, 2, reference.statCalls)
 			assert.Zero(t, reference.readFileCalls, "/etc/os-release must not be read before rejecting targeted native patching")
 		})
 	}
@@ -690,12 +696,23 @@ func TestExplicitNativeChiselOSInfoRejectsInvalidNativeOverride(t *testing.T) {
 func TestRejectTargetedNativeChiselState(t *testing.T) {
 	t.Run("native manifest returns exact targeted error", func(t *testing.T) {
 		result := gwclient.NewResult()
-		result.SetRef(&frontendStatePathReference{})
+		result.SetRef(&frontendStatePathReference{
+			missingPaths: map[string]bool{pkgmgr.DPKGStatusPath: true},
+		})
 		client := &frontendMetadataTestClient{result: result}
 		state := llb.Scratch()
 
 		err := rejectTargetedNativeChiselState(context.Background(), client, &state, nil)
 		require.EqualError(t, err, pkgmgr.NativeChiselTargetedPatchError)
+	})
+
+	t.Run("both manifest and full dpkg status allow report mode", func(t *testing.T) {
+		result := gwclient.NewResult()
+		result.SetRef(&frontendStatePathReference{})
+		client := &frontendMetadataTestClient{result: result}
+		state := llb.Scratch()
+
+		require.NoError(t, rejectTargetedNativeChiselState(context.Background(), client, &state, nil))
 	})
 
 	t.Run("missing manifest remains supported", func(t *testing.T) {

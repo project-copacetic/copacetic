@@ -2,7 +2,6 @@ package patch
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -129,20 +128,12 @@ func preflightReportForNativeChisel(
 		return nil
 	}
 
-	manifestExists, err := common.StateFileExists(
+	return common.CheckTargetedNativeChiselForReport(
 		ctx,
 		c,
 		currentSuppliedImageState(config),
 		&platform.Platform,
-		pkgmgr.NativeChiselManifestPath,
 	)
-	if err != nil {
-		return fmt.Errorf("inspect target image for native Chisel metadata: %w", err)
-	}
-	if manifestExists {
-		return errors.New(pkgmgr.NativeChiselTargetedPatchError)
-	}
-	return nil
 }
 
 // ExecutePatchCore executes the core patching logic that can be used by both
