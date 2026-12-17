@@ -590,6 +590,18 @@ func explicitNativeChiselOS(
 	return utils.OSTypeUbuntu, version, true, nil
 }
 
+// validateReportOS checks the metadata needed to select an OS manager without
+// opening a BuildKit connection. Reports with no installable OS rows bypass it.
+func validateReportOS(os unversioned.OS) error {
+	if strings.TrimSpace(os.Type) == "" || strings.TrimSpace(os.Version) == "" {
+		return fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", os.Type, os.Version)
+	}
+	if !buildkit.IsSupportedOSType(os.Type) {
+		return fmt.Errorf("unsupported osType %s specified", os.Type)
+	}
+	return nil
+}
+
 // setupPackageManager creates and configures the appropriate package manager
 // based on the image's operating system.
 func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildkit.Config, opts *Options) (pkgmgr.PackageManager, error) {
@@ -641,8 +653,8 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 	}
 
 	// Use OS information from the vulnerability report
-	if opts.Updates.Metadata.OS.Type == "" || opts.Updates.Metadata.OS.Version == "" {
-		return nil, fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version)
+	if err := validateReportOS(opts.Updates.Metadata.OS); err != nil {
+		return nil, err
 	}
 	return pkgmgr.GetPackageManagerWithOptions(opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version, config, opts.WorkingFolder, pkgmgr.PackageManagerOptions{
 		ChiselRelease: opts.ChiselRelease,
