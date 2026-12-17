@@ -412,6 +412,8 @@ Copa analyzes Go binaries in the image and rebuilds them using embedded build me
 6. **Main package discovery**: Locates the main package in the cloned source using multiple strategies (explicit path, `cmd/` directory, binary name matching)
 7. **Rebuild and verify**: Re-reads the executable at the original path. Copa checks the requested module and compiler versions, rejects dependency downgrades, and compares observed build settings including `GOOS`, `GOARCH`, CGO, build tags, build mode and architecture options. Changes to existing `DefaultGODEBUG` settings produce warnings. When the original metadata is unavailable and `--go-vcs-url` supplies a fallback, Copa cannot compare the original flags; it still requires post-build version evidence.
 
+For Go binaries, the library patch level also applies to indirect dependencies whose versions Copa can compare before and after the rebuild. For example, if a gRPC update pulls `google.golang.org/api` from `v0.136.0` to `v0.264.0`, Copa rejects that binary at `minor` even when the report lists only gRPC. A narrower `patch` plan may still fix other dependencies without pulling in that change.
+
 ##### Source Resolution Chain
 
 Copa resolves where to clone source code using a 4-step fallback chain. Each step is tried in order; the first success wins:
@@ -480,7 +482,7 @@ go version -m /path/to/binary | grep vcs
 
 2. **Private repositories**: Currently only public GitHub repositories are supported for source cloning.
 
-3. **Complex builds**: Multi-stage Dockerfiles, custom build scripts, and CGO-dependent builds may not rebuild correctly.
+3. **Complex builds**: Multi-stage Dockerfiles, custom build scripts, and CGO-dependent builds may not rebuild correctly. Copa checks recorded `CGO_CFLAGS`, `CGO_CPPFLAGS`, `CGO_CXXFLAGS` and `CGO_LDFLAGS` rather than passing them to the build. It rejects the rebuilt binary if those flags change or disappear.
 
 4. **Monorepo builds**: Images containing multiple binaries from the same repository may have binaries at non-standard source locations. Copa uses a multi-strategy discovery approach but may not find all main packages.
 
