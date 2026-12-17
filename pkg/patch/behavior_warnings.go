@@ -91,8 +91,8 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 		return sortedAdv[i].ID < sortedAdv[j].ID
 	})
 
-	var untitledCWEs []string
-	seenUntitledCWE := make(map[string]bool)
+	type cweKey struct{ id, cwe, anonymousURL string }
+	references := make(map[cweKey]string)
 	for _, adv := range sortedAdv {
 		title := strings.TrimSpace(adv.Title)
 		if title != "" {
@@ -117,30 +117,43 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 			}
 			continue
 		}
-		// Advisory has no Title: collect its CWEs for per-advisory CWE fallback.
+		// A CWE can describe several distinct advisories. Keep their links
+		// separate and prefer a supplied URL over an empty duplicate.
+		id, ref := strings.TrimSpace(adv.ID), strings.TrimSpace(adv.PrimaryURL)
 		for _, rawCWE := range adv.CweIDs {
-			c := strings.ToUpper(strings.TrimSpace(rawCWE))
-			if c != "" && !seenUntitledCWE[c] {
-				seenUntitledCWE[c] = true
-				untitledCWEs = append(untitledCWEs, c)
+			key := cweKey{id: id, cwe: strings.ToUpper(strings.TrimSpace(rawCWE))}
+			if _, ok := cweClassHints[key.cwe]; !ok {
+				continue
+			}
+			if id == "" {
+				key.anonymousURL = ref
+			}
+			if previous := references[key]; previous == "" || (ref != "" && ref < previous) {
+				references[key] = ref
 			}
 		}
 	}
-
-	// Emit CWE-class hints for any untitled advisory that carried a recognized CWE.
-	if len(untitledCWEs) > 0 {
-		sort.Strings(untitledCWEs)
-		for _, cwe := range untitledCWEs {
-			if hint, ok := cweClassHints[cwe]; ok {
-				warnings = append(warnings, BehaviorWarning{
-					Evidence:    "cwe_class_hint",
-					CWE:         cwe,
-					Summary:     fmt.Sprintf("%s: %s", cwe, hint.summary),
-					RolloutHint: hint.rolloutHint,
-				})
-			}
-		}
+	var fallback []BehaviorWarning
+	for key, ref := range references {
+		hint := cweClassHints[key.cwe]
+		fallback = append(fallback, BehaviorWarning{
+			Evidence:          "cwe_class_hint",
+			AdvisoryID:        key.id,
+			CWE:               key.cwe,
+			Summary:           fmt.Sprintf("%s: %s", key.cwe, hint.summary),
+			RolloutHint:       hint.rolloutHint,
+			UpstreamReference: ref,
+		})
 	}
-
-	return warnings
+	sort.Slice(fallback, func(i, j int) bool {
+		a, b := &fallback[i], &fallback[j]
+		if a.AdvisoryID != b.AdvisoryID {
+			return a.AdvisoryID < b.AdvisoryID
+		}
+		if a.CWE != b.CWE {
+			return a.CWE < b.CWE
+		}
+		return a.UpstreamReference < b.UpstreamReference
+	})
+	return append(warnings, fallback...)
 }
