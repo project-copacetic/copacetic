@@ -37,6 +37,9 @@ var selectDPKGUpdatesScript []byte
 //go:embed scripts/probe_dpkg.sh
 var probeDPKGScript []byte
 
+//go:embed scripts/prune_stale_statusd.sh
+var pruneStaleStatusdScript string
+
 //go:embed scripts/finalize_dpkg_status.sh
 var finalizeDPKGStatusScript []byte
 
@@ -1781,6 +1784,17 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		aptGetInstalled = aptGetInstalled.Run(
 			buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
 			llb.WithCustomName("Validating package updates"),
+		).Root()
+	}
+
+	// apt only updates /var/lib/dpkg/status. Once the upgrade has succeeded, drop
+	// status.d records for packages it just upgraded so scanners do not see both
+	// the old and the new version. The external-tooling paths manage status.d
+	// themselves and are left alone.
+	if !dm.installationMode.usesExternalTools() {
+		aptGetInstalled = aptGetInstalled.Run(
+			buildkit.Sh(pruneStaleStatusdScript),
+			llb.WithCustomName("Removing stale status.d records"),
 		).Root()
 	}
 
