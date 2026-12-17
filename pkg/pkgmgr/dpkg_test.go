@@ -3636,3 +3636,528 @@ func writeDPKGTestFile(t *testing.T, path string, contents []byte, mode os.FileM
 	assert.NoError(t, os.WriteFile(path, contents, 0o600))
 	assert.NoError(t, os.Chmod(path, mode))
 }
+
+// statusDirTestRecord is one file in a fake /var/lib/dpkg/status.d.
+type statusDirTestRecord struct {
+	name     string
+	contents string
+	md5sums  bool // also create "<name>.md5sums"
+}
+
+func writePruneStatusdFixture(t *testing.T, status string, records []statusDirTestRecord) string {
+	t.Helper()
+	dpkgLib := t.TempDir()
+	statusd := filepath.Join(dpkgLib, "status.d")
+	require.NoError(t, os.Mkdir(statusd, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dpkgLib, "status"), []byte(status), 0o600))
+	for _, record := range records {
+		require.NoError(t, os.WriteFile(filepath.Join(statusd, record.name), []byte(record.contents), 0o600))
+		if record.md5sums {
+			require.NoError(t, os.WriteFile(filepath.Join(statusd, record.name+".md5sums"), []byte("sum  file\n"), 0o600))
+		}
+	}
+	return dpkgLib
+}
+
+func pruneStatusdRecords(t *testing.T, dpkgLib string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dpkgLib, "status.d"))
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+func TestPruneStaleStatusdScript(t *testing.T) {
+	const status = "Package: libc6\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.41-12+deb13u6+dhi1\n\n" +
+		"Package: libexpat1\nVersion: 2.9.0-1~deb13u1+dhi5\nArchitecture: arm64\nStatus: install ok installed\n\n" +
+		"Package: libattr1\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.5.2-3+deb13u0+dhi2\n\n" +
+		"Package: tzdata\nStatus: install ok installed\nArchitecture: all\nVersion: 2026f-0+deb13u1+dhi0\n\n" +
+		"Package: multi\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n" +
+		"Package: multi\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: noarch\nStatus: install ok installed\nVersion: 3\n\n" +
+		"Package: cfgonly\nStatus: deinstall ok config-files\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: halfinst\nStatus: install ok half-installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: nostatus\nArchitecture: arm64\nVersion: 2\n"
+
+	tests := []struct {
+		name     string
+		records  []statusDirTestRecord
+		wantKept []string
+	}{
+		{
+			name: "removes a record and its md5sums when the same package and architecture has another version",
+			records: []statusDirTestRecord{
+				{name: "libc6", contents: "Package: libc6\nArchitecture: arm64\nVersion: 2.41-12+deb13u6+dhi0\n", md5sums: true},
+			},
+		},
+		{
+			name: "keeps current records, unknown packages and other architectures",
+			records: []statusDirTestRecord{
+				{name: "libexpat1", contents: "Package: libexpat1\nArchitecture: arm64\nVersion: 2.9.0-1~deb13u1+dhi5\n", md5sums: true},
+				{name: "base-files", contents: "Package: base-files\nArchitecture: arm64\nVersion: 13.8\n", md5sums: true},
+				{name: "libc6:amd64", contents: "Package: libc6\nArchitecture: amd64\nVersion: 2.41-12+deb13u6+dhi0\n"},
+			},
+			wantKept: []string{
+				"libexpat1", "libexpat1.md5sums", "base-files", "base-files.md5sums", "libc6:amd64",
+			},
+		},
+		{
+			name: "multi-arch: a name:arch record is judged against its own architecture",
+			records: []statusDirTestRecord{
+				{name: "multi:amd64", contents: "Package: multi\nArchitecture: amd64\nVersion: 1\n", md5sums: true},
+				{name: "multi:arm64", contents: "Package: multi\nArchitecture: arm64\nVersion: 1\n", md5sums: true},
+			},
+			wantKept: []string{"multi:amd64", "multi:amd64.md5sums"},
+		},
+		{
+			name: "architecture all",
+			records: []statusDirTestRecord{
+				{name: "tzdata", contents: "Package: tzdata\nArchitecture: all\nVersion: 2026e-0+deb13u1+dhi0\n", md5sums: true},
+			},
+		},
+		{
+			name: "records without an architecture are compared by package name",
+			records: []statusDirTestRecord{
+				{name: "libattr1", contents: "Package: libattr1\nVersion: 2.5.2-3+deb13u0+dhi1"},
+				{name: "noarch", contents: "Package: noarch\nVersion: 3\n"},
+			},
+			wantKept: []string{"noarch"},
+		},
+		{
+			name: "keeps records when status lists the other version but it is not installed",
+			records: []statusDirTestRecord{
+				{name: "cfgonly", contents: "Package: cfgonly\nArchitecture: arm64\nVersion: 1\n", md5sums: true},
+				{name: "halfinst", contents: "Package: halfinst\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "nostatus", contents: "Package: nostatus\nArchitecture: arm64\nVersion: 1\n"},
+			},
+			wantKept: []string{"cfgonly", "cfgonly.md5sums", "halfinst", "nostatus"},
+		},
+		{
+			name: "a name:arch record without Architecture uses the architecture from its name",
+			records: []statusDirTestRecord{
+				{name: "libc6:amd64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+				{name: "libc6:arm64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+			},
+			wantKept: []string{"libc6:amd64", "libc6:amd64.md5sums"},
+		},
+		{
+			name: "skips file names that are not plain package names",
+			records: []statusDirTestRecord{
+				{name: "Libc6", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6%3aarm64", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: ".hidden", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6:arm64:x", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6\tx", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+			},
+			wantKept: []string{"Libc6", "libc6%3aarm64", ".hidden", "libc6:arm64:x", "libc6\tx"},
+		},
+		{
+			name: "skips records whose package differs from the file name or that hold several paragraphs",
+			records: []statusDirTestRecord{
+				{name: "libattr1", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libexpat1", contents: "Package: libexpat1\nArchitecture: arm64\nVersion: 1\n\nPackage: other\nVersion: 1\n"},
+			},
+			wantKept: []string{"libattr1", "libexpat1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dpkgLib := writePruneStatusdFixture(t, status, tt.records)
+			env := map[string]string{"DPKG_LIB": dpkgLib}
+			runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), env)
+			assert.ElementsMatch(t, tt.wantKept, pruneStatusdRecords(t, dpkgLib))
+
+			// Running again changes nothing.
+			output := runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), env)
+			assert.Empty(t, string(output))
+		})
+	}
+
+	t.Run("does nothing without status.d or status", func(t *testing.T) {
+		dpkgLib := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dpkgLib, "status"), []byte(status), 0o600))
+		assert.Empty(t, string(runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": dpkgLib})))
+
+		emptyLib := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(emptyLib, "status.d"), 0o700))
+		assert.Empty(t, string(runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": emptyLib})))
+	})
+}
+
+// TestPruneStaleStatusdScriptRemovesDHIDuplicates replays the layout reported
+// for Docker Hardened Images dev images: after apt upgraded eight packages,
+// /var/lib/dpkg/status carried the new version while status.d kept the old one,
+// so every package was reported twice.
+func TestPruneStaleStatusdScriptRemovesDHIDuplicates(t *testing.T) {
+	type pkg struct{ name, oldVersion, newVersion string }
+	packages := []pkg{
+		{"libattr1", "2.5.2-3+deb13u0+dhi1", "2.5.2-3+deb13u0+dhi2"},
+		{"libc-bin", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc-dev-bin", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc6", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc6-dev", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libexpat1", "2.9.0-1~deb13u1+dhi5", "2.9.0-1~deb13u1+dhi6"},
+		{"libexpat1-dev", "2.9.0-1~deb13u1+dhi5", "2.9.0-1~deb13u1+dhi6"},
+		{"libsqlite3-0", "3.46.1-7+deb13u2+dhi6", "3.46.1-7+deb13u2+dhi7"},
+	}
+	const untouched = "base-files"
+
+	var status strings.Builder
+	var records []statusDirTestRecord
+	for _, p := range packages {
+		fmt.Fprintf(&status, "Package: %s\nStatus: install ok installed\nArchitecture: arm64\nVersion: %s\n\n", p.name, p.newVersion)
+		records = append(records, statusDirTestRecord{
+			name:     p.name,
+			contents: fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: arm64\n", p.name, p.oldVersion),
+			md5sums:  true,
+		})
+	}
+	status.WriteString("Package: " + untouched + "\nStatus: install ok installed\nArchitecture: arm64\nVersion: 13.8+deb13u8+dhi0\n")
+	records = append(records, statusDirTestRecord{
+		name:     untouched,
+		contents: "Package: " + untouched + "\nVersion: 13.8+deb13u8+dhi0\nArchitecture: arm64\n",
+		md5sums:  true,
+	})
+
+	dpkgLib := writePruneStatusdFixture(t, status.String(), records)
+
+	// Same package reported by both inventories with different versions.
+	duplicates := func() int {
+		statusVersions := map[string]string{untouched: "13.8+deb13u8+dhi0"}
+		for _, p := range packages {
+			statusVersions[p.name] = p.newVersion
+		}
+		count := 0
+		for _, name := range pruneStatusdRecords(t, dpkgLib) {
+			if strings.HasSuffix(name, ".md5sums") {
+				continue
+			}
+			contents, err := os.ReadFile(filepath.Join(dpkgLib, "status.d", name))
+			require.NoError(t, err)
+			recordName, recordVersion, err := parseStatusDirectoryPackage(contents)
+			require.NoError(t, err)
+			if version, ok := statusVersions[recordName]; ok && version != recordVersion {
+				count++
+			}
+		}
+		return count
+	}
+
+	require.Equal(t, len(packages), duplicates())
+	runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": dpkgLib})
+	assert.Zero(t, duplicates())
+	assert.ElementsMatch(t, []string{untouched, untouched + ".md5sums"}, pruneStatusdRecords(t, dpkgLib))
+}
+
+func TestUpdateCACertificatesShim(t *testing.T) {
+	const (
+		firstCert  = "-----BEGIN CERTIFICATE-----\nfirst\n-----END CERTIFICATE-----"
+		secondCert = "-----BEGIN CERTIFICATE-----\nsecond\n-----END CERTIFICATE-----"
+		localCert  = "-----BEGIN CERTIFICATE-----\nlocal\n-----END CERTIFICATE-----"
+	)
+	setup := func(t *testing.T) (root, conf string) {
+		t.Helper()
+		root = t.TempDir()
+		for path, contents := range map[string]string{
+			"usr/share/ca-certificates/mozilla/a.crt":    firstCert, // no trailing newline
+			"usr/share/ca-certificates/mozilla/b.crt":    secondCert + "\n",
+			"usr/share/ca-certificates/mozilla/old.crt":  "removed from the package\n",
+			"usr/local/share/ca-certificates/site.crt":   localCert + "\n",
+			"etc/ssl/certs/ca-certificates.crt":          "stale bundle\n",
+			"usr/sbin/update-ca-certificates":            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$TOOL_LOG\"\n",
+			"usr/share/ca-certificates/mozilla/zzz.crt":  "disabled\n",
+			"usr/share/ca-certificates/mozilla/skip.crt": "not listed\n",
+		} {
+			full := filepath.Join(root, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			require.NoError(t, os.WriteFile(full, []byte(contents), 0o600))
+		}
+		require.NoError(t, os.Chmod(filepath.Join(root, "usr/sbin/update-ca-certificates"), 0o755))
+		require.NoError(t, os.Chmod(filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), 0o555))
+		conf = filepath.Join(t.TempDir(), "ca-certificates.conf")
+		require.NoError(t, os.WriteFile(conf, []byte("# comment\n\nmozilla/a.crt\n!mozilla/zzz.crt\nmozilla/b.crt\nmozilla/missing.crt\n"), 0o600))
+		return root, conf
+	}
+
+	t.Run("rebuilds only the bundle for a distroless target", func(t *testing.T) {
+		root, conf := setup(t)
+		toolLog := filepath.Join(t.TempDir(), "tool.log")
+		output := runEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT":                     root,
+			"POSTINST_CA_CERTIFICATES_CONF": conf,
+			"TOOL_LOG":                      toolLog,
+		})
+		assert.Contains(t, string(output), "mozilla/missing.crt not found")
+
+		bundle := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+		assertFileContent(t, bundle, firstCert+"\n"+secondCert+"\n"+localCert+"\n")
+		info, err := os.Stat(bundle)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o555), info.Mode().Perm(), "bundle mode must be preserved")
+		assert.NoFileExists(t, toolLog, "the target tool needs openssl and must not run for a bundle-only target")
+		assert.NoFileExists(t, filepath.Join(root, "etc/ca-certificates.conf"))
+		entries, err := os.ReadDir(filepath.Join(root, "etc/ssl/certs"))
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "no per-certificate links may be added")
+	})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"trigger", nil, ""},
+		{"fresh install", []string{"--hooksdir", "", "--fresh"}, " --hooksdir  --fresh"},
+	} {
+		t.Run("runs the archive tool without target hooks on "+tc.name, func(t *testing.T) {
+			root, _ := setup(t)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "etc/ca-certificates.conf"), []byte("mozilla/a.crt\n"), 0o600))
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "package/usr/sbin")
+			require.NoError(t, os.MkdirAll(bin, 0o755))
+			writeTestExecutable(t, bin, "update-ca-certificates", "#!/bin/sh\nprintf 'archive %s\\n' \"$*\"\n")
+			shim := writeTestExecutable(t, dir, "update-ca-certificates", string(updateCACertificatesShimScript))
+			cmd := exec.Command(shim, tc.args...)
+			cmd.Env = append(os.Environ(), "DPKG_ROOT="+root)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			assert.Equal(t, "archive --sysroot "+root+tc.want+" --hooksdir \n", string(output))
+			assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale bundle\n")
+		})
+	}
+
+	t.Run("never falls back to the executable in the target", func(t *testing.T) {
+		root, _ := setup(t)
+		require.NoError(t, os.WriteFile(filepath.Join(root, "etc/ca-certificates.conf"), []byte("mozilla/a.crt\n"), 0o600))
+		toolLog := filepath.Join(t.TempDir(), "tool.log")
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT": root, "TOOL_LOG": toolLog,
+		})
+		require.Error(t, err)
+		assert.Contains(t, string(output), "missing update-ca-certificates from the downloaded package")
+		assert.NoFileExists(t, toolLog)
+	})
+
+	t.Run("refuses an empty bundle", func(t *testing.T) {
+		root, _ := setup(t)
+		emptyConf := filepath.Join(t.TempDir(), "ca-certificates.conf")
+		require.NoError(t, os.WriteFile(emptyConf, []byte("# nothing enabled\n"), 0o600))
+		require.NoError(t, os.RemoveAll(filepath.Join(root, "usr/local/share/ca-certificates")))
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": emptyConf,
+		})
+		require.Error(t, err)
+		assert.Contains(t, string(output), "refusing to replace")
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale bundle\n")
+	})
+
+	t.Run("rejects a bundle link that leaves the target root", func(t *testing.T) {
+		root, conf := setup(t)
+		outside := filepath.Join(t.TempDir(), "outside.crt")
+		require.NoError(t, os.WriteFile(outside, []byte("outside\n"), 0o600))
+		bundle := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+		require.NoError(t, os.Remove(bundle))
+		require.NoError(t, os.Symlink(outside, bundle))
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+		})
+		require.Error(t, err)
+		assert.Contains(t, string(output), "escapes the mounted root")
+		assertFileContent(t, outside, "outside\n")
+	})
+}
+
+func TestAptGetDownloadScriptProvidesUpdateCACertificatesToMaintainerScripts(t *testing.T) {
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+	downloadDir := filepath.Join(workDir, "downloads")
+	dpkgRoot := filepath.Join(workDir, "rootfs")
+	packagesPath := filepath.Join(workDir, "packages.txt")
+	floorsPath := filepath.Join(workDir, "version-floors")
+	toolLog := filepath.Join(workDir, "archive-tool.log")
+	postinstLog := filepath.Join(workDir, "postinst.log")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dpkgRoot, "var", "lib", "dpkg", "info"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dpkgRoot, "var", "lib", "dpkg", "status"),
+		[]byte("Package: ca-certificates\nStatus: install ok installed\nVersion: 1.0\nArchitecture: amd64\n"), 0o600))
+	require.NoError(t, os.WriteFile(packagesPath, []byte("ca-certificates\n"), 0o600))
+	require.NoError(t, os.WriteFile(floorsPath, []byte("ca-certificates|1.0|2.0\n"), 0o600))
+	finalizePath := writeTestExecutable(t, workDir, "finalize.sh", string(finalizeDPKGStatusScript))
+	shimPath := writeTestExecutable(t, workDir, "update_ca_certificates_shim.sh", string(updateCACertificatesShimScript))
+
+	writeTestExecutable(t, binDir, "apt-get", `#!/bin/sh
+command=''
+after_separator=false
+for arg in "$@"; do
+    case "$arg" in
+        update|download|install) command=$arg ;;
+        --) after_separator=true ;;
+        *) if [ "$command" = download ] && [ "$after_separator" = true ]; then : > "$DOWNLOAD_DIR/$arg.deb"; fi ;;
+    esac
+done
+[ "$command" = download ] || [ "$command" = update ] || exit 91
+`)
+	writeTestExecutable(t, binDir, "dpkg-deb", `#!/bin/sh
+if [ "$1" = -x ]; then
+    mkdir -p "$3/usr/sbin"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$TOOL_LOG"\n' > "$3/usr/sbin/update-ca-certificates"
+    chmod 0755 "$3/usr/sbin/update-ca-certificates"
+    exit 0
+fi
+case "$3" in Package) echo ca-certificates ;; Version) echo 2.0 ;; *) exit 2 ;; esac
+`)
+	// Model ca-certificates: unpacking installs the tool into the root, and the
+	// chrootless postinst then calls update-ca-certificates by name.
+	writeTestExecutable(t, binDir, "dpkg", `#!/bin/sh
+set -e
+if [ "$1" = '--compare-versions' ]; then
+    case "$2|$3|$4" in '2.0|ge|1.0'|'2.0|ge|2.0') exit 0 ;; *) exit 2 ;; esac
+fi
+case " $* " in
+    *" --install "*)
+        mkdir -p "$DPKG_ROOT/usr/sbin"
+        printf '#!/bin/sh\nexit 87\n' > "$DPKG_ROOT/usr/sbin/update-ca-certificates"
+        chmod 0755 "$DPKG_ROOT/usr/sbin/update-ca-certificates"
+        printf '\nPackage: ca-certificates\nStatus: install ok installed\nVersion: 2.0\nArchitecture: amd64\n' >> "$DPKG_ROOT/var/lib/dpkg/status"
+        ;;
+esac
+# The postinst runs from the tooling image, so only PATH can provide the command.
+command -v update-ca-certificates > "$POSTINST_LOG"
+update-ca-certificates --fresh
+`)
+
+	output, err := executeEmbeddedShellScript(t, aptGetDownloadScript, map[string]string{
+		"PATH":                               binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"IGNORE_ERRORS":                      "false",
+		"UPDATE_ALL":                         "false",
+		"DPKG_ROOT":                          dpkgRoot,
+		"DOWNLOAD_DIR":                       downloadDir,
+		"PACKAGES_FILE":                      packagesPath,
+		"VERSION_FLOORS_FILE":                floorsPath,
+		"FINALIZE_DPKG_STATUS_SCRIPT":        finalizePath,
+		"UPDATE_CA_CERTIFICATES_SHIM_SCRIPT": shimPath,
+		"DPKG_INSTALLATION_MODE":             dpkgInstallationModeExternalStatusDirectory.String(),
+		"STATUSD_FILE_MAP":                   "ca-certificates\tca-certificates\n",
+		"TOOL_LOG":                           toolLog,
+		"POSTINST_LOG":                       postinstLog,
+	})
+	require.NoError(t, err, "script output: %s", output)
+
+	calls, err := os.ReadFile(toolLog)
+	require.NoError(t, err)
+	// dpkg runs the postinst for the install and again for the configure pass.
+	assert.Equal(t, strings.Repeat("--sysroot "+dpkgRoot+" --fresh --hooksdir \n", 2), string(calls))
+	shimUsed, err := os.ReadFile(postinstLog)
+	require.NoError(t, err)
+	assert.Contains(t, string(shimUsed), "maintainer-shims/update-ca-certificates")
+	assert.NoDirExists(t, filepath.Join(downloadDir, "maintainer-shims"), "the shim must not outlive the installation")
+}
+
+func TestUpdateCACertificatesShimKeepsSourcesInsideTargetRoot(t *testing.T) {
+	const (
+		goodCert    = "-----BEGIN CERTIFICATE-----\ngood\n-----END CERTIFICATE-----\n"
+		outsideCert = "-----BEGIN CERTIFICATE-----\ntooling\n-----END CERTIFICATE-----\n"
+		innerCert   = "-----BEGIN CERTIFICATE-----\ninner\n-----END CERTIFICATE-----\n"
+	)
+	write := func(t *testing.T, path, contents string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+	}
+	setup := func(t *testing.T) (root, outside, conf string) {
+		t.Helper()
+		base := t.TempDir()
+		root = filepath.Join(base, "root")
+		outside = filepath.Join(base, "tooling.crt")
+		write(t, outside, outsideCert)
+		write(t, filepath.Join(root, "usr/share/ca-certificates/mozilla/good.crt"), goodCert)
+		write(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale\n")
+		write(t, filepath.Join(root, "usr/sbin/update-ca-certificates"), "#!/bin/sh\nexit 0\n")
+		require.NoError(t, os.Chmod(filepath.Join(root, "usr/sbin/update-ca-certificates"), 0o700))
+		conf = filepath.Join(base, "ca-certificates.conf")
+		return root, outside, conf
+	}
+	run := func(t *testing.T, root, conf string) string {
+		t.Helper()
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+		})
+		require.NoError(t, err, "script output: %s", output)
+		return string(output)
+	}
+
+	t.Run("skips configuration entries that climb out of the root", func(t *testing.T) {
+		root, outside, conf := setup(t)
+		rel, err := filepath.Rel(filepath.Join(root, "usr/share/ca-certificates"), outside)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"+rel+"\n"), 0o600))
+		output := run(t, root, conf)
+		assert.Contains(t, output, "not inside the target root")
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert)
+	})
+
+	t.Run("skips absolute symlinks that resolve in the tooling image", func(t *testing.T) {
+		root, outside, conf := setup(t)
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/share/ca-certificates/mozilla/link.crt")))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/share/ca-certificates/mozilla/dir")))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/local/share/ca-certificates"), 0o750))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "usr/local/share/ca-certificates/local-link.crt")))
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\nmozilla/link.crt\n"), 0o600))
+		output := run(t, root, conf)
+		assert.Contains(t, output, "not inside the target root")
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert)
+	})
+
+	t.Run("follows symlinks that stay inside the root", func(t *testing.T) {
+		root, _, conf := setup(t)
+		write(t, filepath.Join(root, "etc/ssl/inner.crt"), innerCert)
+		require.NoError(t, os.Symlink("../../../../etc/ssl/inner.crt", filepath.Join(root, "usr/share/ca-certificates/mozilla/rel.crt")))
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\nmozilla/rel.crt\n"), 0o600))
+		run(t, root, conf)
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), goodCert+innerCert)
+	})
+
+	t.Run("keeps the old bundle when the copy fails", func(t *testing.T) {
+		root, _, conf := setup(t)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"), 0o600))
+		binDir := t.TempDir()
+		writeTestExecutable(t, binDir, "cp", "#!/bin/sh\nexit 1\n")
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"PATH":      binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+		})
+		require.Error(t, err, "script output: %s", output)
+		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale\n")
+		entries, err := os.ReadDir(filepath.Join(root, "etc/ssl/certs"))
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "no temporary file may be left next to the bundle")
+	})
+
+	t.Run("replaces the bundle through a rename in its own directory", func(t *testing.T) {
+		root, _, conf := setup(t)
+		require.NoError(t, os.WriteFile(conf, []byte("mozilla/good.crt\n"), 0o600))
+		bundle := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+		require.NoError(t, os.Chmod(bundle, 0o555))
+		binDir := t.TempDir()
+		mvLog := filepath.Join(t.TempDir(), "mv.log")
+		writeTestExecutable(t, binDir, "mv", "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$MV_LOG\"\nexec /bin/mv \"$@\"\n")
+		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
+			"PATH":      binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf, "MV_LOG": mvLog,
+		})
+		require.NoError(t, err, "script output: %s", output)
+		logged, err := os.ReadFile(mvLog)
+		require.NoError(t, err)
+		realBundle, err := filepath.EvalSymlinks(bundle)
+		require.NoError(t, err)
+		assert.Contains(t, string(logged), filepath.Dir(realBundle)+"/.ca-certificates.crt.")
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(string(logged)), realBundle))
+		info, err := os.Stat(bundle)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o555), info.Mode().Perm())
+	})
+}

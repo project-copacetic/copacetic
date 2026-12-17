@@ -7,6 +7,7 @@ DOWNLOAD_DIR=${DOWNLOAD_DIR:-/copa-dpkg-downloads}
 PACKAGES_FILE=${PACKAGES_FILE:-$DOWNLOAD_DIR/packages.txt}
 VERSION_FLOORS_FILE=${VERSION_FLOORS_FILE:-/copa-dpkg-version-floors}
 FINALIZE_DPKG_STATUS_SCRIPT=${FINALIZE_DPKG_STATUS_SCRIPT:-/finalize_dpkg_status.sh}
+UPDATE_CA_CERTIFICATES_SHIM_SCRIPT=${UPDATE_CA_CERTIFICATES_SHIM_SCRIPT:-/update_ca_certificates_shim.sh}
 RESULT_MANIFEST=${RESULT_MANIFEST:-$DPKG_ROOT/manifest}
 RESOLVER_STATUS_FILE=${RESOLVER_STATUS_FILE:-$DOWNLOAD_DIR/resolver-status}
 TARGET_DPKG_ARCH=${TARGET_DPKG_ARCH:-}
@@ -882,6 +883,7 @@ filter_status_to_final_inventory() {
 
 unsafe_downloads=false
 while :; do
+    ca_archive=
     rejected_selected_packages=$DOWNLOAD_DIR/rejected-selected-packages
     : > "$rejected_selected_packages"
     for deb in ./*.deb; do
@@ -924,6 +926,8 @@ while :; do
             fi
             if [ "$IGNORE_ERRORS" != "true" ]; then exit 1; fi
             printf '%s\n' "$identity" >> "$rejected_selected_packages"
+        elif [ "$package" = ca-certificates ]; then
+            ca_archive=$deb
         fi
     done
 
@@ -1381,8 +1385,18 @@ Filename: /var/lib/dpkg/copa-debconf-templates.dat
 EOF
             fi
         fi
-        "$DPKG_TOOL" --root="$DPKG_ROOT" --admindir="$DPKG_ROOT/var/lib/dpkg" --force-all --force-confold --install "$@"
-        "$DPKG_TOOL" --root="$DPKG_ROOT" --configure -a
+        # Maintainer scripts run outside the target root. Keep the executable
+        # from the accepted APT archive separate from the image being patched.
+        maintainer_shims=$DOWNLOAD_DIR/maintainer-shims
+        mkdir "$maintainer_shims"
+        if [ -n "$ca_archive" ]; then
+            "$DPKG_DEB_TOOL" -x "$ca_archive" "$maintainer_shims/package"
+            cp "$UPDATE_CA_CERTIFICATES_SHIM_SCRIPT" "$maintainer_shims/update-ca-certificates"
+            chmod 0755 "$maintainer_shims/update-ca-certificates"
+        fi
+        PATH="$maintainer_shims:$PATH" "$DPKG_TOOL" --root="$DPKG_ROOT" --admindir="$DPKG_ROOT/var/lib/dpkg" --force-all --force-confold --install "$@"
+        PATH="$maintainer_shims:$PATH" "$DPKG_TOOL" --root="$DPKG_ROOT" --configure -a
+        rm -rf "$maintainer_shims"
         if [ -n "$localtime_backup" ]; then
             rm -f "$DPKG_ROOT/etc/localtime" "$DPKG_ROOT/etc/timezone"
             cp -a "$localtime_backup" "$DPKG_ROOT/etc/localtime"
