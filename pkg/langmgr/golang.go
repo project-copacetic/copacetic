@@ -43,6 +43,7 @@ type golangManager struct {
 	goVCSURL            string
 	imageRef            string
 	targetOutcomes      []unversioned.TargetOutcome
+	reportedGoVersions  map[string]string
 }
 
 // Binary updates need positive, path-specific evidence. Source modules still
@@ -655,6 +656,7 @@ func (gm *golangManager) InstallUpdates(
 	var errPkgsReported []string
 
 	gm.targetOutcomes = nil
+	gm.reportedGoVersions = collectGoBinaryVersions(manifest.LangUpdates)
 	var goUpdates unversioned.LangUpdatePackages
 	for _, u := range manifest.LangUpdates {
 		if (u.Type != utils.GoModules && u.Type != utils.GoBinary) || u.FixedVersion == "" {
@@ -978,32 +980,25 @@ func (f rebuildFailure) String() string {
 	return fmt.Sprintf("%s: %s", f.binaryPath, f.reason)
 }
 
-// collectGoBinaryInfo extracts unique binary paths and the installed Go version
-// from all gobinary updates, including stdlib entries that filterGoPackages strips.
-func collectGoBinaryInfo(langUpdates unversioned.LangUpdatePackages) (paths []string, goVersion string) {
-	seen := make(map[string]bool)
-	for _, u := range langUpdates {
-		// Only gobinary entries carry binary paths via PkgPath. GoModules entries' PkgPath
-		// points at go.mod/go.sum locations which are not useful for synthetic BinaryInfo.
-		if u.Type != utils.GoBinary {
+// Retain compiler metadata for dependency-only fallback even when stdlib
+// updates are filtered out. Never borrow the compiler version of another path.
+func collectGoBinaryVersions(rows unversioned.LangUpdatePackages) map[string]string {
+	versions := make(map[string]string)
+	for _, u := range rows {
+		if u.Type != utils.GoBinary || u.Name != goStdlibPackage || u.PkgPath == "" || u.InstalledVersion == "" {
 			continue
 		}
-		// Extract Go version from stdlib entries (e.g., "v1.26.0" -> "1.26.0").
-		if u.Name == goStdlibPackage && goVersion == "" && u.InstalledVersion != "" {
-			goVersion = strings.TrimPrefix(u.InstalledVersion, "v")
+		key := "/" + strings.TrimPrefix(u.PkgPath, "/")
+		v := strings.TrimPrefix(u.InstalledVersion, "v")
+		if prev, ok := versions[key]; ok && prev != v {
+			v = ""
 		}
-		if u.PkgPath != "" && !seen[u.PkgPath] {
-			seen[u.PkgPath] = true
-			paths = append(paths, u.PkgPath)
-		}
+		versions[key] = v
 	}
-	return
+	return versions
 }
 
-// buildSyntheticBinaryInfo constructs BinaryInfo entries from collected binary paths
-// when go version -m detection fails (e.g., distroless/scratch images without a shell).
-// binaryPaths comes from collectGoBinaryPaths which includes paths from ALL gobinary
-// updates (including stdlib entries stripped by filterGoPackages).
+// buildSyntheticBinaryInfo supplies fallback metadata for --go-vcs-url.
 func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion string) []*provenance.BinaryInfo {
 	var binaries []*provenance.BinaryInfo
 
@@ -1133,7 +1128,7 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 		if gm.goVCSURL == "" {
 			return nil, nil, err
 		}
-		_, goVersion := collectGoBinaryInfo(group)
+		goVersion := gm.reportedGoVersions[binaryPath]
 		binaryInfo = buildSyntheticBinaryInfo([]string{binaryPath}, gm.goVCSURL, goVersion)[0]
 	}
 	buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(binaryInfo, gm.config.ImageLabels)

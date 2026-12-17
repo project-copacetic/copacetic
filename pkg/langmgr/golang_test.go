@@ -9,6 +9,7 @@ import (
 
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/moby/buildkit/solver/pb"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/provenance"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -794,63 +795,16 @@ func TestRebuildFailureSliceFormat(t *testing.T) {
 		"rebuildFailure slice must format identically to the old []string representation")
 }
 
-func TestCollectGoBinaryInfo(t *testing.T) {
-	tests := []struct {
-		name        string
-		updates     unversioned.LangUpdatePackages
-		wantPaths   []string
-		wantVersion string
-	}{
-		{
-			name: "extracts paths and Go version from stdlib",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "stdlib", PkgPath: "manager", Type: utils.GoBinary, InstalledVersion: "v1.26.0"},
-				{Name: "golang.org/x/crypto", PkgPath: "manager", Type: utils.GoBinary},
-			},
-			wantPaths:   []string{"manager"},
-			wantVersion: "1.26.0",
-		},
-		{
-			name: "multiple paths no stdlib",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "golang.org/x/crypto", PkgPath: "bin/consul", Type: utils.GoBinary},
-				{Name: "golang.org/x/net", PkgPath: "bin/consul-agent", Type: utils.GoBinary},
-			},
-			wantPaths:   []string{"bin/consul", "bin/consul-agent"},
-			wantVersion: "",
-		},
-		{
-			name:      "skips non-gobinary",
-			updates:   unversioned.LangUpdatePackages{{Name: "flask", PkgPath: "app/requirements.txt", Type: "pip"}},
-			wantPaths: nil,
-		},
-		{
-			name: "skips gomod entries even if PkgPath set",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "github.com/foo/bar", PkgPath: "src/go.mod", Type: utils.GoModules},
-				{Name: "stdlib", PkgPath: "manager", Type: utils.GoBinary, InstalledVersion: "v1.26.0"},
-			},
-			wantPaths:   []string{"manager"},
-			wantVersion: "1.26.0",
-		},
-		{
-			name: "all gomod, no binary paths returned",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "github.com/foo/bar", PkgPath: "src/go.mod", Type: utils.GoModules},
-				{Name: "github.com/baz/qux", PkgPath: "src/go.sum", Type: utils.GoModules},
-			},
-			wantPaths:   nil,
-			wantVersion: "",
-		},
+func TestCollectGoBinaryVersions(t *testing.T) {
+	rows := unversioned.LangUpdatePackages{
+		{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/a", InstalledVersion: "v1.24.0"},
+		{Name: "stdlib", Type: utils.GoBinary, PkgPath: "/bin/b", InstalledVersion: "v1.25.1"},
+		{Name: "stdlib", Type: utils.GoModules, PkgPath: "go.mod", InstalledVersion: "v1.26.0"},
+		{Name: "example.org/lib", Type: utils.GoBinary, PkgPath: "bin/a", InstalledVersion: "v2.0.0"},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			paths, goVersion := collectGoBinaryInfo(tt.updates)
-			assert.Equal(t, tt.wantPaths, paths)
-			assert.Equal(t, tt.wantVersion, goVersion)
-		})
-	}
+	require.Equal(t, map[string]string{"/bin/a": "1.24.0", "/bin/b": "1.25.1"}, collectGoBinaryVersions(rows))
+	rows = append(rows, unversioned.UpdatePackage{Name: "stdlib", Type: utils.GoBinary, PkgPath: "/bin/a", InstalledVersion: "v1.25.2"})
+	require.Empty(t, collectGoBinaryVersions(rows)["/bin/a"])
 }
 
 func TestBuildSyntheticBinaryInfo(t *testing.T) {
@@ -2450,10 +2404,12 @@ func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
 // Serve build information before and after each per-path BuildKit solve.
 type binaryProofGateway struct {
 	gwclient.Client
-	outputs []string
+	outputs     []string
+	definitions []*pb.Definition
 }
 
-func (g *binaryProofGateway) Solve(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
+func (g *binaryProofGateway) Solve(_ context.Context, req gwclient.SolveRequest) (*gwclient.Result, error) { //nolint:gocritic // BuildKit interface passes the request by value.
+	g.definitions = append(g.definitions, req.Definition)
 	if len(g.outputs) == 0 {
 		return nil, fmt.Errorf("unexpected solve")
 	}
@@ -2497,4 +2453,48 @@ func TestOnlyVerifiedGoBinaryCandidatesArePromoted(t *testing.T) {
 	graph := string(bytes.Join(def.Def, nil))
 	require.Contains(t, graph, "example.org/module@v1.1.1")
 	require.NotContains(t, graph, "example.org/module@v1.2.1")
+}
+
+func TestGoBinaryInspectionResolvesLinksInTarget(t *testing.T) {
+	const binary = "/bin/alias"
+	gateway := &binaryProofGateway{outputs: []string{"=== BINARY: /bin/alias ===\n/target/bin/alias: go1.25.1\n"}}
+	state := llb.Scratch().File(llb.Mkdir("/bin", 0o755).Symlink("/opt/real", binary))
+	info, err := provenance.NewDetector().DetectGoBinary(t.Context(), gateway, &state, nil, binary)
+	require.NoError(t, err)
+	require.Equal(t, binary, info.Path)
+	require.Len(t, gateway.definitions, 1)
+	for _, raw := range gateway.definitions[0].Def {
+		var op pb.Op
+		require.NoError(t, op.Unmarshal(raw))
+		for _, a := range op.GetFile().GetActions() {
+			if c := a.GetCopy(); c.GetSrc() == binary {
+				require.True(t, c.FollowSymlink)
+				require.Equal(t, binary, c.Dest)
+				return
+			}
+		}
+	}
+	t.Fatal("reported symlink must be resolved in the image before mounting it in the tooling container")
+}
+
+func TestGoDependencyOnlySyntheticFallback(t *testing.T) {
+	gateway := &binaryProofGateway{outputs: []string{"", `=== BINARY: /bin/app ===
+/target/bin/app: go1.25.1
+ path github.com/example/app
+ dep example.org/module v1.2.1
+ build GOOS=linux
+ build GOARCH=amd64
+`}}
+	gm := golangManager{config: &buildkit.Config{Client: gateway}, goVCSURL: "https://github.com/example/app@v1.0.0"}
+	in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+		{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/other", InstalledVersion: "v1.24.2"},
+		{Name: "stdlib", Type: utils.GoBinary, PkgPath: "/bin/app", InstalledVersion: "v1.25.1", FixedVersion: "v1.25.2"},
+		{Name: "example.org/module", Type: utils.GoBinary, PkgPath: "bin/app", InstalledVersion: "v1.2.0", FixedVersion: "v1.2.1"},
+	}}
+	state := llb.Scratch()
+	_, failed, err := gm.InstallUpdates(t.Context(), &state, in, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"stdlib"}, failed)
+	require.Len(t, gm.targetOutcomes, 1)
+	require.Equal(t, "example.org/module", gm.targetOutcomes[0].Name)
 }
