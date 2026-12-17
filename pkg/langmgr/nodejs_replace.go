@@ -434,9 +434,14 @@ function main(planFile, decisionsFile, semverPath, noFallback) {
   function checkBindings(dir, stage) {
     fs.readdirSync(dir, {withFileTypes:true}).forEach(function(entry) {
       if (entry.name === 'node_modules') return;
-      var oldPath=p.join(dir,entry.name), next=p.join(stage,entry.name);
-      if (entry.isDirectory()) { checkBindings(oldPath,next); return; }
-      if (/\.node$/.test(entry.name) && fs.statSync(oldPath).isFile() &&
+      var oldPath = p.join(dir, entry.name), next = p.join(stage, entry.name);
+      if (entry.isDirectory()) { checkBindings(oldPath, next); return; }
+      // Do not walk a link into a cycle or a different package's tree.
+      var target = entry.isSymbolicLink() ? fs.statSync(oldPath) : entry;
+      if (target.isDirectory()) {
+        throw new Error('cannot verify native bindings through directory symlink: ' + oldPath);
+      }
+      if (/\.node$/.test(entry.name) && target.isFile() &&
           (!fs.existsSync(next) || !fs.lstatSync(next).isFile())) {
         throw new Error('installed native addon would be removed: ' + oldPath);
       }
