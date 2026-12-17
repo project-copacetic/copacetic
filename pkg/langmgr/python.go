@@ -1117,7 +1117,29 @@ fi`
 	return ""
 }
 
-// readInstalledSitePackagesVersions inspects *.dist-info/METADATA files inside
+const pythonSiteInventory = `set -eu
+sp="$1"
+out="$2"
+: > "$out"
+for entry in "$sp"/*.dist-info "$sp"/*.egg-info; do
+  [ -e "$entry" ] || continue
+  case "$entry" in
+    *.dist-info) meta="$entry/METADATA" ;;
+    *.egg-info) meta="$entry"; if [ -d "$entry" ]; then meta="$entry/PKG-INFO"; fi ;;
+  esac
+  [ -f "$meta" ] || { echo "Missing Python package metadata: $meta" >&2; exit 1; }
+  awk '
+    { sub(/\r$/, "") }
+    /^$/ { exit }
+    /^Name:/ { sub(/^Name:[ \t]*/, ""); name=$0 }
+    /^Version:/ { sub(/^Version:[ \t]*/, ""); version=$0 }
+    END {
+      if (name == "" || version == "") exit 1
+      printf "%s==%s\n", name, version
+    }' "$meta" >> "$out"
+done`
+
+// readInstalledSitePackagesVersions inspects dist-info and egg-info metadata inside
 // sitePkgsDir in the target BuildKit state and returns pip-freeze-style
 // "Name==Version" lines positively observed on disk.
 func (pm *pythonManager) readInstalledSitePackagesVersions(
@@ -1128,22 +1150,10 @@ func (pm *pythonManager) readInstalledSitePackagesVersions(
 	if pm.config == nil || pm.config.Client == nil {
 		return nil, fmt.Errorf("buildkit client is nil")
 	}
-	const inspectScript = `set -eu
-sp="$1"
-out="$2"
-: > "$out"
-for meta in "$sp"/*.dist-info/METADATA; do
-  [ -f "$meta" ] || continue
-  name=$(awk -F': ' '/^Name:/{print $2; exit}' "$meta" | tr -d '\r')
-  ver=$(awk -F': ' '/^Version:/{print $2; exit}' "$meta" | tr -d '\r')
-  if [ -n "$name" ] && [ -n "$ver" ]; then
-    printf '%s==%s\n' "$name" "$ver" >> "$out"
-  fi
-done`
 	mkFolders := state.File(llb.Mkdir(resultsPath, 0o744, llb.WithParents(true)))
 	outFile := filepath.Join(resultsPath, resultManifest)
 	resultsWritten := mkFolders.Run(
-		llb.Args([]string{"sh", "-c", inspectScript, "copa-read-dist-info", sitePkgsDir, outFile}),
+		llb.Args([]string{"sh", "-c", pythonSiteInventory, "copa-read-dist-info", sitePkgsDir, outFile}),
 	).Root()
 	resultsDiff := llb.Diff(*state, resultsWritten)
 	return buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, outFile)
