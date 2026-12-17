@@ -22,6 +22,7 @@ import (
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/mocks"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -36,7 +37,7 @@ import (
 )
 
 const (
-	testRecordedBaseImage   = "docker.io/example/non-native-base:latest"
+	testRecordedBaseImage   = "docker.io/example/native-patched:non-native-base"
 	testNativeSuppliedImage = "docker.io/example/native-patched:latest"
 	testImageSourcePrefix   = "docker-image://"
 )
@@ -46,6 +47,11 @@ var testNativeSuppliedDigestRef = "docker.io/example/native-patched@" + digest.F
 type recordedBaseNativePatchedGateway struct {
 	gwclient.Client
 	inspectedImage string
+}
+
+// BuildOpts reports no LLB capabilities, as an older BuildKit would.
+func (c *recordedBaseNativePatchedGateway) BuildOpts() gwclient.BuildOpts {
+	return gwclient.BuildOpts{LLBCaps: pb.Caps.CapSet(nil)}
 }
 
 func (c *recordedBaseNativePatchedGateway) ResolveImageConfig(
@@ -926,6 +932,12 @@ func TestAddResultAnnotations(t *testing.T) {
 
 func TestSourceLineageForPatch(t *testing.T) {
 	dgst := digest.FromString("selected-base")
+	originLabels := map[string]string{
+		"BaseImage":                       "registry.example.com/secret:original",
+		types.AnnotationPatchOriginKind:   types.PatchOriginImage,
+		types.AnnotationPatchOriginName:   "registry.example.com/secret:original",
+		types.AnnotationPatchOriginDigest: dgst.String(),
+	}
 	tests := []struct {
 		name    string
 		config  *buildkit.Config
@@ -991,6 +1003,20 @@ func TestSourceLineageForPatch(t *testing.T) {
 			name:   "incomplete lineage is omitted",
 			config: &buildkit.Config{SourceLineage: &types.SourceLineage{Kind: types.PatchOriginImage, Name: "docker.io/library/alpine:3.20"}},
 			opts:   &Options{},
+		},
+		{
+			// The image records an origin it could not read, so it is patched as
+			// supplied without claiming one, like a legacy image whose BaseImage
+			// cannot be resolved.
+			name:   "discarded origin is patched as supplied without an origin",
+			config: &buildkit.Config{OriginDiscarded: true, ImageLabels: originLabels},
+			opts:   &Options{ExpectedSourceDigest: dgst, RequireBaseManifest: true},
+		},
+		{
+			name:    "origin labels without the discarded state are still checked",
+			config:  &buildkit.Config{ImageLabels: originLabels},
+			opts:    &Options{ExpectedSourceDigest: dgst, RequireBaseManifest: true},
+			wantErr: true,
 		},
 	}
 
@@ -1115,4 +1141,32 @@ func (c *recordedBaseNativePatchedGateway) ResolveSourceMetadata(ctx context.Con
 		Op:    &pb.SourceOp{Identifier: "docker-image://" + ref},
 		Image: &sourceresolver.ResolveImageResponse{Digest: dgst, Config: config},
 	}, nil
+}
+
+// Language-only patching applies no OS package manager that would reapply a
+// previous patch on the original, so a re-patch must start from the supplied
+// image to keep its earlier updates.
+func TestLanguageOnlyPatchStartsFromSuppliedImage(t *testing.T) {
+	original, supplied := llb.Image("registry.example/app:original"), llb.Image("registry.example/app:patched")
+
+	repatch := &buildkit.Config{ImageState: original, PatchedImageState: supplied, PatchedConfigData: []byte(`{"config":{}}`)}
+	assert.Same(t, supplied.Output(), languageOnlyStartState(repatch).Output())
+
+	first := &buildkit.Config{ImageState: original}
+	assert.Same(t, original.Output(), languageOnlyStartState(first).Output())
+}
+
+// The output records the layers its patch was built on, replacing any value
+// carried in the supplied image's runtime config.
+func TestImageConfigWithAnnotationsRecordsOriginalChainID(t *testing.T) {
+	base, err := json.Marshal(v1.Image{RootFS: v1.RootFS{Type: "layers", DiffIDs: []digest.Digest{digest.FromString("os"), digest.FromString("old patch")}}})
+	require.NoError(t, err)
+	supplied := []byte(`{"config":{"Labels":{"` + types.LabelPatchOriginalChainID + `":"sha256:stale","keep":"yes"}}}`)
+
+	output, err := imageConfigWithAnnotations(&buildkit.Config{ConfigData: base, PatchedConfigData: supplied}, nil)
+	require.NoError(t, err)
+	var image v1.Image
+	require.NoError(t, json.Unmarshal(output, &image))
+	assert.Equal(t, identity.ChainID([]digest.Digest{digest.FromString("os"), digest.FromString("old patch")}).String(), image.Config.Labels[types.LabelPatchOriginalChainID])
+	assert.Equal(t, "yes", image.Config.Labels["keep"])
 }

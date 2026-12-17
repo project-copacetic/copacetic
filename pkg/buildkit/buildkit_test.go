@@ -388,7 +388,7 @@ func TestUpdateImageConfigDataCapturesSelectedBaseLineage(t *testing.T) {
 		))
 		configData = copaOutputTestConfig(t, configData)
 
-		const patchedImage = "registry.example.com/app:patched"
+		const patchedImage = "docker.io/library/alpine:patched"
 		_, patched, _, lineage, validated, err := updateImageConfigData(ctx, client, configData, patchedImage, patchedImage, digest.FromString("patched"), platform)
 		require.NoError(t, err)
 		require.NotNil(t, patched)

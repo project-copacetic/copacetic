@@ -40,6 +40,9 @@ func TestUpdateImageConfigDataRejectsCrossPlatformOrigin(t *testing.T) {
 	amd64 := specs.Platform{OS: "linux", Architecture: "amd64"}
 	arm64 := specs.Platform{OS: "linux", Architecture: "arm64"}
 	arm64v8 := specs.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	arm := specs.Platform{OS: "linux", Architecture: "arm"}
+	armV6 := specs.Platform{OS: "linux", Architecture: "arm", Variant: "v6"}
+	armV7 := specs.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}
 	windows := specs.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.2655"}
 	otherWindows := specs.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.6189"}
 
@@ -99,6 +102,21 @@ func TestUpdateImageConfigDataRejectsCrossPlatformOrigin(t *testing.T) {
 			input:     repatchInput(t, arm64v8),
 			origin:    imageConfig(t, arm64, nil),
 			requested: &arm64,
+		},
+		{
+			// Neither config names a variant, so the requested one, selected
+			// from the image's own index, is not overruled by the v7 default.
+			name:      "arm input and origin without a variant re-patch as requested",
+			input:     repatchInput(t, arm),
+			origin:    imageConfig(t, arm, nil),
+			requested: &armV6,
+		},
+		{
+			name:      "an arm input declaring its variant is held to it",
+			input:     repatchInput(t, armV7),
+			origin:    imageConfig(t, arm, nil),
+			requested: &armV6,
+			wantErr:   "does not match requested platform",
 		},
 		{
 			name:      "windows requested platform may omit os version",

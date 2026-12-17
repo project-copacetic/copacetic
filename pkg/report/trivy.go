@@ -587,6 +587,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				Version: osVersion,
 			},
 			Config: unversioned.Config{
+				OS:      report.Metadata.ImageConfig.OS,
 				Arch:    report.Metadata.ImageConfig.Architecture,
 				Variant: report.Metadata.ImageConfig.Variant,
 			},
