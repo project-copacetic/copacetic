@@ -2530,3 +2530,20 @@ func TestDiscoverPlatformsFromReportIncludesArchLinux(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryOnlyReportDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"SchemaVersion":2,"Metadata":{"ImageConfig":{"os":"linux","architecture":"arm64"}},"Results":[]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "scratch.json"), data, 0o600))
+	for _, strict := range []bool{false, true} {
+		found, err := DiscoverReportPlatforms(dir, "trivy", strict, true)
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		require.Equal(t, "arm64", found[0].Architecture)
+	}
+	found, err := DiscoverPlatformsFromReport(dir, "trivy")
+	require.NoError(t, err)
+	require.Empty(t, found)
+	_, err = DiscoverPlatformsFromReportStrict(dir, "trivy")
+	require.ErrorContains(t, err, "unsupported scan report OS")
+}
