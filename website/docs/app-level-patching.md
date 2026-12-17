@@ -226,7 +226,7 @@ The patching process is designed for standard `npm`-based projects. Images built
 
 ##### Node.js Native Modules
 
-Copa does not run package installation scripts to rebuild native bindings. It rejects a replacement if it would remove an existing package-owned `.node` file, including a symlink to a binding. A matching filename does not guarantee ABI compatibility. Test native modules in the patched image.
+Copa does not run package installation scripts to rebuild native bindings. It rejects a replacement if it would remove an existing package-owned `.node` file, including a symlink to a binding. Copa also rejects package-owned directory symlinks because it cannot verify the bindings behind them. Nested `node_modules` directories belong to separate packages and are excluded from this check. A matching filename does not guarantee ABI compatibility. Test native modules in the patched image.
 
 ###### Node.js Testing and Validation
 
@@ -646,7 +646,7 @@ copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan
 - **Single report file** emits a single JSON object on non-TTY stdout; a **report directory** (multi-platform) emits a JSON array of per-platform plan objects.
 - Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
 - Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
-- The preview uses the report, not the contents of a remote image. Vendored Python packages and Node application manifests appear as skipped without behavior warnings. Runtime validation can reject planned targets, and .NET alignment can add installed siblings.
+- The preview uses the report, not the contents of a remote image. Vendored Python packages, Node application manifests and Go updates at or below the installed version appear as skipped without behavior warnings. Runtime validation can reject planned targets, and .NET alignment can add installed siblings.
 - For library-only reports, Copa accepts a missing OS family (for example, a Go executable in a scratch image). Supply the architecture for each report and only one report per platform.
 
 **Example JSON output:**
