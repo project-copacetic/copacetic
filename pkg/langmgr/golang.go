@@ -43,6 +43,7 @@ type golangManager struct {
 	config              *buildkit.Config
 	workingFolder       string
 	toolchainPatchLevel string
+	libraryPatchLevel   string
 	goVCSURL            string
 	imageRef            string
 	targetOutcomes      []unversioned.TargetOutcome
@@ -660,6 +661,7 @@ func (gm *golangManager) InstallUpdates(
 	var errPkgsReported []string
 
 	gm.targetOutcomes = nil
+	gm.libraryPatchLevel = manifest.LibraryPatchLevel
 	gm.reportedGoVersions = collectGoBinaryVersions(manifest.LangUpdates)
 	gm.binaryFixes = make(map[goBinaryTarget][]string)
 	var goUpdates unversioned.LangUpdatePackages
@@ -1220,6 +1222,19 @@ func (gm *golangManager) verifyBinaryUpdates(group unversioned.LangUpdatePackage
 		}
 		if !isValidGoVersion(o.ObservedVersion) || isLessThanGoVersion(o.ObservedVersion, u.FixedVersion) {
 			return nil, fmt.Errorf("could not verify %s >= %s in rebuilt binary (observed %q)", u.Name, u.FixedVersion, o.ObservedVersion)
+		}
+		// Go's minimum version selection can raise a requested pin. Check the
+		// resolved dependency against the original version, not just the pin.
+		// An unset plugin policy leaves its own pins intact. The compiler has
+		// its own upgrade policy and is never subject to the library cap.
+		if u.Name != goStdlibPackage && gm.libraryPatchLevel != "" {
+			installed := u.InstalledVersion
+			if !isValidGoVersion(installed) {
+				installed = before.Dependencies[u.Name]
+			}
+			if !isValidGoVersion(installed) || report.SelectOptimalVersionForAdvisories(installed, []string{o.ObservedVersion}, gm.libraryPatchLevel) == "" {
+				return nil, fmt.Errorf("rebuilt dependency %s: %s -> %s violates library patch level %s", u.Name, installed, o.ObservedVersion, gm.libraryPatchLevel)
+			}
 		}
 		for _, fixes := range gm.binaryFixes[goBinaryTarget{u.Name, u.PkgPath}] {
 			if !report.AdvisorySatisfiedByVersion(fixes, o.ObservedVersion) {
