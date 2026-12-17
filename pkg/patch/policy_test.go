@@ -298,3 +298,32 @@ func TestUntitledPluginWarningsKeepAdvisoryContext(t *testing.T) {
 		assert.Contains(t, rendered, ref)
 	}
 }
+
+func TestTitledPluginWarningsMergeDuplicateMetadata(t *testing.T) {
+	const base = `"type":"python-pkg","name":"demo","installedVersion":"1.0.0","fixedVersion":"1.0.1","vulnerabilityID":"TEST-1","title":"Check signature"`
+	const sparse = `{` + base + `}`
+	const enriched = `{` + base + `,"primaryURL":"https://example.org/test-1","cweIDs":["CWE-347"]}`
+	const linkOnly = `{` + base + `,"primaryURL":"https://example.org/test-1"}`
+	const hintOnly = `{` + base + `,"cweIDs":["cwe-347"]}`
+	for _, tc := range []struct{ name, rows string }{
+		{"sparse first", sparse + "," + enriched},
+		{"enriched first", enriched + "," + sparse},
+		{"link first", linkOnly + "," + hintOnly},
+		{"hint first", hintOnly + "," + linkOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"apiVersion":"v1alpha2","langupdates":[` + tc.rows + `]}`
+			manifest, err := v1alpha2.ConvertV1alpha2UpdateManifestToUnversionedUpdateManifest([]byte(input))
+			require.NoError(t, err)
+			plan := BuildPatchPlan("", "", manifest, "")
+			require.Len(t, plan.Entries, 1)
+			warnings := plan.Entries[0].BehaviorWarnings
+			require.Len(t, warnings, 1)
+			assert.Equal(t, "TEST-1", warnings[0].AdvisoryID)
+			assert.Equal(t, "Check signature", warnings[0].Summary)
+			assert.Equal(t, "https://example.org/test-1", warnings[0].UpstreamReference)
+			assert.Contains(t, warnings[0].RolloutHint, "token verification")
+			assert.Empty(t, warnings[0].CWE)
+		})
+	}
+}
