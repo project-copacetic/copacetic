@@ -297,6 +297,9 @@ func TestTryParseScanReportPluginPkgTypes(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Len(t, manifest.OSUpdates, tc.wantOS)
 			assert.Len(t, manifest.LangUpdates, tc.wantLang)
+			if tc.wantLang > 0 {
+				require.Equal(t, utils.PatchTypePatch, manifest.LibraryPatchLevel)
+			}
 		})
 	}
 }
@@ -370,6 +373,11 @@ func TestTryParseScanReportTrivyDefaultsToPatch(t *testing.T) {
 	parse := func(level string) []unversioned.UpdatePackage {
 		manifest, err := TryParseScanReport(file, "trivy", utils.PkgTypeLibrary, level)
 		require.NoError(t, err)
+		if level == "" {
+			require.Equal(t, utils.PatchTypePatch, manifest.LibraryPatchLevel)
+		} else {
+			require.Equal(t, level, manifest.LibraryPatchLevel)
+		}
 		return manifest.LangUpdates
 	}
 

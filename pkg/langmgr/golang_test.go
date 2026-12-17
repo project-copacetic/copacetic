@@ -2546,3 +2546,60 @@ func TestRebuildRequiresEverySelectedAdvisoryOnObservedBranch(t *testing.T) {
 		})
 	}
 }
+
+func TestGoBinaryReadbackHonorsLibraryPolicy(t *testing.T) {
+	info := func(version string) string {
+		return fmt.Sprintf(`=== BINARY: /app ===
+/target/app: go1.26.11
+ path github.com/example/app
+ mod github.com/example/app (devel)
+ dep example.org/lib %s
+ build GOOS=linux
+ build GOARCH=amd64
+ build CGO_ENABLED=0
+ build vcs.revision=0123456789012345678901234567890123456789
+`, version)
+	}
+	for _, tc := range []struct {
+		level, old, pin, got string
+		ok                   bool
+	}{
+		{"patch", "v1.2.3", "v1.2.4", "v1.3.0", false},
+		{"patch", "v1.2.3", "v1.2.4", "v1.2.5", true},
+		{"minor", "v1.2.3", "v1.2.4", "v1.3.0", true},
+		{"minor", "v1.2.3", "v1.2.4", "v2.0.0+incompatible", false},
+		{"minor", "v0.7.3", "v0.7.4", "v0.8.0", false},
+		{"major", "v0.7.3", "v0.7.4", "v0.8.0", true},
+		{"", "v1.2.3", "v1.3.0", "v1.3.0", true},
+	} {
+		t.Run(tc.level+"/"+tc.got, func(t *testing.T) {
+			gateway := &binaryProofGateway{outputs: []string{info(tc.old), info(tc.got)}}
+			gm := golangManager{config: &buildkit.Config{Client: gateway}}
+			in := &unversioned.UpdateManifest{LibraryPatchLevel: tc.level, LangUpdates: unversioned.LangUpdatePackages{{
+				Type: utils.GoBinary, Name: "example.org/lib", PkgPath: "app", InstalledVersion: tc.old, FixedVersion: tc.pin, AdvisoryFixedVersions: tc.pin,
+			}}}
+			original := llb.Scratch()
+			got, failed, err := gm.InstallUpdates(t.Context(), &original, in, true)
+			require.NoError(t, err)
+			require.Empty(t, gateway.outputs)
+			if !tc.ok {
+				require.Same(t, &original, got)
+				require.Equal(t, []string{"example.org/lib"}, failed)
+				require.Empty(t, gm.targetOutcomes)
+				return
+			}
+			require.Empty(t, failed)
+			require.Len(t, gm.targetOutcomes, 1)
+			require.Equal(t, tc.got, gm.targetOutcomes[0].ObservedVersion)
+		})
+	}
+}
+
+func TestGoLibraryPolicyDoesNotLimitCompiler(t *testing.T) {
+	gm := golangManager{libraryPatchLevel: utils.PatchTypePatch, toolchainPatchLevel: utils.PatchTypeMinor}
+	rows := unversioned.LangUpdatePackages{{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/app", InstalledVersion: "1.25.1", FixedVersion: "1.26.2"}}
+	proofs, err := gm.verifyBinaryUpdates(rows, nil, &provenance.BinaryInfo{GoVersion: "go1.25.1"}, &provenance.BinaryInfo{GoVersion: "go1.26.3"})
+	require.NoError(t, err)
+	require.Len(t, proofs, 1)
+	require.Equal(t, "1.26.3", proofs[0].ObservedVersion)
+}
