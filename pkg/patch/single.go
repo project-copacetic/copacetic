@@ -134,7 +134,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	}
 	toolchainPatchLevel := opts.ToolchainPatchLevel
 	goVCSURL := opts.GoVCSURL
-	chiselRelease := opts.ChiselRelease
+	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, APTMirrors: opts.APTMirrors}
 
 	if reportFile == "" && output != "" {
 		log.Warn("No vulnerability report was provided, so no VEX output will be generated.")
@@ -417,7 +417,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, managerOptions,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -1058,7 +1058,7 @@ func executePatchBuild(
 	exitOnEOL bool,
 	toolchainPatchLevel string,
 	goVCSURL string,
-	chiselRelease string,
+	managerOptions pkgmgr.PackageManagerOptions,
 	sourceImageName string,
 	baseImageLocator string,
 	expectedSourceDigest digest.Digest,
@@ -1113,7 +1113,8 @@ func executePatchBuild(
 			ExitOnEOL:            exitOnEOL,
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
-			ChiselRelease:        chiselRelease,
+			ChiselRelease:        managerOptions.ChiselRelease,
+			APTMirrors:           managerOptions.APTMirrors,
 			OCISource:            source,
 		}
 

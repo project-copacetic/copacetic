@@ -16,6 +16,7 @@ type Options struct {
 	PatchedTag    string
 	Suffix        string
 	ChiselRelease string
+	APTMirrors    []string
 
 	// Bulk image patch configuration
 	ConfigFile string

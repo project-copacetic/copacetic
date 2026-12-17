@@ -46,6 +46,7 @@ type PackageManager interface {
 // package manager.
 type PackageManagerOptions struct {
 	ChiselRelease string
+	APTMirrors    []string
 }
 
 // PackageManagerMetadata is an optional interface implemented by package
@@ -92,12 +93,16 @@ func GetPackageManagerWithOptions(osType string, osVersion string, config *build
 			workingFolder: workingFolder,
 		}, nil
 	case utils.OSTypeDebian, utils.OSTypeUbuntu:
+		if err := ValidateAPTMirrors(managerOptions.APTMirrors); err != nil {
+			return nil, err
+		}
 		return &dpkgManager{
 			config:        config,
 			workingFolder: workingFolder,
 			osVersion:     osVersion,
 			osType:        canonicalOSType,
 			chiselRelease: managerOptions.ChiselRelease,
+			aptMirrors:    managerOptions.APTMirrors,
 		}, nil
 	case utils.OSTypeCBLMariner, utils.OSTypeAzureLinux, utils.OSTypeCentOS, utils.OSTypeOracle, utils.OSTypeRedHat,
 		utils.OSTypeRocky, utils.OSTypeFedora, utils.OSTypeAmazon, utils.OSTypeAlma, utils.OSTypeAlmaLinux:

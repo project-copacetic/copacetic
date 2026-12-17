@@ -106,6 +106,7 @@ type dpkgManager struct {
 	targetDPKGArchitecture string
 	missingDPKGTools       []string
 	chiselRelease          string
+	aptMirrors             []string
 	chiselAnnotations      map[string]string
 }
 
@@ -450,7 +451,7 @@ func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, pl
 		llb.Platform(*platform),
 		llb.ResolveModeDefault,
 	)
-	updated := toolingBase.Run(
+	updated := dm.withAPTMirrors(&toolingBase).Run(
 		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
@@ -1707,7 +1708,7 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		imageStateCurrent = dm.config.PatchedImageState
 	}
 
-	aptGetUpdated := imageStateCurrent.Run(
+	aptGetUpdated := dm.withAPTMirrors(&imageStateCurrent).Run(
 		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
@@ -1886,7 +1887,7 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 		// lifecycle-package payloads are removed after the script-free install.
 		toolingSetupCommand += " && apt-get -o Acquire::Retries=3 install -y busybox-static"
 	}
-	updated := toolingBase.Run(
+	updated := dm.withAPTMirrors(&toolingBase).Run(
 		buildkit.Sh(toolingSetupCommand),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,

@@ -142,15 +142,27 @@ After scanning the patched image, if you’re still seeing vulnerabilities that 
 
 ## Can I replace the package repositories in the image with my own?
 
+For Debian and Ubuntu, use `copa patch --apt-mirror HOST=URL` once per repository host:
+
+```shell
+copa patch -i debian:bookworm-slim -t patched \
+  --apt-mirror deb.debian.org=https://mirror.example.com \
+  --apt-mirror security.debian.org=https://security-mirror.example.com
+```
+
+Copa substitutes the exact host (including any explicit port) in HTTP and HTTPS sources in `/etc/apt/sources.list` and `sources.list.d/*.list` or `*.sources`. It appends the original repository path to the mirror URL. For example, `deb.debian.org=https://mirror.example.com/cache` routes `http://deb.debian.org/debian-security` to `https://mirror.example.com/cache/debian-security`. If both archives use `deb.debian.org`, that one rule covers both.
+
+The mappings apply to APT in both the target and Copa's tooling images during patching. They do not change the saved repository configuration or APT signature checks. Use an HTTP or HTTPS base URL without credentials, query parameters or fragments. For HTTPS, both images running APT must trust the mirror's certificate. Unmatched repositories, other package managers and native Chisel archives are unaffected.
+
+### Replacing the tooling image
+
 :::caution
 
 Experimental: This feature might change without preserving backwards compatibility.
 
 :::
 
-Copa does not support replacing the repositories in the package managers with alternatives. Images must already use the intended package repositories. For example, for debian, updating `/etc/apt/sources.list` from `http://archive.ubuntu.com/ubuntu/` to a mirror, such as `https://mirrors.wikimedia.org/ubuntu/`.
-
-If you need the tooling image to use a different package repository, you can create a source policy to define a replacement image and/or pin to a digest. For example, the following source policy replaces `ghcr.io/project-copacetic/copacetic/debian:11-slim` image with `foo.io/bar/baz:latest@sha256:42d3e6bc186572245aded5a0be381012adba6d89355fa9486dd81b0c634695b5`:
+To replace the tooling image itself or pin it to a digest, use a BuildKit source policy. For example, the following source policy replaces `ghcr.io/project-copacetic/copacetic/debian:11-slim` with `foo.io/bar/baz:latest@sha256:42d3e6bc186572245aded5a0be381012adba6d89355fa9486dd81b0c634695b5`:
 
 ```shell
 cat <<EOF > source-policy.json

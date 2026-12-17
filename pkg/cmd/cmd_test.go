@@ -120,6 +120,34 @@ func TestNewPatchCmdChiselReleaseFlag(t *testing.T) {
 	assert.Equal(t, "ubuntu-24.04", flag.Value.String())
 }
 
+func TestNewPatchCmdAPTMirrors(t *testing.T) {
+	original := patchImage
+	t.Cleanup(func() { patchImage = original })
+	var got *types.Options
+	patchImage = func(_ context.Context, opts *types.Options) error {
+		got = opts
+		return nil
+	}
+
+	const (
+		archive  = "deb.debian.org=https://mirror.example.com/cache"
+		security = "security.debian.org=http://mirror.example.com:8080"
+	)
+	cmd := NewPatchCmd()
+	cmd.SetArgs([]string{"-i", "debian:bookworm", "--apt-mirror", archive, "--apt-mirror", security})
+	require.NoError(t, cmd.Execute())
+	require.NotNil(t, got)
+	assert.Equal(t, []string{archive, security}, got.APTMirrors)
+
+	got = nil
+	cmd = NewPatchCmd()
+	cmd.SetArgs([]string{"-i", "debian:bookworm", "--apt-mirror", "deb.debian.org=https://user:private@mirror.example.com"})
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "--apt-mirror")
+	assert.NotContains(t, err.Error(), "private")
+	assert.Nil(t, got)
+}
+
 func TestNewPatchCmdConfigHelp(t *testing.T) {
 	flag := NewPatchCmd().Flags().Lookup("config")
 	require.NotNil(t, flag)
