@@ -77,49 +77,29 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 		return nil
 	}
 
-	var warnings []BehaviorWarning
-	type titleKey struct {
-		advisoryID string
-		title      string
-	}
-	seenTitle := make(map[titleKey]bool)
-
-	// Sort advisories deterministically by ID.
-	sortedAdv := make([]AdvisoryContext, len(advisories))
-	copy(sortedAdv, advisories)
-	sort.Slice(sortedAdv, func(i, j int) bool {
-		return sortedAdv[i].ID < sortedAdv[j].ID
-	})
-
+	type titleKey struct{ id, title string }
+	type titleMetadata struct{ ref, cwe string }
+	titles := make(map[titleKey]titleMetadata)
 	type cweKey struct{ id, cwe, anonymousURL string }
 	references := make(map[cweKey]string)
-	for _, adv := range sortedAdv {
-		title := strings.TrimSpace(adv.Title)
-		if title != "" {
-			tk := titleKey{advisoryID: strings.TrimSpace(adv.ID), title: title}
-			if !seenTitle[tk] {
-				seenTitle[tk] = true
-				// Attach the first matching CWE's rollout hint if this advisory carries one.
-				var rolloutHint string
-				for _, rawCWE := range adv.CweIDs {
-					if hint, ok := cweClassHints[strings.ToUpper(strings.TrimSpace(rawCWE))]; ok {
-						rolloutHint = hint.rolloutHint
-						break
-					}
+	for _, adv := range advisories {
+		id, ref := strings.TrimSpace(adv.ID), strings.TrimSpace(adv.PrimaryURL)
+		if title := strings.TrimSpace(adv.Title); title != "" {
+			// Duplicate rows may supply the URL and the rollout hint separately.
+			key := titleKey{id, title}
+			meta := titles[key]
+			meta.ref = mergeWarningField(meta.ref, ref)
+			for _, rawCWE := range adv.CweIDs {
+				cwe := strings.ToUpper(strings.TrimSpace(rawCWE))
+				if _, ok := cweClassHints[cwe]; ok {
+					meta.cwe = mergeWarningField(meta.cwe, cwe)
+					break // Preserve the first matching CWE within each row.
 				}
-				warnings = append(warnings, BehaviorWarning{
-					Evidence:          "advisory_summary",
-					AdvisoryID:        adv.ID,
-					Summary:           title,
-					RolloutHint:       rolloutHint,
-					UpstreamReference: strings.TrimSpace(adv.PrimaryURL),
-				})
 			}
+			titles[key] = meta
 			continue
 		}
-		// A CWE can describe several distinct advisories. Keep their links
-		// separate and prefer a supplied URL over an empty duplicate.
-		id, ref := strings.TrimSpace(adv.ID), strings.TrimSpace(adv.PrimaryURL)
+		// A CWE can describe several distinct advisories. Keep their links separate.
 		for _, rawCWE := range adv.CweIDs {
 			key := cweKey{id: id, cwe: strings.ToUpper(strings.TrimSpace(rawCWE))}
 			if _, ok := cweClassHints[key.cwe]; !ok {
@@ -128,15 +108,22 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 			if id == "" {
 				key.anonymousURL = ref
 			}
-			if previous := references[key]; previous == "" || (ref != "" && ref < previous) {
-				references[key] = ref
-			}
+			references[key] = mergeWarningField(references[key], ref)
 		}
 	}
-	var fallback []BehaviorWarning
+	var warnings []BehaviorWarning
+	for key, meta := range titles {
+		warnings = append(warnings, BehaviorWarning{
+			Evidence:          "advisory_summary",
+			AdvisoryID:        key.id,
+			Summary:           key.title,
+			RolloutHint:       cweClassHints[meta.cwe].rolloutHint,
+			UpstreamReference: meta.ref,
+		})
+	}
 	for key, ref := range references {
 		hint := cweClassHints[key.cwe]
-		fallback = append(fallback, BehaviorWarning{
+		warnings = append(warnings, BehaviorWarning{
 			Evidence:          "cwe_class_hint",
 			AdvisoryID:        key.id,
 			CWE:               key.cwe,
@@ -145,15 +132,30 @@ func EvaluateBehaviorWarnings(installed, target string, advisories []AdvisoryCon
 			UpstreamReference: ref,
 		})
 	}
-	sort.Slice(fallback, func(i, j int) bool {
-		a, b := &fallback[i], &fallback[j]
+	// Keep titled summaries first, then order each group independently of input order.
+	sort.Slice(warnings, func(i, j int) bool {
+		a, b := &warnings[i], &warnings[j]
+		if a.Evidence != b.Evidence {
+			return a.Evidence < b.Evidence
+		}
 		if a.AdvisoryID != b.AdvisoryID {
 			return a.AdvisoryID < b.AdvisoryID
 		}
 		if a.CWE != b.CWE {
 			return a.CWE < b.CWE
 		}
+		if a.Summary != b.Summary {
+			return a.Summary < b.Summary
+		}
 		return a.UpstreamReference < b.UpstreamReference
 	})
-	return append(warnings, fallback...)
+	return warnings
+}
+
+// Prefer a supplied value and use a stable tie-break for conflicting duplicates.
+func mergeWarningField(current, incoming string) string {
+	if current == "" || (incoming != "" && incoming < current) {
+		return incoming
+	}
+	return current
 }
