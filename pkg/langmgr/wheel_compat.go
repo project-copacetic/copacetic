@@ -56,12 +56,17 @@ func ValidatePythonWheelTags(pkgName string, wheelTags []string, targetABI Pytho
 	}
 	var reasons []string
 	for _, tag := range wheelTags {
-		ok, reason := isWheelTagCompatible(tag, targetABI)
-		if ok {
+		parts := strings.SplitN(tag, "-", 3) // wheelTagRe validated all three fields above.
+		if parts[1] == "none" && parts[2] == "any" {
 			return nil
 		}
-		if reason != "" {
-			reasons = append(reasons, fmt.Sprintf("%s (%s)", tag, reason))
+		// WHEEL may compress several platform alternatives into one Tag.
+		for plat := range strings.SplitSeq(parts[2], ".") {
+			ok, reason := isWheelPlatformCompatible(plat, targetABI)
+			if ok {
+				return nil
+			}
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", plat, reason))
 		}
 	}
 	return fmt.Errorf("wheel for %s is incompatible with target libc (%s): %s",
@@ -81,15 +86,7 @@ func formatTargetABI(abi PythonTargetABI) string {
 	return abi.Libc
 }
 
-func isWheelTagCompatible(tag string, targetABI PythonTargetABI) (bool, string) {
-	parts := strings.Split(tag, "-")
-	if len(parts) != 3 {
-		return false, "malformed wheel tag"
-	}
-	plat := parts[2]
-	if plat == "any" && parts[1] == "none" {
-		return true, ""
-	}
+func isWheelPlatformCompatible(plat string, targetABI PythonTargetABI) (bool, string) {
 	if targetABI.Libc == "" || targetABI.Major == 0 || targetABI.Arch == "" {
 		return false, "unknown target libc, version or architecture"
 	}

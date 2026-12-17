@@ -105,6 +105,24 @@ func TestValidatePythonWheelTags(t *testing.T) {
 	}
 }
 
+func TestCompressedWheelPlatforms(t *testing.T) {
+	// Single Tag emitted by maturin for the orjson 3.10.16 ARM64 wheel.
+	const tag = "cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64"
+	arm := PythonTargetABI{Libc: "glibc", Major: 2, Minor: 36, Arch: "aarch64"}
+	require.NoError(t, ValidatePythonWheelTags("orjson", []string{tag}, arm))
+	for _, abi := range []PythonTargetABI{
+		{Libc: "glibc", Major: 2, Minor: 36, Arch: "x86_64"},
+		{Libc: "glibc", Major: 2, Minor: 16, Arch: "aarch64"},
+		{Libc: "musl", Major: 1, Minor: 2, Arch: "aarch64"},
+		{},
+	} {
+		require.Error(t, ValidatePythonWheelTags("orjson", []string{tag}, abi))
+	}
+	require.NoError(t, ValidatePythonWheelTags("demo", []string{"cp311-cp311-manylinux_2_38_aarch64.manylinux2014_aarch64"}, arm))
+	require.ErrorContains(t, ValidatePythonWheelTags("demo", []string{tag + "."}, arm), "malformed wheel tag")
+	require.Error(t, ValidatePythonWheelTags("demo", []string{"cp311-cp311-manylinux2014_x86_64.any"}, arm))
+}
+
 func TestParseTargetABIOutput(t *testing.T) {
 	abi := ParseTargetABIOutput("glibc 2.31 x86_64\n")
 	assert.Equal(t, PythonTargetABI{Libc: "glibc", Major: 2, Minor: 31, Arch: "x86_64"}, abi)
