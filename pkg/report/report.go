@@ -45,15 +45,20 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 		if libraryPatchLevel == "" {
 			libraryPatchLevel = utils.PatchTypePatch
 		}
-		return defaultParseScanReport(file, pkgTypes, libraryPatchLevel)
+		manifest, err := defaultParseScanReport(file, pkgTypes, libraryPatchLevel)
+		if manifest != nil && len(manifest.LangUpdates) > 0 {
+			manifest.LibraryPatchLevel = libraryPatchLevel
+		}
+		return manifest, err
 	}
 	manifest, err := customParseScanReport(file, scanner)
 	if err != nil {
 		return nil, err
 	}
 	filterByPkgTypes(manifest, pkgTypes)
-	if manifest != nil {
+	if manifest != nil && len(manifest.LangUpdates) > 0 {
 		applyLibraryPatchLevel(manifest.LangUpdates, libraryPatchLevel)
+		manifest.LibraryPatchLevel = libraryPatchLevel
 	}
 	return manifest, nil
 }

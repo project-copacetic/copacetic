@@ -413,9 +413,9 @@ func TestBuildUpdateDepsJsonScript_EmptyUpdates(t *testing.T) {
 func TestDotnetManifestReadback(t *testing.T) {
 	updates := unversioned.LangUpdatePackages{{Name: "Example", InstalledVersion: "1.0.0", FixedVersion: "1.1.0"}}
 	for _, version := range []string{"", "1.0.0", "1.1.0-beta"} {
-		require.Error(t, validateResolvedDotnetVersions(updates, map[string]string{"example": version}))
+		require.Error(t, validateResolvedDotnetVersions(&LockstepPlanResult{ExpandedUpdates: updates}, nil, map[string]string{"example": version}, ""))
 	}
-	require.NoError(t, validateResolvedDotnetVersions(updates, map[string]string{"example": "1.2.0"}))
+	require.NoError(t, validateResolvedDotnetVersions(&LockstepPlanResult{ExpandedUpdates: updates}, nil, map[string]string{"example": "1.2.0"}, ""))
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}

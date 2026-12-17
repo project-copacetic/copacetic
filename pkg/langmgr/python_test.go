@@ -1060,3 +1060,22 @@ func TestStaleSitePackagesCleanupScript(t *testing.T) {
 		"pyyaml_env_tag-0.1.dist-info",
 	}, remaining)
 }
+
+func TestPythonSiteInventoryRejectsEggInfoDowngrade(t *testing.T) {
+	for _, metadata := range []string{"foo-2.0.0.egg-info/PKG-INFO", "foo.egg-info", "foo-2.0.0.dist-info/METADATA"} {
+		t.Run(metadata, func(t *testing.T) {
+			root := t.TempDir()
+			file := filepath.Join(root, metadata)
+			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+			require.NoError(t, os.WriteFile(file, []byte("Metadata-Version: 1.2\r\nName: foo\r\nVersion: 2.0.0\r\n"), 0o600))
+			out := filepath.Join(root, "inventory")
+			log, err := exec.Command("sh", "-c", pythonSiteInventory, "inspect", root, out).CombinedOutput()
+			require.NoError(t, err, string(log))
+			original, err := os.ReadFile(out)
+			require.NoError(t, err)
+			require.Equal(t, "foo==2.0.0\n", string(original))
+			require.ErrorContains(t, verifyPythonInventory(original, []byte("foo==1.5.0\n"), []string{"foo==1.5.0"}), "downgraded")
+			require.NoError(t, verifyPythonInventory(original, []byte("foo==2.0.1\n"), []string{"foo==2.0.1"}))
+		})
+	}
+}
