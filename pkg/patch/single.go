@@ -1253,14 +1253,13 @@ func populateValidatedManifest(
 		reportedTypes[o.Type] = true
 	}
 
-	// Only known supported language package types can use the legacy
+	// Only known supported non-binary package types can use the legacy
 	// error-list fallback; unsupported plugin package types have no manager and
 	// must NEVER be credited as fixed.
 	supportedLangTypes := map[string]bool{
 		utils.PythonPackages: true,
 		utils.NodePackages:   true,
 		utils.GoModules:      true,
-		utils.GoBinary:       true,
 		utils.DotNetPackages: true,
 	}
 

@@ -503,3 +503,17 @@ func TestConvertBinaryInfoToBuildInfo_StripsLdflagsQuotes(t *testing.T) {
 	assert.Equal(t, `-ldflags=-s -w -X github.com/coredns/coredns/coremain.GitCommit=ae2bbc2`, result.BuildFlags[0],
 		"detector must strip outer quotes from ldflags")
 }
+
+func TestBinaryReplacementEvidence(t *testing.T) {
+	bins := NewDetector().parseGoVersionOutput(`=== BINARY: /app ===
+/target/app: go1.25.1
+ dep example.org/a v1.2.1
+ => example.org/a v1.2.0
+ dep example.org/b v1.2.1
+ => ../local (devel)
+ dep example.org/c v1.2.1
+ => fork.org/c v1.2.2
+`)
+	require.Len(t, bins, 1)
+	assert.Equal(t, map[string]string{"example.org/a": "v1.2.0"}, bins[0].Dependencies)
+}

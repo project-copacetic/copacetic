@@ -52,6 +52,26 @@ func (d *Detector) DetectGoBinaries(
 	targetState *llb.State,
 	platform *specs.Platform,
 ) ([]*BinaryInfo, error) {
+	return d.detectGoBinaries(ctx, gwClient, targetState, platform, "")
+}
+
+// DetectGoBinary reads only the reported executable, including paths outside
+// the usual search directories. Reading the result forces the candidate solve.
+func (d *Detector) DetectGoBinary(ctx context.Context, gwClient client.Client, target *llb.State, platform *specs.Platform, binaryPath string) (*BinaryInfo, error) {
+	if err := validateBinaryPath(binaryPath); err != nil {
+		return nil, err
+	}
+	binaries, err := d.detectGoBinaries(ctx, gwClient, target, platform, binaryPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(binaries) != 1 || binaries[0].Path != binaryPath {
+		return nil, fmt.Errorf("missing Go build information at %s", binaryPath)
+	}
+	return binaries[0], nil
+}
+
+func (d *Detector) detectGoBinaries(ctx context.Context, gwClient client.Client, targetState *llb.State, platform *specs.Platform, binaryPath string) ([]*BinaryInfo, error) {
 	if gwClient == nil {
 		return nil, fmt.Errorf("gateway client is nil")
 	}
@@ -105,6 +125,11 @@ fi
 ENDHELPER
 chmod +x "$HELPER"
 
+if [ -n "$1" ]; then
+    "$HELPER" "/target$1" "$OUTPUT" "$GO_BIN"
+    exit $?
+fi
+
 # Check root directory first (common for distroless single-binary containers).
 # Shell glob expansion handles filenames with spaces correctly.
 for f in /target/*; do
@@ -128,7 +153,7 @@ touch "$OUTPUT"
 
 	// Run the detection script with target image mounted at /target
 	execState := tooling.Run(
-		llb.Shlex("sh -c '"+strings.ReplaceAll(script, "'", "'\"'\"'")+"'"),
+		llb.Args([]string{"sh", "-c", script, "copa-detect", binaryPath}),
 		llb.AddMount("/target", *targetState, llb.Readonly),
 	).Root()
 
@@ -182,10 +207,13 @@ touch "$OUTPUT"
 func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 	var binaries []*BinaryInfo
 	var current *BinaryInfo
+	var lastDep string
 
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := scanner.Text()
+		previousDep := lastDep
+		lastDep = ""
 
 		// New binary section
 		if strings.HasPrefix(line, "=== BINARY: ") {
@@ -260,7 +288,16 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 			}
 		case "dep":
 			if len(fields) >= 3 {
-				current.Dependencies[fields[1]] = fields[2]
+				lastDep = fields[1]
+				current.Dependencies[lastDep] = fields[2]
+			}
+		case "=>":
+			// A requirement is not proof of its effective version when replaced.
+			if previousDep != "" {
+				delete(current.Dependencies, previousDep)
+				if len(fields) >= 3 && fields[1] == previousDep {
+					current.Dependencies[previousDep] = fields[2]
+				}
 			}
 		case "build":
 			// Build settings come as key=value pairs
@@ -286,6 +323,10 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 				}
 			}
 		}
+	}
+
+	if scanner.Err() != nil {
+		return nil
 	}
 
 	// Don't forget the last binary
