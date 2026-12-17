@@ -6,6 +6,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/containerd/platforms"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // PythonTargetABI describes the target container's libc environment so wheels
@@ -148,6 +151,35 @@ func isWheelTagCompatible(tag string, targetABI PythonTargetABI) (bool, string) 
 	}
 
 	return false, "unrecognized wheel platform"
+}
+
+// uname describes the kernel, which can be 64-bit even when the target
+// userspace and its Python interpreter are 32-bit. Use the same OCI platform
+// that selected the tooling image, falling back to uname only when unspecified.
+func wheelArchitecture(target *ispec.Platform, machine string) string {
+	if target == nil || target.Architecture == "" {
+		return machine
+	}
+	platform := platforms.Normalize(*target)
+	switch platform.Architecture {
+	case "amd64":
+		return "x86_64"
+	case "386":
+		return "i686"
+	case "arm64":
+		return "aarch64"
+	case "arm":
+		switch platform.Variant {
+		case "v5":
+			return "armv5tel"
+		case "v6", "v7", "v8":
+			return "arm" + platform.Variant + "l"
+		default:
+			return ""
+		}
+	default:
+		return platform.Architecture
+	}
 }
 
 // ParseTargetABIOutput parses the single-line "<libc> <major>.<minor> <arch>"

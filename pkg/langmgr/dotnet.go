@@ -141,6 +141,32 @@ func isValidDotnetVersion(v string) bool {
 	return validNuGetVersionPattern.MatchString(v)
 }
 
+// Compare NuGet release identities without changing the pins written to the
+// project. A zero revision is optional, build metadata is not part of identity,
+// and prerelease labels are case-insensitive but still distinguish releases.
+func nugetVersionKey(v string) string {
+	if !isValidDotnetVersion(v) {
+		return v
+	}
+	release, _, _ := strings.Cut(v, "+")
+	core, pre, _ := strings.Cut(release, "-")
+	parts := strings.Split(core, ".")
+	for i, part := range parts {
+		parts[i] = strings.TrimLeft(part, "0")
+		if parts[i] == "" {
+			parts[i] = "0"
+		}
+	}
+	if len(parts) == 4 && parts[3] == "0" {
+		parts = parts[:3]
+	}
+	key := strings.Join(parts, ".")
+	if pre != "" {
+		key += "-" + strings.ToLower(pre)
+	}
+	return key
+}
+
 // isLessThanDotnetVersion compares two NuGet version strings.
 // It returns true if v1 is less than v2.
 // For 4-part versions (Major.Minor.Patch.Revision), falls back to semver comparison
