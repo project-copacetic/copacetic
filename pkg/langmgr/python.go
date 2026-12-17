@@ -424,6 +424,7 @@ func (pm *pythonManager) InstallUpdates(
 		log.Warn("No Python update packages were specified to apply.")
 		return currentState, []string{}, nil
 	}
+	warnRegistryReleases(ctx, utils.PythonPackages, updatesToAttempt)
 	log.Debugf("Attempting to update latest unique pips: %v", updatesToAttempt)
 
 	// Split packages by environment: system Python vs virtual environments.
@@ -857,18 +858,50 @@ func (pm *pythonManager) upgradePackages(
 	pipInstalled := pm.installPythonPackages(currentState, installPkgSpecs, ignoreErrors)
 	pipInstalled = pipInstalled.Run(llb.Args([]string{"pip", "check"})).Root()
 
-	// Write updates-manifest to host for post-patch validation (pip freeze)
-	const outputResultsTemplate = `sh -c 'pip freeze --all > %s; if [ $? -ne 0 ]; then echo "WARN: pip freeze returned $?"; fi'`
-	outputResultsCmd := fmt.Sprintf(outputResultsTemplate, resultManifest)
-	mkFolders := pipInstalled.File(llb.Mkdir(resultsPath, 0o744, llb.WithParents(true)))
-	resultsWritten := mkFolders.Dir(resultsPath).Run(llb.Shlex(outputResultsCmd)).Root()
-	resultsDiff := llb.Diff(pipInstalled, resultsWritten)
+	return pm.checkedPythonInventory(ctx, currentState, &pipInstalled, "", "pip", installPkgSpecs)
+}
 
-	resultsBytes, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, filepath.Join(resultsPath, resultManifest))
+// Read the same environment on either side of an install. For pathless reports
+// pip list also includes direct URL and editable distributions as name==version.
+func (pm *pythonManager) checkedPythonInventory(ctx context.Context, before, after *llb.State, site, pip string, specs []string) (*llb.State, []byte, error) {
+	read := func(state *llb.State) ([]byte, error) {
+		if site != "" {
+			return pm.readInstalledSitePackagesVersions(ctx, state, site)
+		}
+		const file = "/copa-python-inventory"
+		snapshot := state.Run(llb.Args([]string{"sh", "-c", `"$1" list --disable-pip-version-check --format=freeze > ` + file, "copa-inventory", pip}), llb.Network(llb.NetModeNone)).Root()
+		return buildkit.ExtractFileFromState(ctx, pm.config.Client, &snapshot, file)
+	}
+	original, err := read(before)
 	if err != nil {
+		return nil, nil, fmt.Errorf("reading original Python inventory: %w", err)
+	}
+	candidate, err := read(after)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading updated Python inventory: %w", err)
+	}
+	if err := verifyPythonInventory(original, candidate, specs); err != nil {
 		return nil, nil, err
 	}
-	return &pipInstalled, resultsBytes, nil
+	return after, candidate, nil
+}
+
+func verifyPythonInventory(original, candidate []byte, specs []string) error {
+	before, err := ParsePipFreezeInventory(original)
+	if err != nil {
+		return err
+	}
+	after, err := ParsePipFreezeInventory(candidate)
+	if err != nil {
+		return err
+	}
+	allowed := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		name, _, _ := strings.Cut(spec, "==")
+		allowed[name] = true
+	}
+	cmp := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
+	return FormatInventoryViolations("python", DiffPackageInventory(before, after, allowed, cmp, normalizePythonPackageName))
 }
 
 // installPythonPackages installs packages with --no-deps to prevent pip from
@@ -980,13 +1013,24 @@ func pythonSiteInstallArgs(py string, specs []string) []string {
 	return append([]string{py, "-I", "-m", "pip", "--isolated", "install", "--no-cache-dir", "--disable-pip-version-check", pipNoDeps}, specs...)
 }
 
-func installPythonSiteWithTooling(current *llb.State, image, dir string, specs []string) llb.State {
+func (pm *pythonManager) toolingImageState(toolingImage string) llb.State {
+	var opts []llb.ImageOption
+	if pm.config != nil && pm.config.Platform != nil {
+		opts = append(opts, llb.Platform(*pm.config.Platform))
+	}
+	return llb.Image(toolingImage, opts...)
+}
+
+func (pm *pythonManager) installPythonSiteWithTooling(ctx context.Context, current *llb.State, image, dir string, specs []string) (llb.State, error) {
 	args := append([]string{"pip", "install", "--no-cache-dir", "--disable-pip-version-check", pipNoDeps, "--target", "/copa-pkgs"}, specs...)
-	staged := llb.Image(image).Run(llb.Args(args), llb.WithProxy(utils.GetProxy())).Root()
+	staged := pm.toolingImageState(image).Run(llb.Args(args), llb.WithProxy(utils.GetProxy())).Root()
 	const guard = `if [ -e /copa-pkgs/bin ]; then echo "cannot safely install console scripts without the owning pip" >&2; exit 1; fi`
 	staged = staged.Run(llb.Args([]string{"sh", "-c", guard}), llb.Network(llb.NetModeNone)).Root()
+	if err := pm.validateToolingStagedWheels(ctx, current, &staged); err != nil {
+		return llb.State{}, err
+	}
 	cleaned := current.Run(llb.Args(staleSitePackagesCleanupArgs(dir, specs))).Root()
-	return cleaned.File(llb.Copy(staged, "/copa-pkgs/", dir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true}))
+	return cleaned.File(llb.Copy(staged, "/copa-pkgs/", dir+"/", &llb.CopyInfo{CopyDirContentsOnly: true, CreateDestPath: true})), nil
 }
 
 // upgradePackagesToSitePackagesDir uses the owning installer to regenerate
@@ -1028,7 +1072,11 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	if py := pm.siteInterpreter(ctx, currentState, sitePkgsDir); py != "" {
 		merged = currentState.Run(llb.Args(pythonSiteInstallArgs(py, installPkgSpecs)), llb.WithProxy(utils.GetProxy())).Root()
 	} else {
-		merged = installPythonSiteWithTooling(currentState, toolingImage, sitePkgsDir, installPkgSpecs)
+		var err error
+		merged, err = pm.installPythonSiteWithTooling(ctx, currentState, toolingImage, sitePkgsDir, installPkgSpecs)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// Read back actual installed Name==Version metadata from the target
@@ -1037,11 +1085,7 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsDir); err != nil {
 		return nil, nil, err
 	}
-	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsDir)
-	if readErr != nil {
-		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsDir, readErr)
-	}
-	return &merged, resultsBytes, nil
+	return pm.checkedPythonInventory(ctx, currentState, &merged, sitePkgsDir, "", installPkgSpecs)
 }
 
 // detectPythonMinorVersion queries the interpreter owning sitePkgsDir (e.g.
@@ -1103,6 +1147,64 @@ done`
 	).Root()
 	resultsDiff := llb.Diff(*state, resultsWritten)
 	return buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, outFile)
+}
+
+// detectTargetPythonABI probes the target image's libc family, version, and
+// machine arch (e.g. "glibc 2.31 x86_64" or "musl 1.2 aarch64"). Returns a
+// zero PythonTargetABI when probing fails (e.g. distroless without shell/ldd).
+func (pm *pythonManager) detectTargetPythonABI(ctx context.Context, targetState *llb.State) PythonTargetABI {
+	if pm.config == nil || pm.config.Client == nil || targetState == nil {
+		return PythonTargetABI{}
+	}
+	const abiFile = "/copa-target-abi"
+	const script = `arch=$(uname -m 2>/dev/null || true)
+if [ -f /lib/ld-musl-*.so.1 ] || ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+  ver=$(ldd --version 2>&1 | awk '/Version/{print $2; exit}' | cut -d. -f1,2)
+  printf 'musl %s %s\n' "${ver:-0.0}" "$arch" > ` + abiFile + `
+elif command -v ldd >/dev/null 2>&1; then
+  ver=$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1)
+  if [ -n "$ver" ]; then
+    printf 'glibc %s %s\n' "$ver" "$arch" > ` + abiFile + `
+  fi
+fi`
+	probed := targetState.Run(llb.Args([]string{"sh", "-c", script})).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probed, abiFile)
+	if err != nil {
+		return PythonTargetABI{}
+	}
+	return ParseTargetABIOutput(string(data))
+}
+
+// validateToolingStagedWheels inspects *.dist-info/WHEEL tags staged under
+// /copa-pkgs in toolingState and verifies every candidate wheel is compatible
+// with the target image's libc ABI before copying files into the target image.
+func (pm *pythonManager) validateToolingStagedWheels(ctx context.Context, targetState, toolingState *llb.State) error {
+	if pm.config == nil || pm.config.Client == nil || targetState == nil || toolingState == nil {
+		return nil
+	}
+	targetABI := pm.detectTargetPythonABI(ctx, targetState)
+
+	const tagsFile = "/copa-staged-wheel-tags"
+	const script = `set -eu
+: > ` + tagsFile + `
+for dir in /copa-pkgs/*.dist-info; do
+  wheel="$dir/WHEEL"
+  [ -f "$wheel" ] || exit 1
+  pkg=$(awk -F': ' '/^Name:/{print $2; exit}' "$dir/METADATA" 2>/dev/null | tr -d '\r')
+  [ -z "$pkg" ] && pkg=$(basename "$dir")
+  awk -F': ' -v p="$pkg" '/^Tag:/{gsub(/\r/,"",$2); printTag=1; printf "%s\t%s\n", p, $2} END{if(!printTag) exit 1}' "$wheel" >> ` + tagsFile + `
+done`
+	inspected := toolingState.Run(llb.Args([]string{"sh", "-c", script})).Root()
+	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &inspected, tagsFile)
+	if err != nil {
+		return fmt.Errorf("failed to inspect staged Python wheel tags for target ABI %s: %w", targetABI.Libc, err)
+	}
+	for pkg, tags := range ParseStagedWheelTags(data) {
+		if err := ValidatePythonWheelTags(pkg, tags, targetABI); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // upgradeVenvPackages installs package upgrades in a specific virtual environment.
@@ -1187,30 +1289,7 @@ func (pm *pythonManager) upgradeVenvPackages(
 	pipInstalled := pm.installPythonPackagesWithPip(currentState, pipPath, installPkgSpecs, ignoreErrors)
 	pipInstalled = pipInstalled.Run(llb.Args([]string{pipPath, "check"})).Root()
 
-	// When the report named a specific site-packages tree inside the venv,
-	// read back metadata from THAT exact directory rather than trusting
-	// `pip freeze` (which could report a different Python minor tree if the
-	// venv contains multiple lib/python*/site-packages directories).
-	if reportedSiteDir != "" {
-		resultsBytes, err := pm.readInstalledSitePackagesVersions(ctx, &pipInstalled, reportedSiteDir)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to verify installed packages in %s: %w", reportedSiteDir, err)
-		}
-		return &pipInstalled, resultsBytes, nil
-	}
-
-	// Capture pip freeze for post-patch validation.
-	// pipPath is passed as $1 to prevent shell injection.
-	freezeScript := `"$1" freeze --all > ` + resultManifest + `; rc=$?; if [ $rc -ne 0 ]; then echo "WARN: pip freeze returned $rc"; fi`
-	mkFolders := pipInstalled.File(llb.Mkdir(resultsPath, 0o744, llb.WithParents(true)))
-	resultsWritten := mkFolders.Dir(resultsPath).Run(llb.Args([]string{"sh", "-c", freezeScript, "copa-freeze", pipPath})).Root()
-	resultsDiff := llb.Diff(pipInstalled, resultsWritten)
-
-	resultsBytes, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &resultsDiff, filepath.Join(resultsPath, resultManifest))
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to capture pip freeze for venv %s: %w", venvRoot, err)
-	}
-	return &pipInstalled, resultsBytes, nil
+	return pm.checkedPythonInventory(ctx, currentState, &pipInstalled, reportedSiteDir, pipPath, installPkgSpecs)
 }
 
 // upgradeVenvPackagesWithTooling is the fallback when no pip binary is found in a venv.
@@ -1245,18 +1324,17 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
 	log.Infof("Using tooling image %s for venv %s", toolingImage, venvRoot)
 
-	merged := installPythonSiteWithTooling(currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	merged, err := pm.installPythonSiteWithTooling(ctx, currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Read back actual installed Name==Version metadata from the venv's
 	// site-packages directory in the merged image instead of synthesizing results.
 	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsPath); err != nil {
 		return nil, nil, err
 	}
-	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
-	if readErr != nil {
-		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
-	}
-	return &merged, resultsBytes, nil
+	return pm.checkedPythonInventory(ctx, currentState, &merged, sitePkgsPath, "", installPkgSpecs)
 }
 
 // upgradePackagesWithTooling performs Python package upgrades using an external tooling container when pip is absent in target image.
@@ -1341,18 +1419,17 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 	log.Infof("Using tooling image %s for Python package operations", toolingImage)
 
 	// Build install command in tooling image
-	merged := installPythonSiteWithTooling(currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	merged, err := pm.installPythonSiteWithTooling(ctx, currentState, toolingImage, sitePkgsPath, installPkgSpecs)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Read back actual installed Name==Version metadata from the detected
 	// site-packages directory in the merged image instead of synthesizing results.
 	if err := pm.checkToolingDependencies(ctx, toolingImage, &merged, sitePkgsPath); err != nil {
 		return nil, nil, err
 	}
-	resultsBytes, readErr := pm.readInstalledSitePackagesVersions(ctx, &merged, sitePkgsPath)
-	if readErr != nil {
-		return nil, nil, fmt.Errorf("failed to verify installed Python packages in %s: %w", sitePkgsPath, readErr)
-	}
-	return &merged, resultsBytes, nil
+	return pm.checkedPythonInventory(ctx, currentState, &merged, sitePkgsPath, "", installPkgSpecs)
 }
 
 // Inspect only the candidate tree. Adding it to sys.path or using the tooling

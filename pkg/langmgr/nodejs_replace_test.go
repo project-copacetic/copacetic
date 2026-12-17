@@ -558,6 +558,23 @@ func TestNpmCheckJS(t *testing.T) {
 		assert.Equal(t, map[string]string{"node_modules/b": "accept"}, got)
 	})
 
+	t.Run("native bindings including symlinks cannot disappear", func(t *testing.T) {
+		for _, link := range []bool{false, true} {
+			tr := newTree(t)
+			tr.pkg("app/node_modules/a", `{"name":"a","version":"1.0.0"}`)
+			dir := filepath.Join(tr.root, "app/node_modules/a")
+			file := filepath.Join(dir, "addon.node")
+			if link {
+				require.NoError(t, os.Symlink("package.json", file))
+			} else {
+				require.NoError(t, os.WriteFile(file, []byte("fixture"), 0o600))
+			}
+			_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+			require.Error(t, err)
+			require.Contains(t, out, "installed native addon would be removed")
+		}
+	})
+
 	t.Run("malformed staged package.json is an error", func(t *testing.T) {
 		tr := newTree(t)
 		_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `not json`))
