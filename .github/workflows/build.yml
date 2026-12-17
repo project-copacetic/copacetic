@@ -237,6 +237,10 @@ jobs:
           echo "libc6: $before -> $after"
           dpkg --compare-versions "$after" gt "$before"
           docker run --rm --pull=never --network none "$image:patched" sha256sum -c /original-sources.sha256
+      - name: Test DNF installroot mirror and exported re-patch layer
+        if: matrix.buildkit_mode == 'buildx/named'
+        shell: bash
+        run: .github/workflows/scripts/test-dnf-mirror.sh
       - name: Test Summary
         uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2
         with:
