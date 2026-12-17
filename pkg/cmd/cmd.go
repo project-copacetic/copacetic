@@ -66,6 +66,7 @@ type patchArgs struct {
 var patchImage = patch.Patch
 
 func NewPatchCmd() *cobra.Command {
+	const implicitToolchainLevel = "default"
 	ua := patchArgs{}
 	patchCmd := &cobra.Command{
 		Use:   "patch",
@@ -80,11 +81,17 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				return err
 			}
 			if cmd.Flags().Changed("toolchain-patch-level") {
-				// Cobra treats a space-separated optional value as a positional.
-				if len(args) == 1 && ua.toolchainPatchLevel == utils.PatchTypePatch {
-					ua.toolchainPatchLevel = args[0]
-				} else if len(args) > 0 {
-					return cobra.NoArgs(cmd, args)
+				// pflag leaves a space-separated optional value in args. Never
+				// reinterpret an explicit pin or a positional after the -- delimiter.
+				if ua.toolchainPatchLevel == implicitToolchainLevel {
+					ua.toolchainPatchLevel = utils.PatchTypePatch
+					if len(args) == 1 && cmd.ArgsLenAtDash() != 0 {
+						ua.toolchainPatchLevel = args[0]
+						args = nil
+					}
+				}
+				if err := cobra.NoArgs(cmd, args); err != nil {
+					return err
 				}
 				switch ua.toolchainPatchLevel {
 				case utils.PatchTypePatch, utils.PatchTypeMinor, utils.PatchTypeMajor:
@@ -274,9 +281,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				"Only applicable when 'library' is included in --pkg-types. Defaults to 'patch'")
 		flags.StringVar(&ua.toolchainPatchLevel, "toolchain-patch-level", "",
 			"[EXPERIMENTAL] Upgrade the language toolchain (e.g., Go compiler) to fix stdlib vulnerabilities. "+
-				"Values: 'patch' (e.g., 1.23.0 -> 1.23.latest), 'minor' (e.g., 1.23 -> 1.25), 'major'. "+
+				"Values: 'patch' (default when enabled, e.g., 1.23.0 -> 1.23.latest), 'minor' (e.g., 1.23 -> 1.25), 'major'. "+
 				"Currently supported for Go only. Requires 'library' in --pkg-types")
-		flags.Lookup("toolchain-patch-level").NoOptDefVal = utils.PatchTypePatch
+		flags.Lookup("toolchain-patch-level").NoOptDefVal = implicitToolchainLevel
 		flags.StringVar(&ua.goVCSURL, "go-vcs-url", "",
 			"[EXPERIMENTAL] Override Go source repository and ref for binary rebuilds. Format: 'https://github.com/org/repo@ref'")
 	} else {
