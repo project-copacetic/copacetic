@@ -2625,3 +2625,61 @@ func TestGoBinaryReadbackChecksObservedBaseline(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, proofs, 1)
 }
+
+func TestGoBinaryRebuildRechecksPossibleAliases(t *testing.T) {
+	info := func(dir, version string) string {
+		return fmt.Sprintf(`=== BINARY: /%[1]s/bin ===
+/target/%[1]s/bin: go1.26.11
+ path github.com/example/app
+ mod github.com/example/app (devel)
+ dep example.org/lib %[2]s
+ build GOOS=linux
+ build GOARCH=amd64
+ build CGO_ENABLED=0
+ build vcs.revision=0123456789012345678901234567890123456789
+`, dir, version)
+	}
+	for _, tc := range []struct {
+		name, candidate, reread, wantFirst string
+		rollback                           bool
+	}{
+		{"directory alias invalidates earlier advisory", "v1.3.0", info("app", "v1.3.0"), "v1.2.4", true},
+		{"compatible alias refreshes earlier outcome", "v1.3.1", info("app", "v1.3.1"), "v1.3.1", false},
+		{"identical copies need independent evidence", "v1.3.0", info("app", "v1.2.4"), "v1.2.4", false},
+		{"missing readback discards later state", "v1.3.1", "", "v1.2.4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := &binaryProofGateway{outputs: []string{
+				info("app", "v1.2.3"), info("app", "v1.2.4"),
+				info("opt", "v1.2.4"), info("opt", tc.candidate), tc.reread,
+			}}
+			gm := golangManager{config: &buildkit.Config{Client: gateway}}
+			in := &unversioned.UpdateManifest{LibraryPatchLevel: "minor", LangUpdates: unversioned.LangUpdatePackages{
+				{Type: utils.GoBinary, Name: "example.org/lib", PkgPath: "app/bin", InstalledVersion: "v1.2.3", FixedVersion: "v1.2.4", AdvisoryFixedVersions: "v1.2.4, v1.3.1"},
+				{Type: utils.GoBinary, Name: "example.org/lib", PkgPath: "opt/bin", InstalledVersion: "v1.2.3", FixedVersion: "v1.3.0"},
+			}}
+			state := llb.Scratch()
+			result, failed, err := gm.InstallUpdates(t.Context(), &state, in, true)
+			require.NoError(t, err)
+			proofs := gm.LastTargetOutcomes()
+			require.NotEmpty(t, proofs)
+			require.Equal(t, "app/bin", proofs[0].PkgPath)
+			require.Equal(t, tc.wantFirst, proofs[0].ObservedVersion)
+			if tc.rollback {
+				require.Equal(t, []string{"example.org/lib"}, failed)
+				require.Len(t, proofs, 1)
+				def, err := result.Marshal(t.Context())
+				require.NoError(t, err)
+				graph := string(bytes.Join(def.Def, nil))
+				require.Contains(t, graph, "example.org/lib@v1.2.4")
+				require.NotContains(t, graph, "example.org/lib@v1.3.0")
+			} else {
+				require.Empty(t, failed)
+				require.Len(t, proofs, 2)
+				require.Equal(t, "opt/bin", proofs[1].PkgPath)
+				require.Equal(t, tc.candidate, proofs[1].ObservedVersion)
+			}
+			require.Empty(t, gateway.outputs)
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 
@@ -1107,36 +1108,46 @@ func binaryTargets(updates unversioned.LangUpdatePackages) (map[string]unversion
 	return groups, paths
 }
 
+// Keep the original constraints alongside each readback until all writes are
+// complete. Distinct reported paths can reach the same file through symlinks.
+type goBinaryProof struct {
+	original, observed *provenance.BinaryInfo
+	group              unversioned.LangUpdatePackages
+	requirements       map[string]string
+	outcomes           []unversioned.TargetOutcome
+}
+
 func (gm *golangManager) attemptBinaryRebuild(ctx context.Context, state *llb.State, updates unversioned.LangUpdatePackages) (*llb.State, []string, error) {
 	groups, paths := binaryTargets(updates)
 	var failures []rebuildFailure
 	var failed []string
-	rebuilt := 0
+	var accepted []goBinaryProof
 	for _, binaryPath := range paths {
 		group := groups[binaryPath]
-		next, outcomes, err := gm.rebuildTarget(ctx, state, binaryPath, group)
+		next, proofs, err := gm.rebuildTarget(ctx, state, binaryPath, group, accepted)
 		if err != nil {
 			failures = append(failures, rebuildFailure{binaryPath: binaryPath, reason: err.Error()})
 			failed = append(failed, getPackageNames(group)...)
 			log.Warnf("Discarding Go rebuild of %s: %v", binaryPath, err)
 			continue
 		}
-		for _, o := range outcomes {
+		state, accepted = next, proofs
+	}
+	if len(accepted) == 0 {
+		return state, failed, fmt.Errorf("no binaries were successfully rebuilt: %v", failures)
+	}
+	for _, proof := range accepted {
+		for _, o := range proof.outcomes {
 			if o.Status != unversioned.TargetStatusVerified {
 				failed = append(failed, o.Name)
 			}
 		}
-		gm.targetOutcomes = append(gm.targetOutcomes, outcomes...)
-		state = next
-		rebuilt++
-	}
-	if rebuilt == 0 {
-		return state, failed, fmt.Errorf("no binaries were successfully rebuilt: %v", failures)
+		gm.targetOutcomes = append(gm.targetOutcomes, proof.outcomes...)
 	}
 	return state, failed, nil
 }
 
-func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, binaryPath string, group unversioned.LangUpdatePackages) (*llb.State, []unversioned.TargetOutcome, error) {
+func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, binaryPath string, group unversioned.LangUpdatePackages, accepted []goBinaryProof) (*llb.State, []goBinaryProof, error) {
 	if binaryPath == "" {
 		return nil, nil, fmt.Errorf("invalid reported Go binary path %q", group[0].PkgPath)
 	}
@@ -1180,18 +1191,32 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 	if !result.Success {
 		return nil, nil, fmt.Errorf("rebuilding %s: %v", binaryPath, result.Error)
 	}
-	observed, err := detector.DetectGoBinary(ctx, gm.config.Client, &newState, gm.config.Platform, binaryPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading rebuilt binary: %w", err)
+
+	// Stage refreshed proofs together with the candidate. If any readback fails,
+	// the caller keeps both the previous state and its unmodified outcomes.
+	proofs := make([]goBinaryProof, len(accepted)+1)
+	copy(proofs, accepted)
+	proofs[len(accepted)] = goBinaryProof{original: binaryInfo, group: group, requirements: requirements}
+	for i := len(proofs) - 1; i >= 0; i-- {
+		p := &proofs[i]
+		// Different pre-write metadata rules out an alias. Matching metadata
+		// alone cannot prove one, so inspect each possible alias by its own path.
+		if prev := p.observed; prev != nil && !binaryInfo.Synthetic && (prev.ModulePath != binaryInfo.ModulePath || !maps.Equal(prev.Dependencies, binaryInfo.Dependencies)) {
+			continue
+		}
+		p.observed, err = detector.DetectGoBinary(ctx, gm.config.Client, &newState, gm.config.Platform, p.original.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading rebuilt binary %s: %w", p.original.Path, err)
+		}
+		if err := verifyGoBuildParity(p.original, p.observed, gm.toolchainPatchLevel); err != nil {
+			return nil, nil, err
+		}
+		p.outcomes, err = gm.verifyBinaryUpdates(p.group, p.requirements, p.original, p.observed)
+		if err != nil {
+			return nil, nil, fmt.Errorf("verifying %s: %w", p.original.Path, err)
+		}
 	}
-	if err := verifyGoBuildParity(binaryInfo, observed, gm.toolchainPatchLevel); err != nil {
-		return nil, nil, err
-	}
-	outcomes, err := gm.verifyBinaryUpdates(group, requirements, binaryInfo, observed)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &newState, outcomes, nil
+	return &newState, proofs, nil
 }
 
 // Go's minimum version selection can raise both requested pins and indirect
