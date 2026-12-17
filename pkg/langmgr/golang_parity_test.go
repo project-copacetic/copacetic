@@ -142,6 +142,8 @@ func TestGoCompilerPolicyAndArchitecture(t *testing.T) {
 	require.ErrorContains(t, verifyGoBuildParity(original, &candidate, "patch"), "GOARCH")
 	candidate.BuildSettings = map[string]string{"GOOS": "darwin", "GOARCH": "amd64"}
 	require.ErrorContains(t, verifyGoBuildParity(original, &candidate, "patch"), "GOOS")
+	candidate.BuildSettings = map[string]string{"GOOS": "linux", "GOARCH": "amd64", "GOEXPERIMENT": "boringcrypto"}
+	require.ErrorContains(t, verifyGoBuildParity(original, &candidate, "patch"), "GOEXPERIMENT")
 	candidate.BuildSettings = nil
 	require.ErrorContains(t, verifyGoBuildParity(original, &candidate, "patch"), "missing build settings")
 }
