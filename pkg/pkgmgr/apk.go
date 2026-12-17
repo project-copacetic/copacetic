@@ -165,8 +165,8 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	apkUpdated := am.mirrors.apply(suppliedImageState(am.config)).Run(
-		llb.Shlex("apk update"),
+	apkUpdated := suppliedImageState(am.config).Run(
+		am.mirrors.command("/", "apk", "update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database")).Root()
@@ -245,16 +245,7 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
-	if am.config.PatchedConfigData != nil {
-		return repatchMerge(am.config, &apkUpdated, &apkInstalled), resultManifestBytes, nil
-	}
-
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(apkUpdated, apkInstalled)
-	patchMerge := llb.Merge([]llb.State{am.config.ImageState, patchDiff})
-
-	return &patchMerge, resultManifestBytes, nil
+	return mergePackageUpdates(am.config, &apkUpdated, &apkInstalled), resultManifestBytes, nil
 }
 
 func (am *apkManager) GetPackageType() string {

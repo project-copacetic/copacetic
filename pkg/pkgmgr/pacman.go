@@ -150,8 +150,8 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		}
 	}
 
-	pacmanUpdated := pm.mirrors.apply(suppliedImageState(pm.config)).Run(
-		llb.Shlex("/usr/bin/pacman -Sy"),
+	pacmanUpdated := suppliedImageState(pm.config).Run(
+		pm.mirrors.command("/", "/usr/bin/pacman", "-Sy"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -227,13 +227,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		}
 	}
 
-	if pm.config.PatchedConfigData != nil {
-		return repatchMerge(pm.config, &pacmanUpdated, &pacmanInstalled), resultManifestBytes, nil
-	}
-
-	patchDiff := llb.Diff(pacmanUpdated, pacmanInstalled)
-	patchMerge := llb.Merge([]llb.State{pm.config.ImageState, patchDiff})
-	return &patchMerge, resultManifestBytes, nil
+	return mergePackageUpdates(pm.config, &pacmanUpdated, &pacmanInstalled), resultManifestBytes, nil
 }
 
 func (pm *pacmanManager) GetPackageType() string {

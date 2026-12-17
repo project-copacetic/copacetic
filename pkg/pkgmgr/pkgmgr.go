@@ -216,15 +216,14 @@ func suppliedImageState(config *buildkit.Config) *llb.State {
 	return &state
 }
 
-// repatchMerge returns the original with the previous patch and the new one,
-// the changes from before to after, applied as merged diffs, which keep the
-// files they delete deleted. Copying them into scratch to squash them would
-// drop those deletions; the caller squashes the whole re-patch into one layer
-// instead.
-func repatchMerge(config *buildkit.Config, before, after *llb.State) *llb.State {
-	prevPatchDiff := llb.Diff(config.ImageState, config.PatchedImageState)
-	newPatchDiff := llb.Diff(*before, *after)
-	merged := llb.Merge([]llb.State{config.ImageState, prevPatchDiff, newPatchDiff})
+// mergePackageUpdates exports only changes after mirror setup and index refresh.
+// Keep any earlier patch as a separate diff so file deletions survive re-patching.
+func mergePackageUpdates(config *buildkit.Config, before, after *llb.State) *llb.State {
+	layers := []llb.State{config.ImageState}
+	if config.PatchedConfigData != nil {
+		layers = append(layers, llb.Diff(config.ImageState, config.PatchedImageState))
+	}
+	merged := llb.Merge(append(layers, llb.Diff(*before, *after)))
 	return &merged
 }
 

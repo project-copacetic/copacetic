@@ -1,10 +1,12 @@
 #!/bin/sh
-# Run relative to a working root, never the exported image. In particular,
-# minimal RPM images may not have awk or sed before the first package fetch.
-set -eu
+# Isolate cwd, variables and shell options from the package manager.
+set -e
+(
+set -u
+cd "$1"
+kind=$2 rules=$3
 export LC_ALL=C
-
-case "$COPA_REPO_FORMAT" in
+case "$kind" in
     apt) set -- etc/apt/sources.list etc/apt/sources.list.d/*.list etc/apt/sources.list.d/*.sources ;;
     rpm) set -- etc/yum.repos.d/*.repo etc/dnf/repos.d/*.repo etc/tdnf/repos.d/*.repo \
                 usr/share/dnf5/repos.d/*.repo etc/zypp/repos.d/*.repo ;;
@@ -14,111 +16,111 @@ case "$COPA_REPO_FORMAT" in
 esac
 set -f
 
-# Some BusyBox builds do not implement character classes in tr.
-lower() {
-    printf %s "$1" | tr ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz
-}
+# BusyBox tr does not always support character classes.
+lower() { printf %s "$1" | tr ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz; }
 
-# Match an exact authority once. Preserve paths, queries and literal variables
-# such as $releasever and $basearch without evaluating any repository text.
-mirror_url() {
-    case "$url" in
-        [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) ;;
-        *) return ;;
-    esac
-    tail=${url#*://}
-    host=${tail%%[/?#]*}
-    path=${tail#"$host"}
-    case "$host" in *[A-Z]*) host=$(lower "$host") ;; esac
-    for rule in $COPA_REPO_MIRRORS; do
-        if [ "$host" = "${rule%%=*}" ]; then
-            url=${rule#*=}$path
-            changed=true
-            return
-        fi
-    done
-}
-
-# Select just the URI value(s) in each syntax. Do not rewrite comments,
-# signing keys, proxies, or unrelated configuration fields.
-rewrite_line() {
-    body=${line#"${line%%[![:space:]]*}"}
-    case "$body" in ''|'#'*|';'*) return ;; esac
-    multiple=false
-    case "$COPA_REPO_FORMAT:$file" in
-        apt:*.sources)
-            if [ "$body" != "$line" ]; then
-                [ "$continuation" = true ] || return 0
-                rest=$body
-            else
-                continuation=false
-                case "$body" in [Uu][Rr][Ii][Ss]:*) rest=${body#*:} ;; *) return ;; esac
-                continuation=true
+rewrite() {
+    text=${line#"${line%%[![:space:]]*}"}
+    case "$text" in ''|'#'*|';'*) return ;; esac
+    # Only deb822 URIs and RPM baseurl accept continuation lines.
+    case "$format:$text" in
+        sources:*)
+            if [ "$text" = "$line" ]; then
+                case "$text" in [Uu][Rr][Ii][Ss]:*) text=${text#*:}; list=true ;; *) list=false ;; esac
             fi
-            multiple=true ;;
-        apt:*)
-            case "$body" in deb[[:space:]]*|deb-src[[:space:]]*) rest=${body#*[[:space:]]} ;; *) return ;; esac
-            rest=${rest#"${rest%%[![:space:]]*}"}
-            case "$rest" in '['*']'*) rest=${rest#*]} ;; esac ;;
+            [ "$list" = true ] || return 0 ;;
+        apt:deb[[:space:]]*|apt:deb-src[[:space:]]*)
+            text=${text#*[[:space:]]}
+            text=${text#"${text%%[![:space:]]*}"}
+            case "$text" in '['*']'*) text=${text#*]} ;; esac ;;
         apk:*)
-            rest=$body
             while true; do
-                case "$rest" in
-                    # APK v3 can define a shared mirror URL with a set directive.
-                    set[[:space:]]*=*) rest=${rest#*=}; break ;;
-                    @*[[:space:]]*|v[23][[:space:]]*|ndx[[:space:]]*) rest=${rest#*[[:space:]]} ;;
+                case "$text" in
+                    set[[:space:]]*=*) text=${text#*=}; break ;;
+                    @*[[:space:]]*|v[23][[:space:]]*|ndx[[:space:]]*) text=${text#*[[:space:]]} ;;
                     *) break ;;
                 esac
-                rest=${rest#"${rest%%[![:space:]]*}"}
+                text=${text#"${text%%[![:space:]]*}"}
             done ;;
-        rpm:*|pacman:*)
-            case "$body" in
-                [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
-                    [ "$continuation" = true ] && [ "$body" != "$line" ] || return 0
-                    rest=$body ;;
-                *=*)
-                    continuation=false
-                    key=${body%%=*}
-                    key=${key%%[[:space:]]*}
-                    case "$key" in *[A-Z]*) key=$(lower "$key") ;; esac
-                    case "$COPA_REPO_FORMAT:$key" in
-                        rpm:baseurl) continuation=true ;;
-                        rpm:mirrorlist|rpm:metalink|pacman:server|pacman:cacheserver) ;;
-                        *) return ;;
-                    esac
-                    rest=${body#*=} ;;
-                *) continuation=false; return ;;
+        rpm:[Hh][Tt][Tt][Pp]://*|rpm:[Hh][Tt][Tt][Pp][Ss]://*) [ "$list" = true ] && [ "$text" != "$line" ] || return 0 ;;
+        rpm:*=*|pacman:*=*)
+            list=false
+            key=${text%%[=[:space:]]*}
+            case "$key" in Server|CacheServer) ;; *[A-Z]*) key=$(lower "$key") ;; esac
+            case "$format:$key" in
+                rpm:baseurl) list=true ;;
+                rpm:mirrorlist|rpm:metalink|pacman:Server|pacman:CacheServer|pacman:server|pacman:cacheserver) ;;
+                *) return ;;
             esac
-            multiple=$continuation ;;
+            text=${text#*=} ;;
+        *) list=false; return ;;
     esac
-    result=${line%"$rest"}
-    while [ -n "$rest" ]; do
-        space=${rest%%[![:space:]]*}
+
+    # Match each original authority once, keeping separators, paths and variables.
+    result=${line%"$text"}
+    while [ -n "$text" ]; do
+        case "$format:$list" in
+            rpm:true) space=${text%%[!,[:space:]]*} ;;
+            *) space=${text%%[![:space:]]*} ;;
+        esac
+        text=${text#"$space"}
         result=$result$space
-        rest=${rest#"$space"}
-        case "$rest" in ''|'#'*|';'*) break ;; esac
-        url=${rest%%[[:space:]]*}
-        if [ "$COPA_REPO_FORMAT" = rpm ] && [ "$multiple" = true ]; then
-            case "$rest" in ,*) result=$result,; rest=${rest#,}; continue ;; esac
-            url=${url%%,*}
-        fi
-        rest=${rest#"$url"}
-        mirror_url
+        case "$text" in ''|'#'*|';'*) break ;; esac
+        url=${text%%[[:space:]]*}
+        if [ "$format:$list" = rpm:true ]; then url=${url%%,*}; fi
+        text=${text#"$url"}
+        case "$url" in
+            [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+                tail=${url#*://}
+                host=${tail%%[/?#]*}
+                path=${tail#"$host"}
+                case "$host" in *[A-Z]*) host=$(lower "$host") ;; esac
+                for rule in $rules; do
+                    if [ "$host" = "${rule%%=*}" ]; then
+                        url=${rule#*=}$path
+                        changed=true
+                        break
+                    fi
+                done ;;
+        esac
         result=$result$url
-        [ "$multiple" = true ] || break
+        [ "$list" = true ] || break
     done
-    line=$result$rest
+    line=$result$text
 }
 
 for file do
-    [ -f "$file" ] || continue
-    tmp=$(mktemp "$file.XXXXXX")
-    cp -p "$file" "$tmp"
-    changed=false
-    continuation=false
-    while IFS= read -r line || [ -n "$line" ]; do
-        rewrite_line
-        printf '%s\n' "$line"
-    done < "$file" > "$tmp"
-    if [ "$changed" = true ]; then mv -f "$tmp" "$file"; else rm -f "$tmp"; fi
+    shift
+    if [ -f "$file" ]; then set -- "$@" "$file"; fi
 done
+[ $# -gt 0 ] || exit 0
+# One stat for all files. Only buffer small files with no aliases; keep the
+# streaming, copy-and-rename path for links, large files and images without stat.
+stats=$(stat -c '%h %s' "$@" 2>/dev/null) || stats=
+for file do
+    read -r links size || links=0
+    format=$kind list=false changed=false
+    case "$file" in *.sources) format=sources ;; esac
+    if [ "$links" = 1 ] && [ "$size" -le 16384 ] && [ ! -L "$file" ] && [ -w "$file" ]; then
+        content=
+        while IFS= read -r line || [ -n "$line" ]; do
+            rewrite
+            content=$content$line'
+'
+        done < "$file"
+        if [ "$changed" = true ]; then printf %s "$content" > "$file"; fi
+    else
+        tmp=$(mktemp "$file.XXXXXX")
+        cp -p "$file" "$tmp"
+        while IFS= read -r line || [ -n "$line" ]; do
+            rewrite
+            printf '%s\n' "$line"
+        done < "$file" > "$tmp"
+        if [ "$changed" = true ]; then mv -f "$tmp" "$file"; else rm -f "$tmp"; fi
+    fi
+done <<EOF
+$stats
+EOF
+)
+shift 3
+exec "$@"

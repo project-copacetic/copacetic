@@ -811,8 +811,6 @@ func Test_installUpdates_RPM(t *testing.T) {
 }
 
 func Test_unpackAndMergeUpdates_RPM(t *testing.T) {
-	// Due to the generateToolInstallCmd function, we need to pass in a package manager as well
-	// Without a package manager passed in, these tests all fail
 	tests := []struct {
 		name           string
 		updates        unversioned.UpdatePackages
@@ -1292,11 +1290,11 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 						var op pb.Op
 						require.NoError(t, op.Unmarshal(raw))
 						if exec := op.GetExec(); exec != nil {
+							if args := exec.Meta.Args; len(args) >= 7 && args[2] == repoMirrorsScript {
+								assert.Equal(t, []string{"/copa-repos", "rpm", tt.mirrors.rules}, args[4:7])
+								foundMirrors = true
+							}
 							for _, env := range exec.Meta.Env {
-								if env == "COPA_REPO_MIRRORS="+tt.mirrors.rules {
-									assert.Equal(t, "/copa-repos", exec.Meta.Cwd)
-									foundMirrors = true
-								}
 								if env == expectedRepos {
 									foundRepos = true
 								}

@@ -3,6 +3,7 @@ package pkgmgr
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,9 +43,12 @@ const (
 	resultQueryFormat = "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 )
 
-// rpmResultManifestPath is where the tooling container writes the installed
-// package versions, outside the image's filesystem.
-const rpmResultManifestPath = "/tmp/copa-rpm-manifest"
+const (
+	// Keep the manifest and marker in tooling, outside the target mount.
+	rpmResultManifestPath = "/tmp/copa-rpm-manifest"
+	rpmChrootDir          = "/tmp/rootfs"
+	rpmUpdatesMarker      = "/tmp/updates_applied.txt"
+)
 
 type rpmToolPaths map[string]string
 
@@ -342,11 +346,6 @@ func (rm *rpmManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 }
 
 func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, platform *ocispecs.Platform) error {
-	imageStateCurrent := rm.config.ImageState
-	if rm.config.PatchedConfigData != nil {
-		imageStateCurrent = rm.config.PatchedImageState
-	}
-
 	// For SUSE based images we don't need to install all the extra RPM tooling.
 	if utils.IsSUSEImage(rm.osType) {
 		return nil
@@ -358,23 +357,8 @@ func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, plat
 		llb.ResolveModeDefault,
 	)
 
-	// List all packages installed in the tooling image
-	toolsListed := toolingBase.Run(
-		llb.Shlex(`sh -c 'ls /usr/bin > applications.txt'`),
-		llb.WithCustomName("Scanning tooling image")).Root()
-	installToolsCmd, err := rm.generateToolInstallCmd(ctx, &toolsListed)
-	if err != nil {
-		return err
-	}
-
 	packageManagers := []string{"tdnf", "dnf", "microdnf", "yum", rpmTool}
-
-	toolsInstalled := rm.mirrors.apply(&toolingBase).Run(
-		llb.Shlex(installToolsCmd),
-		llb.WithProxy(utils.GetProxy()),
-		llb.WithCustomName("Installing package management tools"),
-	).Root()
-	toolsApplied := imageStateCurrent.File(llb.Copy(toolsInstalled, "/usr/sbin/busybox", "/usr/sbin/busybox"))
+	toolsApplied := suppliedImageState(rm.config).File(llb.Copy(rm.prepareRPMTools(&toolingBase), "/usr/sbin/busybox", "/usr/sbin/busybox"))
 	mkFolders := toolsApplied.
 		File(llb.Mkdir(resultsPath, 0o744, llb.WithParents(true))).
 		File(llb.Mkdir(inputPath, 0o744, llb.WithParents(true)))
@@ -475,43 +459,25 @@ func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, plat
 	return nil
 }
 
-func (rm *rpmManager) generateToolInstallCmd(ctx context.Context, toolsListed *llb.State) (string, error) {
-	applicationsList, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, toolsListed, "/applications.txt")
-	if err != nil {
-		return "", err
-	}
-
-	// packageManagersInstalled is the package manager(s) available within the tooling image
-	// RPM must be excluded from this list as it cannot connect to RPM repos
-	var packageManagersInstalled []string
-	packageManagerList := []string{"tdnf", "dnf", "microdnf", "yum"}
-
-	for _, packageManager := range packageManagerList {
-		if strings.Contains(string(applicationsList), packageManager) {
-			packageManagersInstalled = append(packageManagersInstalled, packageManager)
-		}
-	}
-
-	// missingTools indicates which tools, if any, need to be installed within the tooling image
-	var missingTools []string
-	requiredToolingList := []string{"busybox", "dnf-utils", "cpio"}
-
-	for _, tool := range requiredToolingList {
-		isMissingTool := !strings.Contains(string(applicationsList), tool)
-		if isMissingTool {
-			missingTools = append(missingTools, tool)
-		}
-
-		if tool == "cpio" && !isMissingTool && strings.Contains(string(applicationsList), "rpm2cpio") {
-			missingTools = append(missingTools, "cpio")
-		}
-	}
-
-	// A tooling image could contain multiple package managers
-	// Choose the first one detected to use in the installation command
-	installCmd := fmt.Sprintf("%s install %s -y", packageManagersInstalled[0], strings.Join(missingTools, " "))
-
-	return installCmd, nil
+// Probe and distroless downloads share one cached exec. Discover executables
+// on the worker instead of solving and downloading a directory listing first.
+func (rm *rpmManager) prepareRPMTools(base *llb.State) llb.State {
+	const install = `set -eu
+set --
+for tool in /usr/sbin/busybox /usr/bin/dnf-utils /usr/bin/cpio; do
+    [ -x "$tool" ] || set -- "$@" "${tool##*/}"
+done
+[ "$#" -gt 0 ] || exit 0
+for manager in tdnf dnf microdnf yum; do
+    if command -v "$manager" >/dev/null; then exec "$manager" install "$@" -y; fi
+done
+echo "no package manager found in RPM tooling image" >&2
+exit 1`
+	return base.Run(
+		rm.mirrors.command("/", shellPath, "-c", install),
+		llb.WithProxy(utils.GetProxy()),
+		llb.WithCustomName("Installing package management tools"),
+	).Root()
 }
 
 func parseManifestFile(file string) (map[string]string, error) {
@@ -540,91 +506,62 @@ func parseManifestFile(file string) (map[string]string, error) {
 //   - sh and an appropriate tool installed on the image (yum, dnf, microdnf)
 //   - valid rpm database on the image
 func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.UpdatePackages, ignoreErrors bool) (*llb.State, []byte, error) {
-	if updates != nil {
-		if err := ValidateOSPackageNames(updates); err != nil {
-			return nil, nil, fmt.Errorf("package name validation failed: %w", err)
-		}
+	if err := ValidateOSPackageNames(updates); err != nil {
+		return nil, nil, fmt.Errorf("package name validation failed: %w", err)
 	}
 
-	pkgs := ""
-
-	imageStateCurrent := rm.mirrors.apply(suppliedImageState(rm.config))
-
-	// If specific updates provided, parse into pkg names, else will update all
-	if updates != nil {
-		// Format the requested updates into a space-separated string
-		pkgStrings := []string{}
-		for _, u := range updates {
-			pkgStrings = append(pkgStrings, u.Name)
-		}
-		pkgs = strings.Join(pkgStrings, " ")
-	}
-
-	// Install patches using available rpm managers in order of preference
-	var installCmd string
+	tool := cmp.Or(rm.rpmTools["tdnf"], rm.rpmTools["dnf"])
+	var check, upgrade string
+	reuseCheck := true
 	switch {
-	case rm.rpmTools["tdnf"] != "" || rm.rpmTools["dnf"] != "":
-		dnfTooling := rm.rpmTools["tdnf"]
-		if dnfTooling == "" {
-			dnfTooling = rm.rpmTools["dnf"]
-		}
-		if updates == nil {
-			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache --refresh -y; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, &imageStateCurrent, dnfTooling, checkUpdateTemplate)
-			if err != nil {
-				if !errors.Is(err, types.ErrNoUpdatesFound) {
-					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
-				}
-				return nil, nil, types.ErrNoUpdatesFound
-			}
-			// Upgrade on top of the check so dnf reuses the metadata cache it built.
-			// --refresh then only re-fetches repomd.xml for unchanged repositories.
-			imageStateCurrent = stateWithCheck
-		}
-
-		const dnfInstallTemplate = `sh -c '%[1]s upgrade --refresh %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(dnfInstallTemplate, dnfTooling, pkgs)
+	case tool != "":
+		check = `%[1]s clean all && %[1]s makecache --refresh -y; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi`
+		upgrade = "upgrade --refresh"
 	case rm.rpmTools["yum"] != "":
-		if updates == nil {
-			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache fast; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, &imageStateCurrent, rm.rpmTools["yum"], checkUpdateTemplate)
-			if err != nil {
-				if !errors.Is(err, types.ErrNoUpdatesFound) {
-					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
-				}
-				return nil, nil, types.ErrNoUpdatesFound
-			}
-			// Upgrade on top of the check so yum reuses the metadata cache it built.
-			imageStateCurrent = stateWithCheck
-		}
-
-		const yumInstallTemplate = `sh -c '%[1]s upgrade %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(yumInstallTemplate, rm.rpmTools["yum"], pkgs)
+		tool = rm.rpmTools["yum"]
+		check = `%[1]s clean all && %[1]s makecache fast; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi`
+		upgrade = "upgrade"
 	case rm.rpmTools["microdnf"] != "":
-		if updates == nil {
-			checkUpdateTemplate := `sh -c "%[1]s install dnf -y; dnf clean all && dnf makecache --refresh -y;  dnf check-update -y; if [ $? -ne 0 ]; then echo >> /updates.txt; fi;"`
-			// The check installs dnf, so the upgrade can't run on top of it without
-			// leaving dnf in the patch layer.
-			if _, err := rm.checkForUpgrades(ctx, &imageStateCurrent, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
-				if !errors.Is(err, types.ErrNoUpdatesFound) {
-					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
-				}
+		tool = rm.rpmTools["microdnf"]
+		check = `%[1]s install dnf -y; dnf clean all && dnf makecache --refresh -y; dnf check-update -y; if [ $? -ne 0 ]; then echo >> /updates.txt; fi;`
+		upgrade = "update"
+		reuseCheck = false // The check installs dnf, which must not enter the patch.
+	default:
+		return nil, nil, errors.New("unexpected: no package manager tools were found for patching")
+	}
+
+	// Refresh and rewrite together when the check can serve as the lower side
+	// of the patch diff. Otherwise prepare the repositories before the install.
+	imageStateCurrent := *suppliedImageState(rm.config)
+	mirrors := rm.mirrors
+	if mirrors.rules != "" && (updates != nil || !reuseCheck) {
+		imageStateCurrent = imageStateCurrent.Run(mirrors.command("/"), llb.WithCustomName("Configuring temporary RPM repositories")).Root()
+		mirrors = repoMirrors{}
+	}
+	customName := "Installing security updates"
+	var names []string
+	if updates == nil {
+		checked := imageStateCurrent.Run(
+			mirrors.command("/", "sh", "-c", fmt.Sprintf(check, tool)),
+			llb.WithCustomName("Checking for available updates")).Root()
+		const marker = "/updates.txt"
+		if _, err := buildkit.TryExtractFileFromState(ctx, rm.config.Client, &checked, marker); err != nil {
+			if isMarkerMissingErr(err, marker) || errors.Is(err, types.ErrNoUpdatesFound) {
 				return nil, nil, types.ErrNoUpdatesFound
 			}
+			return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 		}
-
-		const microdnfInstallTemplate = `sh -c '%[1]s update %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(microdnfInstallTemplate, rm.rpmTools["microdnf"], pkgs)
-	default:
-		err := errors.New("unexpected: no package manager tools were found for patching")
-		return nil, nil, err
-	}
-	// Determine the custom name based on whether we're updating specific packages or all
-	customName := "Installing security updates"
-	if updates != nil {
+		if reuseCheck {
+			imageStateCurrent = checked
+		}
+	} else {
+		for _, u := range updates {
+			names = append(names, u.Name)
+		}
 		customName = fmt.Sprintf("Installing security updates for %d packages", len(updates))
 	}
-
+	pkgs := strings.Join(names, " ")
+	installCmd := fmt.Sprintf(`sh -c '%[1]s %[2]s %[3]s -y && %[1]s clean all'`, tool, upgrade, pkgs)
 	installed := imageStateCurrent.Run(
 		llb.Shlex(installCmd),
 		llb.WithProxy(utils.GetProxy()),
@@ -652,40 +589,22 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		}
 	}
 
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
-	if rm.config.PatchedConfigData != nil {
-		// Diff the current image state and new patches. In update-all mode imageStateCurrent is
-		// the check step's state, so the check's marker and metadata cache stay out of the patch.
-		return repatchMerge(rm.config, &imageStateCurrent, &installed), resultBytes, nil
-	}
-
-	// Diff the installed updates and merge that into the target image. In update-all mode
-	// imageStateCurrent is the check step's state, so the check's marker and metadata cache
-	// stay out of the patch.
-	patchDiff := llb.Diff(imageStateCurrent, installed)
-	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
-
-	return &patchMerge, resultBytes, nil
+	return mergePackageUpdates(rm.config, &imageStateCurrent, &installed), resultBytes, nil
 }
 
-// checkForUpgrades runs the check command and returns its state, which still
-// holds the repository metadata cache and the updates marker.
-func (rm *rpmManager) checkForUpgrades(ctx context.Context, imageStateCurrent *llb.State, toolPath, checkUpdateTemplate string) (llb.State, error) {
-	checkUpdate := fmt.Sprintf(checkUpdateTemplate, toolPath)
-	stateWithCheck := imageStateCurrent.Run(
-		llb.Shlex(checkUpdate),
-		llb.WithCustomName("Checking for available updates")).Root()
-
-	const updatesAvailableMarker = "/updates.txt"
-	_, err := buildkit.TryExtractFileFromState(ctx, rm.config.Client, &stateWithCheck, updatesAvailableMarker)
-	if err != nil {
-		if isMarkerMissingErr(err, updatesAvailableMarker) {
-			return llb.State{}, types.ErrNoUpdatesFound
-		}
-		return llb.State{}, err
+// resolveTooling retains the host-platform fallback shared by the external RPM paths.
+func (rm *rpmManager) resolveTooling(ctx context.Context, image string, platform *ocispecs.Platform) (llb.State, error) {
+	base, err := tryImage(ctx, image, rm.config.Client, platform)
+	if err == nil {
+		return base, nil
 	}
-
-	return stateWithCheck, nil
+	log.Debugf("Failed to resolve tooling image %s with platform %v, falling back to host platform: %v", image, platform, err)
+	base, err = tryImage(ctx, image, rm.config.Client, nil)
+	if err != nil {
+		return llb.State{}, fmt.Errorf("failed to resolve tooling image %s even with host platform fallback: %w", image, err)
+	}
+	log.Debugf("Successfully resolved tooling image %s using host platform", image)
+	return base, nil
 }
 
 func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, platform *ocispecs.Platform, ignoreErrors bool) (*llb.State, []byte, error) {
@@ -695,31 +614,11 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		}
 	}
 
-	// Spin up a build tooling container to fetch and unpack packages to create patch layer.
-	// Pull family:version -> need to create version to base image map
-
-	// First try with the specified platform, fallback to host platform if it fails
-	toolingBase, err := tryImage(ctx, toolImage, rm.config.Client, platform)
-	if err != nil {
-		log.Debugf("Failed to resolve tooling image %s with platform %v, falling back to host platform: %v", toolImage, platform, err)
-		// Try again without platform specification (uses host platform)
-		toolingBase, err = tryImage(ctx, toolImage, rm.config.Client, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to resolve tooling image %s even with host platform fallback: %w", toolImage, err)
-		}
-		log.Debugf("Successfully resolved tooling image %s using host platform", toolImage)
-	}
-
-	// List all packages installed in the tooling image
-	toolsListed := toolingBase.Run(llb.Shlex(`sh -c 'ls /usr/bin > applications.txt'`)).Root()
-	installToolsCmd, err := rm.generateToolInstallCmd(ctx, &toolsListed)
+	toolingBase, err := rm.resolveTooling(ctx, toolImage, platform)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// Install busybox. This should reuse the layer cached from probeRPMStatus.
-	toolsInstalled := rm.mirrors.apply(&toolingBase).Run(llb.Shlex(installToolsCmd), llb.WithProxy(utils.GetProxy())).Root()
-	busyboxCopied := toolsInstalled.Dir(downloadPath).Run(llb.Shlex("cp /usr/sbin/busybox .")).Root()
+	busyboxCopied := rm.prepareRPMTools(&toolingBase).Dir(downloadPath).Run(llb.Shlex("cp /usr/sbin/busybox .")).Root()
 
 	// Retrieve all package info from image to be patched.
 	jsonPackageData, err := getJSONPackageData(rm.packageInfo)
@@ -894,7 +793,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	// supplied image, so its earlier updates are kept and are not overwritten by
 	// the original's files.
 	if rm.config.PatchedConfigData != nil {
-		return repatchMerge(rm.config, &rm.config.PatchedImageState, &downloaded), resultBytes, nil
+		return mergePackageUpdates(rm.config, &rm.config.PatchedImageState, &downloaded), resultBytes, nil
 	}
 
 	diffBase := llb.Diff(rm.config.ImageState, downloaded)
@@ -916,28 +815,10 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 
 	pkgs := ""
 
-	// Use the patched image state if available (for re-patching scenarios)
-	imageStateCurrent := rm.config.ImageState
-	if rm.config.PatchedConfigData != nil {
-		imageStateCurrent = rm.config.PatchedImageState
-	}
-
-	// Spin up a build tooling container to fetch and install packages
-	// inside a chroot directory to create the patch layer.
-
-	// First try with the specified platform, fallback to host platform if it fails
-	toolingBase, err := tryImage(ctx, toolImage, rm.config.Client, platform)
+	toolingBase, err := rm.resolveTooling(ctx, toolImage, platform)
 	if err != nil {
-		log.Debugf("Failed to resolve tooling image %s with platform %v, falling back to host platform: %v", toolImage, platform, err)
-		// Try again without platform specification (uses host platform)
-		toolingBase, err = tryImage(ctx, toolImage, rm.config.Client, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to resolve tooling image %s even with host platform fallback: %w", toolImage, err)
-		}
-		log.Debugf("Successfully resolved tooling image %s using host platform", toolImage)
+		return nil, nil, err
 	}
-
-	chrootDir := "/tmp/rootfs"
 
 	// If specific updates provided, parse into pkg names, else will update all
 	if updates != nil {
@@ -952,7 +833,6 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	// Build the zypper command with error handling based on ignoreErrors
 	// We capture zypper's output to detect if any packages were actually updated
 	// Zypper outputs "Nothing to do." when no updates are available
-	updatesMarkerFile := "/tmp/updates_applied.txt"
 	var zypperCmd string
 	if ignoreErrors {
 		zypperCmd = `
@@ -987,45 +867,16 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	}
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
 
-	run := rm.mirrors.apply(&toolingBase).Run(
-		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
-		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
+	run := toolingBase.Run(
+		llb.AddEnv("COPA_CHROOT_DIR", rpmChrootDir),
+		llb.AddEnv("COPA_RPM_DB_DIR", rpmChrootDir+rpmLibPath),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
-		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
-		buildkit.Sh(zypperCmd),
+		llb.AddEnv("COPA_UPDATES_MARKER", rpmUpdatesMarker),
+		rm.mirrors.command("/", shellPath, "-c", zypperCmd),
 		llb.WithProxy(utils.GetProxy()),
 	)
 
-	downloaded := run.AddMount(chrootDir, imageStateCurrent)
-	toolingRoot := run.Root()
-
-	// For no-report mode, check if any updates were actually applied
-	if updates == nil {
-		_, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile)
-		if err != nil {
-			log.Info("No upgradable packages found for this image (zypper path).")
-			return nil, nil, types.ErrNoUpdatesFound
-		}
-	}
-
-	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if rm.config.PatchedConfigData != nil {
-		// The updates were installed into the supplied image, which already
-		// holds the previous patch. Reapplying a diff from the original on top
-		// of that patch would restore files the new update removed; the caller
-		// squashes the re-patch into one layer.
-		return &downloaded, resultBytes, nil
-	}
-
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(rm.config.ImageState, downloaded)
-	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
-
-	return &patchMerge, resultBytes, nil
+	return rm.chrootResult(ctx, &run, updates == nil, "zypper")
 }
 
 // dnfChrootInstallUpdates patches an RPM-based image that has a valid RPM
@@ -1035,12 +886,6 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, platform *ocispecs.Platform, ignoreErrors bool) (*llb.State, []byte, error) {
 	pkgs := ""
 
-	// Use the patched image state if available (for re-patching scenarios)
-	imageStateCurrent := rm.config.ImageState
-	if rm.config.PatchedConfigData != nil {
-		imageStateCurrent = rm.config.PatchedImageState
-	}
-
 	// Validate package names before interpolating them into shell commands.
 	if updates != nil {
 		if err := ValidateOSPackageNames(updates); err != nil {
@@ -1048,29 +893,22 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		}
 	}
 
-	// First try with the specified platform, fallback to host platform if it fails
-	toolingBase, err := tryImage(ctx, toolImage, rm.config.Client, platform)
+	toolingBase, err := rm.resolveTooling(ctx, toolImage, platform)
 	if err != nil {
-		log.Debugf("Failed to resolve tooling image %s with platform %v, falling back to host platform: %v", toolImage, platform, err)
-		toolingBase, err = tryImage(ctx, toolImage, rm.config.Client, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to resolve tooling image %s even with host platform fallback: %w", toolImage, err)
-		}
-		log.Debugf("Successfully resolved tooling image %s using host platform", toolImage)
+		return nil, nil, err
 	}
 
-	chrootDir := "/tmp/rootfs"
-	reposRoot := chrootDir
+	reposRoot := rpmChrootDir
 	if rm.mirrors.rules != "" {
 		// The target may have no shell. Rewrite a copy of its repo files in
 		// tooling, leaving the writable installroot (and re-patch) untouched.
 		reposRoot = "/copa-repos"
-		toolingBase = toolingBase.File(llb.Copy(imageStateCurrent, "/", reposRoot, &llb.CopyInfo{
+		toolingBase = toolingBase.File(llb.Copy(*suppliedImageState(rm.config), "/", reposRoot, &llb.CopyInfo{
 			IncludePatterns:     []string{"etc/yum.repos.d/*.repo", "usr/share/dnf5/repos.d/*.repo"},
 			CopyDirContentsOnly: true,
 			CreateDestPath:      true,
 		}))
-		toolingBase = rm.mirrors.applyAt(&toolingBase, reposRoot)
+		toolingBase = toolingBase.Run(rm.mirrors.command(reposRoot), llb.WithCustomName("Configuring temporary DNF repositories")).Root()
 	}
 	reposDir := reposRoot + "/etc/yum.repos.d"
 	if rm.osType == utils.OSTypeFedora {
@@ -1095,7 +933,6 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	// In minimal/toolless images, repo GPG key references (often file:// paths
 	// under /etc/pki in the target) may not resolve correctly in this execution
 	// context, causing signature checks to fail even when repos are valid.
-	updatesMarkerFile := "/tmp/updates_applied.txt"
 	var dnfCmd string
 	if ignoreErrors {
 		dnfCmd = `
@@ -1146,45 +983,38 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	}
 
 	run := toolingBase.Run(
-		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
+		llb.AddEnv("COPA_CHROOT_DIR", rpmChrootDir),
 		llb.AddEnv("COPA_REPOS_DIR", reposDir),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
-		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
+		llb.AddEnv("COPA_UPDATES_MARKER", rpmUpdatesMarker),
 		buildkit.Sh(dnfCmd),
 		llb.WithProxy(utils.GetProxy()),
 	)
 
-	downloaded := run.AddMount(chrootDir, imageStateCurrent)
-	toolingRoot := run.Root()
+	return rm.chrootResult(ctx, &run, updates == nil, "dnf chroot")
+}
 
-	// For no-report mode, check if any updates were actually applied
-	if updates == nil {
-		_, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile)
-		if err != nil {
-			log.Info("No upgradable packages found for this image (dnf chroot path).")
+// Export only the updated target mount. The tooling root (including any
+// mirrored repo files) is used for the marker and results manifest only.
+func (rm *rpmManager) chrootResult(ctx context.Context, run *llb.ExecState, updateAll bool, name string) (*llb.State, []byte, error) {
+	downloaded := run.AddMount(rpmChrootDir, *suppliedImageState(rm.config))
+	toolingRoot := run.Root()
+	if updateAll {
+		if _, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmUpdatesMarker); err != nil {
+			log.Infof("No upgradable packages found for this image (%s path).", name)
 			return nil, nil, types.ErrNoUpdatesFound
 		}
 	}
-
 	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
 	if err != nil {
 		return nil, nil, err
 	}
-
 	if rm.config.PatchedConfigData != nil {
-		// The updates were installed into the supplied image, which already
-		// holds the previous patch. Reapplying a diff from the original on top
-		// of that patch would restore files the new update removed; the caller
-		// squashes the re-patch into one layer.
+		// The installroot already includes earlier patches and their deletions.
 		return &downloaded, resultBytes, nil
 	}
-
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(rm.config.ImageState, downloaded)
-	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
-
-	return &patchMerge, resultBytes, nil
+	return mergePackageUpdates(rm.config, &rm.config.ImageState, &downloaded), resultBytes, nil
 }
 
 func (rm *rpmManager) GetPackageType() string {

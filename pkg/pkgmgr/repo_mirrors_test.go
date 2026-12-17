@@ -26,6 +26,7 @@ func TestValidateRepoMirrors(t *testing.T) {
 		"", "deb.debian.org", "=https://mirror", "deb.debian.org=", "*.debian.org=https://mirror",
 		"https://deb.debian.org=https://mirror", "deb.debian.org/debian=https://mirror",
 		"deb.debian.org=file:///tmp", "deb.debian.org=https:///path", "deb.debian.org=https://mirror:65536",
+		"deb.debian.org:0=https://mirror", "deb.debian.org:65536=http://mirror", "deb.debian.org=https://mirror:0",
 		"deb.debian.org=https://mirror?q=1", "deb.debian.org=https://mirror#frag",
 		"deb.debian.org=https://mirror/a b", "deb.debian.org=https://mirror/$(id)",
 		"deb.debian.org=https://mirror\nother.example=https://elsewhere",
@@ -33,6 +34,30 @@ func TestValidateRepoMirrors(t *testing.T) {
 		assert.ErrorContains(t, ValidateRepoMirrors([]string{rule}), "--repo-mirror", rule)
 	}
 	assert.ErrorContains(t, ValidateRepoMirrors([]string{"deb.debian.org=https://one", "DEB.DEBIAN.ORG=https://two"}), "duplicate")
+}
+
+func TestRepoMirrorDoesNotWriteThroughLinks(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "etc/yum.repos.d")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	const original = "baseurl=https://repo.example/os\n"
+	source := filepath.Join(root, "original")
+	require.NoError(t, os.WriteFile(source, []byte(original), 0o600))
+	require.NoError(t, os.Link(source, filepath.Join(dir, "hard.repo")))
+	require.NoError(t, os.Symlink(source, filepath.Join(dir, "sym.repo")))
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, "rpm", "repo.example=https://mirror.example")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	const rewritten = "baseurl=https://mirror.example/os\n"
+	for name, want := range map[string]string{
+		source:                          original,
+		filepath.Join(dir, "hard.repo"): rewritten,
+		filepath.Join(dir, "sym.repo"):  rewritten,
+	} {
+		got, err := os.ReadFile(name)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
 }
 
 func TestAPTMirrorSources(t *testing.T) {
@@ -125,11 +150,10 @@ func checkMirrorSources(t *testing.T, format string, rules []string, files map[s
 	}
 	parsed, err := parseRepoMirrors(rules)
 	require.NoError(t, err)
-	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript)
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "COPA_REPO_FORMAT="+format, "COPA_REPO_MIRRORS="+parsed)
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, format, parsed, "printf", "%s", "package command ran")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
+	require.Equal(t, "package command ran", string(out))
 	for name, data := range files {
 		got, err := os.ReadFile(filepath.Join(root, name))
 		require.NoError(t, err)
@@ -198,12 +222,11 @@ func TestRepoMirrorsOutsidePatchDiff(t *testing.T) {
 			lower := ops[diff.Inputs[diff.GetDiff().Lower.Input].Digest]
 			if tc.refresh != "" {
 				require.Contains(t, strings.Join(lower.GetExec().GetMeta().GetArgs(), " "), tc.refresh)
-				lower = ops[lower.Inputs[0].Digest]
 			}
-			mirrors := lower.GetExec().GetMeta()
-			require.Contains(t, mirrors.GetEnv(), "COPA_REPO_MIRRORS="+rule)
-			assert.Contains(t, mirrors.GetEnv(), "COPA_REPO_FORMAT="+tc.format)
-			assert.Equal(t, "/", mirrors.GetCwd())
+			args := lower.GetExec().GetMeta().GetArgs()
+			require.GreaterOrEqual(t, len(args), 7)
+			assert.Equal(t, []string{"/", tc.format, rule}, args[4:7])
+			assert.NotNil(t, ops[lower.Inputs[0].Digest].GetSource())
 		})
 	}
 }
