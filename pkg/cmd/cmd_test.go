@@ -536,6 +536,7 @@ func TestDryRunGoToolchainIndependentOfLibraryLevel(t *testing.T) {
 		{"patch", []string{"--toolchain-patch-level=minor"}, "planned", "skipped"},
 		{"minor", []string{"--toolchain-patch-level=patch"}, "skipped", "planned"},
 		{"minor", nil, "skipped", "planned"},
+		{"minor", []string{"--toolchain-patch-level"}, "skipped", "planned"},
 		{"patch", []string{"--toolchain-patch-level", "minor"}, "planned", "skipped"},
 	} {
 		cmd := NewPatchCmd()
@@ -547,5 +548,21 @@ func TestDryRunGoToolchainIndependentOfLibraryLevel(t *testing.T) {
 		require.Len(t, plan.Entries, 2)
 		require.Equal(t, tc.libStatus, plan.Entries[0].Status)
 		require.Equal(t, tc.stdlibStatus, plan.Entries[1].Status)
+	}
+}
+
+func TestExplicitToolchainLevelRejectsPositionals(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	for _, flags := range [][]string{
+		{"--toolchain-patch-level=patch", "minor"},
+		{"--toolchain-patch-level=patch", "--", "minor"},
+		{"--toolchain-patch-level", "--", "minor"},
+		{"--toolchain-patch-level=minor", "major"},
+	} {
+		cmd := NewPatchCmd()
+		cmd.SilenceErrors = true
+		cmd.SilenceUsage = true
+		cmd.SetArgs(append([]string{"--pkg-types=library"}, flags...))
+		require.ErrorContains(t, cmd.Execute(), "unknown command", flags)
 	}
 }
