@@ -232,6 +232,56 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	return buf.String(), runErr
 }
 
+func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	for _, tc := range []struct {
+		name, osInfo, fixed, pkgTypes string
+		directory                     bool
+		wantErr                       string
+	}{
+		{"unsupported family", `{"type":"windows","version":"11"}`, "1.0.1", "os", false, "unsupported osType"},
+		{"missing OS", `{}`, "1.0.1", "os,library", false, "metadata is incomplete"},
+		{"missing version", `{"type":"debian"}`, "1.0.1", "os", false, "metadata is incomplete"},
+		{"directory missing version", `{"type":"debian"}`, "1.0.1", "os", true, "metadata is incomplete"},
+		{"library only", `{}`, "1.0.1", "library", false, ""},
+		{"unfixed OS", `{}`, "", "os,library", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.json")
+			input := `{"apiVersion":"v1alpha2","metadata":{"os":` + tc.osInfo + `,"config":{"arch":"amd64"}},
+        "osupdates":[{"name":"demo","fixedVersion":"` + tc.fixed + `"}],
+        "langupdates":[{"name":"example","type":"python-pkg","installedVersion":"1.0.0","fixedVersion":"1.0.1"}]}`
+			require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+			if tc.directory {
+				path = dir
+			}
+			cmd := NewPatchCmd()
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetArgs([]string{"-i", "example.io/app:1.0", "-r", path, "--scanner=native", "--dry-run", "--pkg-types", tc.pkgTypes})
+			out, err := captureStdout(t, cmd.Execute)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, out, "invalid OS metadata must not produce a successful plan")
+				return
+			}
+			require.NoError(t, err)
+			var plan patch.PatchPlan
+			require.NoError(t, json.Unmarshal([]byte(out), &plan))
+			require.NotEmpty(t, plan.Entries)
+			require.Equal(t, "example", plan.Entries[0].Name)
+			require.Equal(t, "planned", plan.Entries[0].Status)
+			if tc.fixed == "" {
+				require.Len(t, plan.Entries, 2)
+				require.Equal(t, "skipped", plan.Entries[1].Status)
+			} else {
+				require.Len(t, plan.Entries, 1)
+			}
+		})
+	}
+}
+
 // TestNewPatchCmdDryRun_EndToEndCLI exercises the full `copa patch --dry-run`
 // Cobra -> patch.Patch -> WritePatchPlan pipeline for both a single report file
 // (JSON object on non-TTY stdout) and a report directory (JSON array), plus
