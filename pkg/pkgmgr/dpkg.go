@@ -1941,6 +1941,18 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 			File(llb.Mkfile(dpkgUpdatePackagesPath, 0o444, selectedPackageData))
 	}
 
+	// The archive's update-ca-certificates uses openssl rehash for configured
+	// targets. Prepare it in the tooling image before applying target Debconf.
+	if dm.installationMode == dpkgInstallationModeExternalStatusDirectory {
+		updated = updated.Run(
+			buildkit.Sh(`if grep -Eq '^ca-certificates([:=]|$)' `+dpkgUpdatePackagesPath+` && ! command -v openssl >/dev/null; then
+				apt-get -o Acquire::Retries=3 install -y --no-install-recommends openssl
+			fi`),
+			llb.WithProxy(utils.GetProxy()),
+			llb.WithCustomName("Preparing certificate tooling for Debian package updates"),
+		).Root()
+	}
+
 	// Rebuild enough of the temporary dpkg administrative database to run
 	// maintainer scripts. Full-status images already provide complete control
 	// paragraphs, so a minimal administrative tree is sufficient and avoids

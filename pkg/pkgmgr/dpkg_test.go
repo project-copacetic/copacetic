@@ -3905,43 +3905,41 @@ func TestUpdateCACertificatesShim(t *testing.T) {
 		assert.Len(t, entries, 1, "no per-certificate links may be added")
 	})
 
-	t.Run("runs the target tool against the target root when the target has a configuration", func(t *testing.T) {
-		root, conf := setup(t)
-		require.NoError(t, os.WriteFile(filepath.Join(root, "etc/ca-certificates.conf"), []byte("mozilla/a.crt\n"), 0o600))
-		toolLog := filepath.Join(t.TempDir(), "tool.log")
-		runEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
-			"DPKG_ROOT":                     root,
-			"POSTINST_CA_CERTIFICATES_CONF": conf,
-			"TOOL_LOG":                      toolLog,
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"trigger", nil, ""},
+		{"fresh install", []string{"--hooksdir", "", "--fresh"}, " --hooksdir  --fresh"},
+	} {
+		t.Run("runs the archive tool without target hooks on "+tc.name, func(t *testing.T) {
+			root, _ := setup(t)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "etc/ca-certificates.conf"), []byte("mozilla/a.crt\n"), 0o600))
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "package/usr/sbin")
+			require.NoError(t, os.MkdirAll(bin, 0o755))
+			writeTestExecutable(t, bin, "update-ca-certificates", "#!/bin/sh\nprintf 'archive %s\\n' \"$*\"\n")
+			shim := writeTestExecutable(t, dir, "update-ca-certificates", string(updateCACertificatesShimScript))
+			cmd := exec.Command(shim, tc.args...)
+			cmd.Env = append(os.Environ(), "DPKG_ROOT="+root)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			assert.Equal(t, "archive --sysroot "+root+tc.want+" --hooksdir \n", string(output))
+			assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale bundle\n")
 		})
-		contents, err := os.ReadFile(toolLog)
-		require.NoError(t, err)
-		assert.Equal(t, "--sysroot "+root+"\n", string(contents))
-		assertFileContent(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "stale bundle\n")
-	})
+	}
 
-	t.Run("forwards arguments to the target tool", func(t *testing.T) {
-		root, conf := setup(t)
+	t.Run("never falls back to the executable in the target", func(t *testing.T) {
+		root, _ := setup(t)
 		require.NoError(t, os.WriteFile(filepath.Join(root, "etc/ca-certificates.conf"), []byte("mozilla/a.crt\n"), 0o600))
 		toolLog := filepath.Join(t.TempDir(), "tool.log")
-		shim := writeTestExecutable(t, t.TempDir(), "shim.sh", string(updateCACertificatesShimScript))
-		cmd := exec.Command("sh", shim, "--hooksdir", "", "--fresh")
-		cmd.Env = append(os.Environ(), "DPKG_ROOT="+root, "POSTINST_CA_CERTIFICATES_CONF="+conf, "TOOL_LOG="+toolLog)
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-		contents, err := os.ReadFile(toolLog)
-		require.NoError(t, err)
-		assert.Equal(t, "--sysroot "+root+" --hooksdir  --fresh\n", string(contents))
-	})
-
-	t.Run("fails when the package did not provide the tool", func(t *testing.T) {
-		root, conf := setup(t)
-		require.NoError(t, os.Remove(filepath.Join(root, "usr/sbin/update-ca-certificates")))
 		output, err := executeEmbeddedShellScript(t, updateCACertificatesShimScript, map[string]string{
-			"DPKG_ROOT": root, "POSTINST_CA_CERTIFICATES_CONF": conf,
+			"DPKG_ROOT": root, "TOOL_LOG": toolLog,
 		})
 		require.Error(t, err)
-		assert.Contains(t, string(output), "update-ca-certificates is not present in the target root")
+		assert.Contains(t, string(output), "missing update-ca-certificates from the downloaded package")
+		assert.NoFileExists(t, toolLog)
 	})
 
 	t.Run("refuses an empty bundle", func(t *testing.T) {
@@ -3980,14 +3978,14 @@ func TestAptGetDownloadScriptProvidesUpdateCACertificatesToMaintainerScripts(t *
 	dpkgRoot := filepath.Join(workDir, "rootfs")
 	packagesPath := filepath.Join(workDir, "packages.txt")
 	floorsPath := filepath.Join(workDir, "version-floors")
-	toolLog := filepath.Join(workDir, "target-tool.log")
+	toolLog := filepath.Join(workDir, "archive-tool.log")
 	postinstLog := filepath.Join(workDir, "postinst.log")
 
 	require.NoError(t, os.MkdirAll(filepath.Join(dpkgRoot, "var", "lib", "dpkg", "info"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dpkgRoot, "var", "lib", "dpkg", "status"),
-		[]byte("Package: safe\nStatus: install ok installed\nVersion: 1.0\nArchitecture: amd64\n"), 0o600))
-	require.NoError(t, os.WriteFile(packagesPath, []byte("safe\n"), 0o600))
-	require.NoError(t, os.WriteFile(floorsPath, []byte("safe|1.0|2.0\n"), 0o600))
+		[]byte("Package: ca-certificates\nStatus: install ok installed\nVersion: 1.0\nArchitecture: amd64\n"), 0o600))
+	require.NoError(t, os.WriteFile(packagesPath, []byte("ca-certificates\n"), 0o600))
+	require.NoError(t, os.WriteFile(floorsPath, []byte("ca-certificates|1.0|2.0\n"), 0o600))
 	finalizePath := writeTestExecutable(t, workDir, "finalize.sh", string(finalizeDPKGStatusScript))
 	shimPath := writeTestExecutable(t, workDir, "update_ca_certificates_shim.sh", string(updateCACertificatesShimScript))
 
@@ -4004,7 +4002,13 @@ done
 [ "$command" = download ] || [ "$command" = update ] || exit 91
 `)
 	writeTestExecutable(t, binDir, "dpkg-deb", `#!/bin/sh
-case "$3" in Package) echo safe ;; Version) echo 2.0 ;; *) exit 2 ;; esac
+if [ "$1" = -x ]; then
+    mkdir -p "$3/usr/sbin"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$TOOL_LOG"\n' > "$3/usr/sbin/update-ca-certificates"
+    chmod 0755 "$3/usr/sbin/update-ca-certificates"
+    exit 0
+fi
+case "$3" in Package) echo ca-certificates ;; Version) echo 2.0 ;; *) exit 2 ;; esac
 `)
 	// Model ca-certificates: unpacking installs the tool into the root, and the
 	// chrootless postinst then calls update-ca-certificates by name.
@@ -4016,14 +4020,14 @@ fi
 case " $* " in
     *" --install "*)
         mkdir -p "$DPKG_ROOT/usr/sbin"
-        printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$TOOL_LOG"\n' > "$DPKG_ROOT/usr/sbin/update-ca-certificates"
+        printf '#!/bin/sh\nexit 87\n' > "$DPKG_ROOT/usr/sbin/update-ca-certificates"
         chmod 0755 "$DPKG_ROOT/usr/sbin/update-ca-certificates"
-        printf '\nPackage: safe\nStatus: install ok installed\nVersion: 2.0\nArchitecture: amd64\n' >> "$DPKG_ROOT/var/lib/dpkg/status"
+        printf '\nPackage: ca-certificates\nStatus: install ok installed\nVersion: 2.0\nArchitecture: amd64\n' >> "$DPKG_ROOT/var/lib/dpkg/status"
         ;;
 esac
 # The postinst runs from the tooling image, so only PATH can provide the command.
 command -v update-ca-certificates > "$POSTINST_LOG"
-update-ca-certificates --hooksdir ""
+update-ca-certificates --fresh
 `)
 
 	output, err := executeEmbeddedShellScript(t, aptGetDownloadScript, map[string]string{
@@ -4037,7 +4041,7 @@ update-ca-certificates --hooksdir ""
 		"FINALIZE_DPKG_STATUS_SCRIPT":        finalizePath,
 		"UPDATE_CA_CERTIFICATES_SHIM_SCRIPT": shimPath,
 		"DPKG_INSTALLATION_MODE":             dpkgInstallationModeExternalStatusDirectory.String(),
-		"STATUSD_FILE_MAP":                   "safe\tsafe\n",
+		"STATUSD_FILE_MAP":                   "ca-certificates\tca-certificates\n",
 		"TOOL_LOG":                           toolLog,
 		"POSTINST_LOG":                       postinstLog,
 	})
@@ -4046,7 +4050,7 @@ update-ca-certificates --hooksdir ""
 	calls, err := os.ReadFile(toolLog)
 	require.NoError(t, err)
 	// dpkg runs the postinst for the install and again for the configure pass.
-	assert.Equal(t, strings.Repeat("--sysroot "+dpkgRoot+" --hooksdir \n", 2), string(calls))
+	assert.Equal(t, strings.Repeat("--sysroot "+dpkgRoot+" --fresh --hooksdir \n", 2), string(calls))
 	shimUsed, err := os.ReadFile(postinstLog)
 	require.NoError(t, err)
 	assert.Contains(t, string(shimUsed), "maintainer-shims/update-ca-certificates")

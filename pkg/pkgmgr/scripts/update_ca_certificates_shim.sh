@@ -3,8 +3,8 @@
 # Stands in for update-ca-certificates while dpkg runs maintainer scripts
 # chrootless against DPKG_ROOT. The ca-certificates postinst calls the command by
 # name, but the tooling image does not ship it and, if it did, it would rebuild
-# the tooling image's bundle rather than the target's. Run the copy from the
-# package just unpacked into the target against the target root instead.
+# the tooling image's bundle. The installer stages the APT package next to
+# this script, outside the mounted target.
 #
 # Distroless targets ship only /etc/ssl/certs/ca-certificates.crt, without
 # /etc/ca-certificates.conf or per-certificate symlinks. For those, rebuild just
@@ -15,18 +15,18 @@
 set -eu
 
 DPKG_ROOT=${DPKG_ROOT:?DPKG_ROOT must be set}
-target_tool="$DPKG_ROOT/usr/sbin/update-ca-certificates"
+package_tool="${0%/*}/package/usr/sbin/update-ca-certificates"
 target_conf="$DPKG_ROOT/etc/ca-certificates.conf"
 target_bundle="$DPKG_ROOT/etc/ssl/certs/ca-certificates.crt"
 postinst_conf=${POSTINST_CA_CERTIFICATES_CONF:-/etc/ca-certificates.conf}
 
-if [ ! -x "$target_tool" ]; then
-    echo "update-ca-certificates is not present in the target root: $target_tool" >&2
-    exit 127
-fi
-
 if [ -s "$target_conf" ] || [ ! -f "$target_bundle" ] || [ ! -s "$postinst_conf" ]; then
-    exec "$target_tool" --sysroot "$DPKG_ROOT" "$@"
+    if [ ! -f "$package_tool" ] || [ ! -x "$package_tool" ] || [ -L "$package_tool" ]; then
+        echo "missing update-ca-certificates from the downloaded package" >&2
+        exit 127
+    fi
+    # The trigger can call us without --hooksdir. Never run target hooks.
+    exec "$package_tool" --sysroot "$DPKG_ROOT" "$@" --hooksdir ""
 fi
 
 root_real=$(readlink -f "$DPKG_ROOT")

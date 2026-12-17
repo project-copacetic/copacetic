@@ -883,6 +883,7 @@ filter_status_to_final_inventory() {
 
 unsafe_downloads=false
 while :; do
+    ca_archive=
     rejected_selected_packages=$DOWNLOAD_DIR/rejected-selected-packages
     : > "$rejected_selected_packages"
     for deb in ./*.deb; do
@@ -925,6 +926,8 @@ while :; do
             fi
             if [ "$IGNORE_ERRORS" != "true" ]; then exit 1; fi
             printf '%s\n' "$identity" >> "$rejected_selected_packages"
+        elif [ "$package" = ca-certificates ]; then
+            ca_archive=$deb
         fi
     done
 
@@ -1382,13 +1385,15 @@ Filename: /var/lib/dpkg/copa-debconf-templates.dat
 EOF
             fi
         fi
-        # dpkg runs maintainer scripts chrootless here, so they execute in the
-        # tooling image. Give ca-certificates' postinst an update-ca-certificates
-        # that works on the target root; see update_ca_certificates_shim.sh.
+        # Maintainer scripts run outside the target root. Keep the executable
+        # from the accepted APT archive separate from the image being patched.
         maintainer_shims=$DOWNLOAD_DIR/maintainer-shims
-        mkdir -p "$maintainer_shims"
-        printf '#!/bin/sh\nDPKG_ROOT=%s exec /bin/sh %s "$@"\n' "'$DPKG_ROOT'" "'$UPDATE_CA_CERTIFICATES_SHIM_SCRIPT'" > "$maintainer_shims/update-ca-certificates"
-        chmod 0755 "$maintainer_shims/update-ca-certificates"
+        mkdir "$maintainer_shims"
+        if [ -n "$ca_archive" ]; then
+            "$DPKG_DEB_TOOL" -x "$ca_archive" "$maintainer_shims/package"
+            cp "$UPDATE_CA_CERTIFICATES_SHIM_SCRIPT" "$maintainer_shims/update-ca-certificates"
+            chmod 0755 "$maintainer_shims/update-ca-certificates"
+        fi
         PATH="$maintainer_shims:$PATH" "$DPKG_TOOL" --root="$DPKG_ROOT" --admindir="$DPKG_ROOT/var/lib/dpkg" --force-all --force-confold --install "$@"
         PATH="$maintainer_shims:$PATH" "$DPKG_TOOL" --root="$DPKG_ROOT" --configure -a
         rm -rf "$maintainer_shims"
