@@ -545,16 +545,17 @@ func extractLabelsFromConfig(configData []byte) map[string]string {
 }
 
 func DiscoverPlatformsFromReport(reportDir, scanner string) ([]types.PatchPlatform, error) {
-	return discoverPlatformsFromReport(reportDir, scanner, false)
+	return DiscoverReportPlatforms(reportDir, scanner, false, false)
 }
 
 // DiscoverPlatformsFromReportStrict rejects reports that ordinary named-image
 // discovery skips. OCI input must not silently preserve a requested target.
 func DiscoverPlatformsFromReportStrict(reportDir, scanner string) ([]types.PatchPlatform, error) {
-	return discoverPlatformsFromReport(reportDir, scanner, true)
+	return DiscoverReportPlatforms(reportDir, scanner, true, false)
 }
 
-func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]types.PatchPlatform, error) {
+// DiscoverReportPlatforms allows OS-less reports only for library-only runs.
+func DiscoverReportPlatforms(reportDir, scanner string, strict, libraryOnly bool) ([]types.PatchPlatform, error) {
 	var platforms []types.PatchPlatform
 
 	reportNames, err := os.ReadDir(reportDir)
@@ -572,11 +573,7 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 			return nil, fmt.Errorf("error parsing report %w", err)
 		}
 
-		// use this to confirm that os type (ex/Debian) is linux based and supported since report.Metadata.OS.Type gives specific like "debian" rather than "linux"
-		supported := isSupportedOsType(report.Metadata.OS.Type)
-		if strict {
-			supported = IsSupportedOSType(report.Metadata.OS.Type)
-		}
+		supported := ReportOSSupported(report.Metadata.OS.Type, strict, libraryOnly)
 		if !supported {
 			if strict {
 				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", report.Metadata.OS.Type, filePath)
@@ -603,6 +600,17 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 	}
 
 	return platforms, nil
+}
+
+// ReportOSSupported applies the same OS eligibility rules to execution and previews.
+func ReportOSSupported(osType string, strict, libraryOnly bool) bool {
+	if libraryOnly && strings.TrimSpace(osType) == "" {
+		return true
+	}
+	if strict {
+		return IsSupportedOSType(osType)
+	}
+	return isSupportedOsType(osType)
 }
 
 // IsSupportedOSType reports whether a scan report's OS family is one a Copa
@@ -974,6 +982,11 @@ func DiscoverPlatforms(manifestRef, reportDir, scanner string) ([]types.PatchPla
 
 // DiscoverPlatformsWithContext discovers source platforms with cancellation and associates scanner reports.
 func DiscoverPlatformsWithContext(ctx context.Context, manifestRef, reportDir, scanner string) ([]types.PatchPlatform, error) {
+	return DiscoverPlatformsForPatch(ctx, manifestRef, reportDir, scanner, false)
+}
+
+// DiscoverPlatformsForPatch associates reports with named-image platforms.
+func DiscoverPlatformsForPatch(ctx context.Context, manifestRef, reportDir, scanner string, libraryOnly bool) ([]types.PatchPlatform, error) {
 	var platforms []types.PatchPlatform
 
 	p, err := DiscoverPlatformsFromReferenceWithContext(ctx, manifestRef)
@@ -986,7 +999,7 @@ func DiscoverPlatformsWithContext(ctx context.Context, manifestRef, reportDir, s
 	log.WithField("platforms", p).Debug("Discovered platforms from manifest")
 
 	if reportDir != "" {
-		p2, err := DiscoverPlatformsFromReport(reportDir, scanner)
+		p2, err := DiscoverReportPlatforms(reportDir, scanner, false, libraryOnly)
 		if err != nil {
 			return nil, err
 		}

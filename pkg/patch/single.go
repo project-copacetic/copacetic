@@ -191,6 +191,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
+	if !multiPlatform && !opts.DryRun {
+		DisplayBehaviorWarnings(updates, opts.ToolchainPatchLevel)
+	}
 
 	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
 
@@ -512,6 +515,13 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 		}
 		if !shouldIncludeLibraryUpdates(pkgTypesList) {
 			updates.LangUpdates = []unversioned.UpdatePackage{}
+		}
+		// Dry runs stop before setupPackageManager. Match the core's bypass for
+		// library-only reports and OS rows without a fix.
+		if opts.DryRun && slices.ContainsFunc(updates.OSUpdates, func(u unversioned.UpdatePackage) bool { return u.FixedVersion != "" }) {
+			if err := validateReportOS(updates.Metadata.OS); err != nil {
+				return nil, fmt.Errorf("report %s: %w", opts.Report, err)
+			}
 		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
 	}
@@ -1218,7 +1228,7 @@ func populateValidatedManifest(
 		errored[e] = struct{}{}
 	}
 	for _, u := range updates.OSUpdates {
-		if _, bad := errored[u.Name]; !bad {
+		if _, bad := errored[u.Name]; u.FixedVersion != "" && !bad {
 			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
 		}
 	}

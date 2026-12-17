@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -68,6 +74,12 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input", "--oci-dir", "./output", "--push"},
 			expectValidationError: true,
 			expectedErrorContains: "--input-oci-layout cannot be used with --push",
+		},
+		{
+			name:                  "FAIL: Dry-run rejects --config",
+			args:                  []string{"--config", "config.yaml", "--dry-run"},
+			expectValidationError: true,
+			expectedErrorContains: "--dry-run cannot be used with --config",
 		},
 		{
 			name:                  "FAIL: OCI input rejects daemon loader",
@@ -199,4 +211,272 @@ func TestNewPatchCmdLibraryPatchLevel(t *testing.T) {
 			assert.Equal(t, tt.want, got.LibraryPatchLevel)
 		})
 	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	defer func() {
+		os.Stdout = origStdout
+	}()
+
+	runErr := fn()
+	require.NoError(t, w.Close())
+	var buf bytes.Buffer
+	_, copyErr := io.Copy(&buf, r)
+	require.NoError(t, copyErr)
+	require.NoError(t, r.Close())
+	return buf.String(), runErr
+}
+
+func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	for _, tc := range []struct {
+		name, osInfo, fixed, pkgTypes string
+		directory                     bool
+		wantErr                       string
+	}{
+		{"unsupported family", `{"type":"windows","version":"11"}`, "1.0.1", "os", false, "unsupported osType"},
+		{"missing OS", `{}`, "1.0.1", "os,library", false, "metadata is incomplete"},
+		{"missing version", `{"type":"debian"}`, "1.0.1", "os", false, "metadata is incomplete"},
+		{"directory missing version", `{"type":"debian"}`, "1.0.1", "os", true, "metadata is incomplete"},
+		{"library only", `{}`, "1.0.1", "library", false, ""},
+		{"unfixed OS", `{}`, "", "os,library", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.json")
+			input := `{"apiVersion":"v1alpha2","metadata":{"os":` + tc.osInfo + `,"config":{"arch":"amd64"}},
+        "osupdates":[{"name":"demo","fixedVersion":"` + tc.fixed + `"}],
+        "langupdates":[{"name":"example","type":"python-pkg","installedVersion":"1.0.0","fixedVersion":"1.0.1"}]}`
+			require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+			if tc.directory {
+				path = dir
+			}
+			cmd := NewPatchCmd()
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetArgs([]string{"-i", "example.io/app:1.0", "-r", path, "--scanner=native", "--dry-run", "--pkg-types", tc.pkgTypes})
+			out, err := captureStdout(t, cmd.Execute)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, out, "invalid OS metadata must not produce a successful plan")
+				return
+			}
+			require.NoError(t, err)
+			var plan patch.PatchPlan
+			require.NoError(t, json.Unmarshal([]byte(out), &plan))
+			require.NotEmpty(t, plan.Entries)
+			require.Equal(t, "example", plan.Entries[0].Name)
+			require.Equal(t, "planned", plan.Entries[0].Status)
+			if tc.fixed == "" {
+				require.Len(t, plan.Entries, 2)
+				require.Equal(t, "skipped", plan.Entries[1].Status)
+			} else {
+				require.Len(t, plan.Entries, 1)
+			}
+		})
+	}
+}
+
+// TestNewPatchCmdDryRun_EndToEndCLI exercises the full `copa patch --dry-run`
+// Cobra -> patch.Patch -> WritePatchPlan pipeline for both a single report file
+// (JSON object on non-TTY stdout) and a report directory (JSON array), plus
+// flag-conflict validation (--chart, missing --report), without requiring BuildKit.
+func TestNewPatchCmdDryRun_EndToEndCLI(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+
+	const sampleReport = `{
+  "SchemaVersion": 2,
+  "ArtifactName": "example.io/app:1.0",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {"Family": "debian", "Name": "12"},
+    "ImageConfig": {"architecture": "amd64", "os": "linux"}
+  },
+  "Results": [
+    {
+      "Target": "example.io/app:1.0 (debian 12)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-0001",
+          "PkgName": "openssl",
+          "InstalledVersion": "3.0.11-1",
+          "FixedVersion": "3.0.13-1"
+        }
+      ]
+    },
+    {
+      "Target": "Python",
+      "Class": "lang-pkgs",
+      "Type": "python-pkg",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-43804",
+          "PkgName": "urllib3",
+          "PkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+          "InstalledVersion": "1.26.16",
+          "FixedVersion": "1.26.17",
+          "Title": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2023-43804",
+          "CweIDs": ["CWE-200"]
+        }
+      ]
+    }
+  ]
+}`
+
+	dir := t.TempDir()
+	singleReportPath := filepath.Join(dir, "trivy.json")
+	require.NoError(t, os.WriteFile(singleReportPath, []byte(sampleReport), 0o600))
+
+	t.Run("single report emits JSON object with OS, library, and behaviorWarnings", func(t *testing.T) {
+		out, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/app:1.0",
+				"-r", singleReportPath,
+				"--pkg-types", "os,library",
+				"--library-patch-level", "patch",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+
+		var plan patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(out), &plan), "stdout must be valid PatchPlan JSON:\n%s", out)
+		assert.Equal(t, "example.io/app:1.0", plan.Image)
+		assert.Equal(t, "linux/amd64", plan.Platform)
+		require.Len(t, plan.Entries, 2)
+
+		var foundOS, foundPy bool
+		for _, e := range plan.Entries {
+			switch e.Name {
+			case "openssl":
+				foundOS = true
+				assert.Equal(t, "planned", e.Status)
+				assert.Equal(t, "3.0.13-1", e.TargetVersion)
+			case "urllib3":
+				foundPy = true
+				assert.Equal(t, "planned", e.Status)
+				assert.Equal(t, "1.26.17", e.TargetVersion)
+				assert.NotEmpty(t, e.BehaviorWarnings, "expected behavioral change warning from advisory metadata")
+			}
+		}
+		assert.True(t, foundOS, "expected openssl OS entry in plan")
+		assert.True(t, foundPy, "expected urllib3 library entry in plan")
+	})
+
+	t.Run("report directory emits JSON array even for a single platform", func(t *testing.T) {
+		reportDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.MkdirAll(reportDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(reportDir, "amd64.json"), []byte(sampleReport), 0o600))
+
+		out, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/app:1.0",
+				"-r", reportDir,
+				"--pkg-types", "os,library",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+
+		var plans []patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(out), &plans), "stdout must be valid JSON array of PatchPlan:\n%s", out)
+		require.Len(t, plans, 1)
+		assert.Equal(t, "linux/amd64", plans[0].Platform)
+		require.Len(t, plans[0].Entries, 2)
+	})
+
+	t.Run("OS-less scratch Go report works identically as file and in report directory", func(t *testing.T) {
+		const scratchGoReport = `{
+  "SchemaVersion": 2,
+  "ArtifactName": "example.io/scratch-go:1.0",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageConfig": {"architecture": "arm64", "os": "linux"}
+  },
+  "Results": [
+    {
+      "Target": "usr/local/bin/app",
+      "Class": "lang-pkgs",
+      "Type": "gobinary",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-24786",
+          "PkgName": "google.golang.org/protobuf",
+          "PkgPath": "usr/local/bin/app",
+          "InstalledVersion": "v1.32.0",
+          "FixedVersion": "v1.33.0"
+        }
+      ]
+    }
+  ]
+}`
+		scratchFile := filepath.Join(dir, "scratch-go.json")
+		require.NoError(t, os.WriteFile(scratchFile, []byte(scratchGoReport), 0o600))
+		scratchDir := filepath.Join(dir, "scratch-reports")
+		require.NoError(t, os.MkdirAll(scratchDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(scratchDir, "arm64.json"), []byte(scratchGoReport), 0o600))
+
+		singleOut, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/scratch-go:1.0",
+				"-r", scratchFile,
+				"--pkg-types", "library",
+				"--library-patch-level", "minor",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+		var singlePlan patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(singleOut), &singlePlan))
+		assert.Equal(t, "linux/arm64", singlePlan.Platform)
+		require.Len(t, singlePlan.Entries, 1)
+		assert.Equal(t, "planned", singlePlan.Entries[0].Status)
+
+		dirOut, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{
+				"-i", "example.io/scratch-go:1.0",
+				"-r", scratchDir,
+				"--pkg-types", "library",
+				"--library-patch-level", "minor",
+				"--dry-run",
+			})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+		var dirPlans []patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(dirOut), &dirPlans))
+		require.Len(t, dirPlans, 1)
+		assert.Equal(t, singlePlan, dirPlans[0])
+		require.NoError(t, os.WriteFile(filepath.Join(scratchDir, "duplicate.json"), []byte(scratchGoReport), 0o600))
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"-i", "example.io/scratch-go:1.0", "-r", scratchDir, "--pkg-types", "library", "--dry-run"})
+		require.ErrorContains(t, cmd.Execute(), "multiple reports target platform linux/arm64")
+	})
+
+	t.Run("rejects --dry-run without --report", func(t *testing.T) {
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"-i", "example.io/app:1.0", "--dry-run"})
+		assert.ErrorContains(t, cmd.Execute(), "--dry-run requires a vulnerability report")
+	})
+
+	t.Run("rejects --dry-run with --chart", func(t *testing.T) {
+		cmd := NewPatchCmd()
+		cmd.SetArgs([]string{"--chart", "reloader", "--dry-run"})
+		assert.ErrorContains(t, cmd.Execute(), "--dry-run cannot be used with --chart")
+	})
 }

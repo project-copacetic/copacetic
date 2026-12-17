@@ -29,11 +29,14 @@ type Config struct {
 }
 
 type UpdatePackage struct {
-	Name             string `json:"name"`
-	InstalledVersion string `json:"installedVersion"`
-	FixedVersion     string `json:"fixedVersion"`
-	VulnerabilityID  string `json:"vulnerabilityID"`
-	Type             string `json:"type"`
-	Class            string `json:"class"`
-	PkgPath          string `json:"pkgPath,omitempty"`
+	Name             string   `json:"name"`
+	InstalledVersion string   `json:"installedVersion"`
+	FixedVersion     string   `json:"fixedVersion"`
+	VulnerabilityID  string   `json:"vulnerabilityID"`
+	Type             string   `json:"type"`
+	Class            string   `json:"class"`
+	PkgPath          string   `json:"pkgPath,omitempty"`
+	Title            string   `json:"title,omitempty"`
+	PrimaryURL       string   `json:"primaryURL,omitempty"`
+	CweIDs           []string `json:"cweIDs,omitempty"`
 }
