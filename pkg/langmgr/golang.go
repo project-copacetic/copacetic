@@ -1035,6 +1035,18 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 	return binaries
 }
 
+func unsupportedBinaryModule(name string) bool {
+	return strings.HasPrefix(name, "k8s.io/kubernetes")
+}
+
+func goBinaryPath(reported string) string {
+	p := "/" + strings.TrimPrefix(reported, "/")
+	if p == "/" || path.Clean(p) != p {
+		return ""
+	}
+	return p
+}
+
 // buildBinaryUpdateMap collects the module requirements for one binary. Versions are normalized the same way the
 // in-image `go get` path normalizes them: a missing 'v' prefix is added and
 // pre-modules major>=2 dependencies gain the +incompatible build tag, since the
@@ -1050,7 +1062,7 @@ func buildBinaryUpdateMap(updates unversioned.LangUpdatePackages) map[string]str
 
 		// k8s.io/kubernetes has hundreds of replace directives and requires
 		// careful version coordination - skip for now
-		if strings.HasPrefix(update.Name, "k8s.io/kubernetes") {
+		if unsupportedBinaryModule(update.Name) {
 			log.Warnf("Skipping %s: k8s.io/kubernetes requires careful version coordination", update.Name)
 			continue
 		}
@@ -1073,7 +1085,7 @@ func binaryTargets(updates unversioned.LangUpdatePackages) (map[string]unversion
 		if u.Type != utils.GoBinary {
 			continue
 		}
-		key := "/" + strings.TrimPrefix(u.PkgPath, "/")
+		key := goBinaryPath(u.PkgPath)
 		if _, ok := groups[key]; !ok {
 			paths = append(paths, key)
 		}
@@ -1112,8 +1124,8 @@ func (gm *golangManager) attemptBinaryRebuild(ctx context.Context, state *llb.St
 }
 
 func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, binaryPath string, group unversioned.LangUpdatePackages) (*llb.State, []unversioned.TargetOutcome, error) {
-	if binaryPath == "/" || path.Clean(binaryPath) != binaryPath {
-		return nil, nil, fmt.Errorf("invalid reported Go binary path %q", binaryPath)
+	if binaryPath == "" {
+		return nil, nil, fmt.Errorf("invalid reported Go binary path %q", group[0].PkgPath)
 	}
 	detector := provenance.NewDetector()
 	binaryInfo, err := detector.DetectGoBinary(ctx, gm.config.Client, state, gm.config.Platform, binaryPath)
