@@ -919,7 +919,7 @@ jobs:
           set -eu -o pipefail
           . .github/workflows/scripts/buildkitenvs/${{ matrix.buildkit_mode}}
           .github/workflows/scripts/singlearch-fixture.sh load
-          gotestsum --format testname --junitfile test-results.xml -- ./integration/gateway/... -addr="${COPA_BUILDKIT_ADDR}" -timeout 20m
+          gotestsum --format testname --junitfile test-results.xml -- ./integration/gateway/... ./integration/repatch -addr="${COPA_BUILDKIT_ADDR}" -timeout 20m
       - name: Test Summary
         if: always()
         uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2

@@ -185,6 +185,46 @@ type VersionComparer struct {
 	LessThan func(string, string) bool
 }
 
+// rejectedUpdateNames returns the names of packages with any requested update
+// whose fixed version cmp rejects, such as ones skipped under
+// --ignore-errors. What was installed for such a package was not checked
+// against that update, so it is reported as errored rather than as fixed,
+// even when another update for the same package was applied.
+func rejectedUpdateNames(requested unversioned.UpdatePackages, cmp VersionComparer) []string {
+	var rejected []string
+	seen := map[string]bool{}
+	for _, update := range requested {
+		if !cmp.IsValid(update.FixedVersion) && !seen[update.Name] {
+			seen[update.Name] = true
+			rejected = append(rejected, update.Name)
+		}
+	}
+	return rejected
+}
+
+// suppliedImageState returns the image as it was supplied: the previously
+// patched image when re-patching, otherwise the original. A run that applies
+// no update returns it, so a re-patch never drops earlier updates.
+func suppliedImageState(config *buildkit.Config) *llb.State {
+	state := config.ImageState
+	if config.PatchedConfigData != nil {
+		state = config.PatchedImageState
+	}
+	return &state
+}
+
+// repatchMerge returns the original with the previous patch and the new one,
+// the changes from before to after, applied as merged diffs, which keep the
+// files they delete deleted. Copying them into scratch to squash them would
+// drop those deletions; the caller squashes the whole re-patch into one layer
+// instead.
+func repatchMerge(config *buildkit.Config, before, after *llb.State) *llb.State {
+	prevPatchDiff := llb.Diff(config.ImageState, config.PatchedImageState)
+	newPatchDiff := llb.Diff(*before, *after)
+	merged := llb.Merge([]llb.State{config.ImageState, prevPatchDiff, newPatchDiff})
+	return &merged
+}
+
 func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionComparer, ignoreErrors bool) (unversioned.UpdatePackages, error) {
 	if len(updates) == 0 {
 		// Return an empty slice (not nil) to indicate no OS updates.
@@ -193,6 +233,10 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 	}
 
 	dict := make(map[string]string, len(updates))
+	// The installed version a scanner reported is kept, so validation can tell
+	// a package that was installed but is missing after the patch from one
+	// whose presence was never known.
+	installed := make(map[string]string, len(updates))
 	var allErrors *multierror.Error
 	for _, u := range updates {
 		if cmp.IsValid(u.FixedVersion) {
@@ -201,6 +245,9 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 				dict[u.Name] = u.FixedVersion
 			} else if cmp.LessThan(ver, u.FixedVersion) {
 				dict[u.Name] = u.FixedVersion
+			}
+			if installed[u.Name] == "" {
+				installed[u.Name] = u.InstalledVersion
 			}
 		} else {
 			err := fmt.Errorf("invalid version %s found for package %s", u.FixedVersion, u.Name)
@@ -215,7 +262,7 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 
 	out := make(unversioned.UpdatePackages, 0, len(dict))
 	for k, v := range dict {
-		out = append(out, unversioned.UpdatePackage{Name: k, FixedVersion: v})
+		out = append(out, unversioned.UpdatePackage{Name: k, InstalledVersion: installed[k], FixedVersion: v})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
@@ -342,22 +389,29 @@ func isMarkerMissingErr(err *buildkit.ReadFileErr, markerPath string) bool {
 	return strings.Contains(errString, markerPath) || strings.Contains(errString, markerBase)
 }
 
-// absentPackageError classifies a requested update that is missing from the post-patch
-// results manifest. Two absences are legitimate: a package the scanner never saw
-// installed may simply have been removed during the upgrade, and a package already at or
-// above the requested version needs no new archive, so the upgrade leaves it untouched.
-// Any other absence means copa was asked to patch an installed package and cannot show
-// that it did, which must not be reported as a successful update.
-func absentPackageError(name, installedVersion, fixedVersion string, cmp VersionComparer) error {
+// absentPackage classifies a requested update that is missing from the
+// post-patch results manifest. Two absences are not errors: a package the
+// scanner never saw installed may simply have been removed during the
+// upgrade, and a package already at or above the requested version needs no
+// new archive, so the upgrade leaves it untouched. Any other absence means
+// copa was asked to patch an installed package and cannot show that it did.
+//
+// withhold reports that the result gives no evidence the package was fixed,
+// so it is listed as errored and no fixed statement is made for it, which
+// also applies to a package that may have been removed. err additionally
+// fails the patch unless errors are ignored.
+func absentPackage(name, installedVersion, fixedVersion string, cmp VersionComparer) (withhold bool, err error) {
 	if installedVersion == "" {
-		log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", name)
-		return nil
+		log.Warnf("Package %s is not installed, may have been uninstalled during upgrade; it is not reported as fixed", name)
+		return true, nil
 	}
 
 	if cmp.IsValid(installedVersion) && !cmp.LessThan(installedVersion, fixedVersion) {
 		log.Infof("Validated unchanged package %s version %s meets requested version %s", name, installedVersion, fixedVersion)
-		return nil
+		return false, nil
 	}
 
-	return fmt.Errorf("installed package %s was not present in the patch result", name)
+	err = fmt.Errorf("installed package %s was not present in the patch result", name)
+	log.Error(err)
+	return true, err
 }

@@ -77,6 +77,8 @@ type Result struct {
 	// Package manager information
 	PackageType             string
 	ErroredPackages         []string
+	OSErroredPackages       []string // ErroredPackages from the OS package manager
+	LangErroredPackages     []string // ErroredPackages from language managers
 	ValidatedUpdates        []unversioned.UpdatePackage
 	LangTargetOutcomes      []unversioned.TargetOutcome
 	LangOutcomePackageTypes []string
@@ -116,6 +118,14 @@ func currentSuppliedImageState(config *buildkit.Config) *llb.State {
 		return &config.PatchedImageState
 	}
 	return &config.ImageState
+}
+
+// languageOnlyStartState returns the state language-only patching starts
+// from. With no OS package manager to reapply a previous patch on the
+// original, it starts from the supplied image so its earlier updates remain.
+func languageOnlyStartState(config *buildkit.Config) *llb.State {
+	st := *currentSuppliedImageState(config)
+	return &st
 }
 
 func preflightReportForNativeChisel(
@@ -179,12 +189,11 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
-	var errPkgs []string
+	var osErrPkgs, langErrPkgs []string
 
 	if langOnlyMode {
 		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
-		st := config.ImageState
-		patchedImageState = &st
+		patchedImageState = languageOnlyStartState(config)
 	} else {
 		// Create package manager helper (requires OS metadata in the report)
 		manager, err = setupPackageManager(ctx, c, config, opts)
@@ -194,7 +203,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		}
 
 		var installErr error
-		patchedImageState, errPkgs, installErr = manager.InstallUpdates(ctx, opts.Updates, opts.IgnoreError)
+		patchedImageState, osErrPkgs, installErr = manager.InstallUpdates(ctx, opts.Updates, opts.IgnoreError)
 		if installErr != nil {
 			trySendError(opts.ErrorChannel, installErr)
 			return nil, installErr
@@ -250,13 +259,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		// Update the main patchedImageState with the result of all language managers
 		patchedImageState = currentProcessingState
 
-		// Merge OS-level error packages with language-level error packages
-		if len(langErrPkgsFromAllManagers) > 0 {
-			errPkgs = append(errPkgs, langErrPkgsFromAllManagers...)
-		}
-
-		// Ensure uniqueness of all error packages after processing all language managers
-		errPkgs = utils.DeduplicateStringSlice(errPkgs)
+		langErrPkgs = utils.DeduplicateStringSlice(langErrPkgsFromAllManagers)
 
 		if combinedLangError != nil && !ignoreError {
 			trySendError(opts.ErrorChannel, combinedLangError)
@@ -265,6 +268,17 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	} else {
 		log.Debug("No language-specific updates found in the manifest.")
 	}
+
+	// Merge OS-level error packages with language-level error packages.
+	errPkgs := utils.DeduplicateStringSlice(append(slices.Clone(osErrPkgs), langErrPkgs...))
+
+	// A re-patch keeps the original's layers and one layer with every patch.
+	squashed, err := buildkit.SafeSquashRepatch(ctx, c, config, patchedImageState)
+	if err != nil {
+		trySendError(opts.ErrorChannel, err)
+		return nil, err
+	}
+	patchedImageState = &squashed
 
 	// Collect optional package-manager metadata after installation, when values
 	// such as resolved release and tool versions are available.
@@ -295,6 +309,8 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			Result:                  nil, // No result when returning state
 			PackageType:             packageType(manager),
 			ErroredPackages:         errPkgs,
+			OSErroredPackages:       osErrPkgs,
+			LangErroredPackages:     langErrPkgs,
 			ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
 			LangTargetOutcomes:      langTargetOutcomes,
 			LangOutcomePackageTypes: langOutcomePackageTypes,
@@ -337,6 +353,8 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		Result:                  res,
 		PackageType:             packageType(manager),
 		ErroredPackages:         errPkgs,
+		OSErroredPackages:       osErrPkgs,
+		LangErroredPackages:     langErrPkgs,
 		ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
 		LangTargetOutcomes:      langTargetOutcomes,
 		LangOutcomePackageTypes: langOutcomePackageTypes,
@@ -358,7 +376,8 @@ func initializePatchConfig(ctx context.Context, c gwclient.Client, opts *Options
 	}
 	// Layout input treats its own content as authoritative and records no
 	// patch origin, so origin metadata it carries is removed, not recovered.
-	if opts.OCISource == nil {
+	// An origin that could not be read is likewise not republished.
+	if opts.OCISource == nil && !config.OriginDiscarded {
 		if err := validateSourceOriginAnnotations(annotations, config.SourceLineage); err != nil {
 			return nil, fmt.Errorf("%w: %w", errOriginIntegrity, err)
 		}
@@ -411,6 +430,9 @@ func isUnverifiedLegacyFallback(config *buildkit.Config) bool {
 	if config == nil || config.PatchedConfigData != nil || config.SourceLineage != nil || config.ImageLabels["BaseImage"] == "" {
 		return false
 	}
+	if config.OriginDiscarded {
+		return true
+	}
 	// Empty origin labels count as absent, as in BaseImage resolution: a
 	// Dockerfile can clear an inherited label but not remove it.
 	for _, key := range []string{types.AnnotationPatchOriginKind, types.AnnotationPatchOriginName, types.AnnotationPatchOriginDigest} {
@@ -455,7 +477,14 @@ func imageConfigWithAnnotations(config *buildkit.Config, annotations map[string]
 	if err != nil {
 		return nil, err
 	}
-	return common.AddImageConfigLabels(configData, annotations)
+	configData, err = common.AddImageConfigLabels(configData, annotations)
+	if err != nil {
+		return nil, err
+	}
+	// Record the layers the patch is built on so a re-patch can find them in
+	// the output itself. This follows the runtime config merge, which would
+	// otherwise carry the supplied image's stale value.
+	return buildkit.WithOriginalChainID(configData, config.ConfigData)
 }
 
 // addResultAnnotations exposes patch metadata as OCI manifest annotations to the exporter.

@@ -258,10 +258,11 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	if err != nil {
 		return nil, nil, err
 	}
+	rejected := rejectedUpdateNames(manifest.OSUpdates, debComparer)
 	if len(updates) == 0 {
 		log.Warn("No update packages were specified to apply")
 		state := dm.currentImageState()
-		return &state, nil, nil
+		return &state, rejected, nil
 	}
 
 	var updatedImageState *llb.State
@@ -284,7 +285,7 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 		return nil, nil, err
 	}
 
-	return updatedImageState, errPkgs, nil
+	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
 // stateFileExists solves the state and probes path with StatFile only. Keeping
@@ -1813,21 +1814,7 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 
 	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if dm.config.PatchedConfigData != nil {
-		// Diff the base image and patched image to get previous patches
-		prevPatchDiff := llb.Diff(dm.config.ImageState, dm.config.PatchedImageState)
-
-		// Diff the base image and new patches
-		newPatchDiff := llb.Diff(aptGetUpdated, aptGetInstalled)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{dm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultsBytes, nil
+		return repatchMerge(dm.config, &aptGetUpdated, &aptGetInstalled), resultsBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image
@@ -2194,7 +2181,10 @@ func validateDebianPackageVersions(
 			if !ok {
 				installedVersion, wasInstalled := installedVersions[identity]
 				if !wasInstalled {
-					log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", identity)
+					// Nothing verifies a fixed version, so the package is not
+					// reported as fixed, but its absence alone is not an error.
+					log.Warnf("Package %s is not installed, may have been uninstalled during upgrade; it is not reported as fixed", identity)
+					errorPkgs = append(errorPkgs, update.Name)
 					continue
 				}
 				// APT does not download an archive for an already-current multiarch

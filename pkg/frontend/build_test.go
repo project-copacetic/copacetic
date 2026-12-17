@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	copabuildkit "github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
@@ -30,7 +32,6 @@ import (
 )
 
 const (
-	osLinux             = "linux"
 	frontendReleaseRoot = "release"
 	sourceLabel         = "source"
 )
@@ -818,6 +819,19 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		assert.True(t, manager.gotIgnoreError)
 		requireFrontendStateEqual(t, &suppliedState, &state)
 	})
+
+	t.Run("an update that changes nothing is not installed", func(t *testing.T) {
+		// Every fixed version was rejected and errors are ignored, so the
+		// manager returns the supplied image. The re-patch is not squashed,
+		// which would need config.Client.
+		manager := &frontendInstallManager{state: &suppliedState}
+
+		state, installed, err := installFrontendUpdates(t.Context(), config, manager, report, "", "", true)
+
+		require.NoError(t, err)
+		assert.False(t, installed)
+		requireFrontendStateEqual(t, &suppliedState, &state)
+	})
 }
 
 // TestInstallFrontendUpdatesLibraryOnlyReport checks that a report with only library updates skips the OS
@@ -1152,4 +1166,296 @@ func TestFrontendResultMetadataReplacesOriginAtomically(t *testing.T) {
 			assert.Equal(t, "manager-stale", manager[types.AnnotationPatchOriginName], "do not mutate caller metadata")
 		})
 	}
+}
+
+// The frontend output records the layers its patch was built on, replacing
+// any value carried in the supplied image's runtime config.
+func TestFrontendResultMetadataRecordsOriginalChainID(t *testing.T) {
+	layers := []digest.Digest{digest.FromString("os"), digest.FromString("old patch")}
+	baseConfig, err := json.Marshal(ocispecs.Image{RootFS: ocispecs.RootFS{Type: "layers", DiffIDs: layers}})
+	require.NoError(t, err)
+	patchedConfig := []byte(`{"config":{"Labels":{"` + types.LabelPatchOriginalChainID + `":"sha256:stale"}}}`)
+	platform := ocispecs.Platform{OS: osLinux, Architecture: "amd64"}
+
+	metadata, err := frontendResultMetadata(baseConfig, patchedConfig, &platform, nil, nil)
+	require.NoError(t, err)
+	var image ocispecs.Image
+	require.NoError(t, json.Unmarshal(metadata[exptypes.ExporterImageConfigKey+"/linux/amd64"], &image))
+	assert.Equal(t, identity.ChainID(slices.Clone(layers)).String(), image.Config.Labels[types.LabelPatchOriginalChainID])
+	_, mirrored := metadata[exptypes.AnnotationManifestKey(&platform, types.LabelPatchOriginalChainID)]
+	assert.False(t, mirrored, "the fingerprint is a config label, not a manifest annotation")
+}
+
+// A platform without a report is kept as supplied, and is still exported with
+// its config rather than one BuildKit would generate.
+func TestKeepSuppliedImageKeepsConfig(t *testing.T) {
+	reference := &frontendStatePathReference{
+		statErr:  status.Error(codes.NotFound, "missing manifest"),
+		readData: []byte("ID=alpine\nVERSION_ID=3.23\n"),
+	}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+	platform := ocispecs.Platform{OS: osLinux, Architecture: "amd64"}
+
+	_, err := frontend.keepSuppliedImage(t.Context(), &types.Options{Image: "example.com/app:latest"}, &platform)
+	require.NoError(t, err)
+
+	client, ok := frontend.client.(*resultMetadataClient)
+	require.True(t, ok, "the skipped platform's metadata is attached")
+	assert.Contains(t, client.metadata, exptypes.ExporterImageConfigKey+"/linux/amd64")
+	assert.Zero(t, reference.statCalls, "an uncovered platform is not inspected for patching")
+	assert.Zero(t, reference.readFileCalls, "an uncovered platform needs no OS detection")
+
+	// A single-platform image resolves whatever platform is requested, so an
+	// uncovered platform it is not built for is an error, not a relabeled copy.
+	other := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
+	frontend = &Frontend{client: &frontendMetadataTestClient{result: result}}
+	_, err = frontend.keepSuppliedImage(t.Context(), &types.Options{Image: "example.com/app:latest"}, &other)
+	require.ErrorContains(t, err, "has no linux/arm64")
+}
+
+// recordingConfigClient serves one image config and records every image it
+// is asked to resolve.
+type recordingConfigClient struct {
+	frontendMetadataTestClient
+	config   []byte
+	resolved []string
+}
+
+func (c *recordingConfigClient) ResolveSourceMetadata(_ context.Context, op *pb.SourceOp, _ sourceresolver.Opt) (*sourceresolver.MetaResponse, error) {
+	ref := strings.TrimPrefix(op.Identifier, "docker-image://")
+	c.resolved = append(c.resolved, ref)
+	return &sourceresolver.MetaResponse{
+		Op:    &pb.SourceOp{Identifier: op.Identifier},
+		Image: &sourceresolver.ResolveImageResponse{Digest: digest.FromString(ref), Config: c.config},
+	}, nil
+}
+
+// A requested platform that no report in the directory describes is kept as
+// supplied, whatever the report files are named: an arm64 report named for
+// amd64 does not make amd64 patched. Its origin is not looked up, and nothing
+// is added to its config.
+func TestBuildMultiarchKeepsPlatformNoReportDescribes(t *testing.T) {
+	config := []byte(`{"architecture":"amd64","os":"linux","config":{"Labels":{` +
+		`"BaseImage":"example.com/app:gone","sh.copa.patch.origin.kind":"image","sh.copa.patch.origin.name":"example.com/app:gone",` +
+		`"sh.copa.patch.origin.digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}`)
+	arm64Report := []byte(`{
+		"SchemaVersion":2,"ArtifactName":"example.com/app:patched","ArtifactType":"container_image",
+		"Metadata":{"OS":{"Family":"alpine","Name":"3.21.0"},"ImageConfig":{"architecture":"arm64"}},
+		"Results":[{"Class":"os-pkgs","Type":"alpine","Vulnerabilities":[{
+			"VulnerabilityID":"CVE-2025-46394","PkgName":"busybox","InstalledVersion":"1.37.0-r8","FixedVersion":"1.37.0-r9"
+		}]}]
+	}`)
+	for _, name := range []string{"scan-only.json", "linux-amd64.json"} {
+		t.Run(name, func(t *testing.T) {
+			reports := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(reports, name), arm64Report, 0o600))
+			client := &recordingConfigClient{frontendMetadataTestClient: frontendMetadataTestClient{result: gwclient.NewResult()}, config: config}
+			frontend := &Frontend{client: client}
+
+			result, err := frontend.buildMultiarch(t.Context(), &types.Options{
+				Image: "example.com/app:patched", Report: reports, Scanner: "trivy", Platforms: []string{"linux/amd64"},
+			})
+			require.NoError(t, err)
+
+			supplied := "example.com/app@" + digest.FromString("example.com/app:patched").String()
+			require.NotEmpty(t, client.resolved)
+			assert.Equal(t, "example.com/app:patched", client.resolved[0])
+			for _, ref := range client.resolved[1:] {
+				assert.Equal(t, supplied, ref, "only the supplied image is read")
+			}
+			assert.Equal(t, config, result.Metadata[exptypes.ExporterImageConfigKey+"/linux/amd64"], "the config is exported as supplied")
+		})
+	}
+}
+
+// Each report is used for the platform it declares, whatever its file name.
+// A report with no OS family, as for a language-only image, is placed too,
+// unless it is for another operating system. Only a report that declares no
+// architecture is matched by its file name.
+func TestPlatformReportFile(t *testing.T) {
+	scan := func(osName, family, arch, variant string) string {
+		imageConfig := map[string]string{}
+		for key, value := range map[string]string{"os": osName, "architecture": arch, "variant": variant} {
+			if value != "" {
+				imageConfig[key] = value
+			}
+		}
+		metadata := map[string]any{"ImageConfig": imageConfig}
+		if family != "" {
+			metadata["OS"] = map[string]string{"Family": family, "Name": "3.21.0"}
+		}
+		data, err := json.Marshal(map[string]any{
+			"SchemaVersion": 2, "ArtifactName": "example.com/app:1", "ArtifactType": "container_image",
+			"Metadata": metadata, "Results": []any{},
+		})
+		require.NoError(t, err)
+		return string(data)
+	}
+	amd64 := &ocispecs.Platform{OS: osLinux, Architecture: "amd64"}
+	armV6 := &ocispecs.Platform{OS: osLinux, Architecture: "arm", Variant: "v6"}
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		platform *ocispecs.Platform
+		want     string
+	}{
+		{"library report by declared platform", map[string]string{"scan-only.json": scan("", "", "amd64", "")}, amd64, "scan-only.json"},
+		{"library report for another platform", map[string]string{"linux-amd64.json": scan("", "", "arm64", "")}, amd64, ""},
+		{"library report with no platform, by name", map[string]string{"linux-amd64.json": scan("", "", "", "")}, amd64, "linux-amd64.json"},
+		{"library report with no platform, other name", map[string]string{"scan-only.json": scan("", "", "", "")}, amd64, ""},
+		{"distribution report with no platform, by name", map[string]string{"linux-amd64.json": scan("", "alpine", "", "")}, amd64, "linux-amd64.json"},
+		{"report for another operating system", map[string]string{"linux-amd64.json": scan("windows", "", "amd64", "")}, amd64, ""},
+		{"report for another operating system beside a Linux one", map[string]string{
+			"windows.json": scan("windows", "", "amd64", ""),
+			"alpine.json":  scan("linux", "alpine", "amd64", ""),
+		}, amd64, "alpine.json"},
+		{"declared variant with spaces", map[string]string{"scan.json": scan("linux", "", "arm", " v6 ")}, armV6, "scan.json"},
+		{"distribution report with a declared variant with spaces", map[string]string{"scan.json": scan("linux", "alpine", "arm", " v6 ")}, armV6, "scan.json"},
+		{"distribution report with a blank architecture, by name", map[string]string{"linux-amd64.json": scan("", "alpine", " ", "")}, amd64, "linux-amd64.json"},
+		{"distribution report for another operating system", map[string]string{"scan.json": scan("windows", "alpine", "amd64", "")}, amd64, ""},
+		{"distribution report for another operating system beside a Linux one", map[string]string{
+			"windows.json": scan("windows", "alpine", "amd64", ""),
+			"alpine.json":  scan("linux", "alpine", "amd64", ""),
+		}, amd64, "alpine.json"},
+		{"declared report beside one named for the platform", map[string]string{
+			"scan.json":        scan("linux", "alpine", "amd64", ""),
+			"linux-amd64.json": scan("linux", "alpine", "", ""),
+		}, amd64, "both describe platform linux/amd64"},
+		{"report named for a platform of another operating system", map[string]string{"windows-amd64.json": scan("linux", "alpine", "", "")}, &ocispecs.Platform{OS: "windows", Architecture: "amd64"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, data := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+			}
+			opts := &types.Options{Report: dir, Scanner: "trivy"}
+			placed, unplaced, err := placeReports(opts)
+			require.NoError(t, err)
+
+			got, err := platformReportFile(dir, placed, unplaced, tc.platform)
+			if strings.Contains(tc.want, "both describe") {
+				require.ErrorContains(t, err, tc.want)
+				return
+			}
+			require.NoError(t, err)
+			want := tc.want
+			if want != "" {
+				want = filepath.Join(dir, want)
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+// A report directory that declares no platform, with none requested, is an
+// error rather than an empty image index.
+func TestBuildMultiarchRequiresAPlatform(t *testing.T) {
+	reports := t.TempDir()
+	report := `{"SchemaVersion":2,"ArtifactName":"example.com/app:1","ArtifactType":"container_image",` +
+		`"Metadata":{"OS":{"Family":"alpine","Name":"3.21.0"},"ImageConfig":{}},"Results":[]}`
+	require.NoError(t, os.WriteFile(filepath.Join(reports, "linux-amd64.json"), []byte(report), 0o600))
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: gwclient.NewResult()}}
+
+	_, err := frontend.buildMultiarch(t.Context(), &types.Options{Image: "example.com/app:1", Report: reports, Scanner: "trivy"})
+	require.ErrorContains(t, err, "request the platforms to patch")
+}
+
+type unreadableReportReference struct {
+	gwclient.Reference
+}
+
+func (unreadableReportReference) ReadDir(context.Context, gwclient.ReadDirRequest) ([]*fstypes.Stat, error) {
+	return []*fstypes.Stat{{Path: "linux-arm64.json", Size: 10}}, nil
+}
+
+func (unreadableReportReference) ReadFile(context.Context, gwclient.ReadRequest) ([]byte, error) {
+	return nil, status.Error(codes.Unavailable, "read failed")
+}
+
+// A report that is present but cannot be read fails the build, rather than
+// leaving its platform unpatched as if it had no report.
+func TestExtractReportDirectoryFailsOnUnreadableReport(t *testing.T) {
+	_, err := extractReportDirectory(t.Context(), unreadableReportReference{}, "reports")
+	require.ErrorContains(t, err, "failed to extract report file reports/linux-arm64.json")
+}
+
+// A platform a report covers is checked against the supplied image too, so a
+// single-platform image is not patched and exported under another platform.
+func TestBuildPatchedImageRefusesCoveredPlatformMismatch(t *testing.T) {
+	reference := &frontendStatePathReference{
+		statErr:  status.Error(codes.NotFound, "missing manifest"),
+		readData: []byte("ID=alpine\nVERSION_ID=3.23\n"),
+	}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+	report := filepath.Join(t.TempDir(), "linux-arm64.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{}`), 0o600))
+	platform := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
+
+	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{Image: "example.com/app:latest", Report: report, Scanner: "trivy"}, &platform)
+	require.ErrorContains(t, err, "has no linux/arm64 image; it is linux/amd64")
+}
+
+func TestVerifySuppliedPlatform(t *testing.T) {
+	original := readFrontendImageRoot
+	t.Cleanup(func() { readFrontendImageRoot = original })
+	const pinned = "registry.example/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	armV6 := &ocispecs.Platform{OS: osLinux, Architecture: "arm", Variant: "v6"}
+	armV7 := &ocispecs.Platform{OS: osLinux, Architecture: "arm", Variant: "v7"}
+	index := func(mediaType string, platforms ...*ocispecs.Platform) *ocispecs.Index {
+		index := &ocispecs.Index{Manifests: []ocispecs.Descriptor{}}
+		for _, platform := range platforms {
+			index.Manifests = append(index.Manifests, ocispecs.Descriptor{
+				Digest: digest.FromString(platform.Variant), MediaType: mediaType, Platform: platform,
+			})
+		}
+		return index
+	}
+	var root *ocispecs.Index
+	var resolveErr error
+	var resolved []string
+	readFrontendImageRoot = func(_ context.Context, _ gwclient.Client, image string, _ *ocispecs.Platform) (*ocispecs.Index, error) {
+		resolved = append(resolved, image)
+		return root, resolveErr
+	}
+	verify := func(config string, platform *ocispecs.Platform) error {
+		return verifySuppliedPlatform(t.Context(), nil, &copabuildkit.Config{ConfigData: []byte(config), SuppliedImage: pinned}, platform, "app")
+	}
+	const noVariant = `{"os":"linux","architecture":"arm"}`
+
+	// An index child whose config omits its variant was selected by its descriptor.
+	root = index(ocispecs.MediaTypeImageManifest, armV6, armV7)
+	require.NoError(t, verify(noVariant, armV6))
+	require.NoError(t, verify(noVariant, armV7))
+	assert.Equal(t, []string{pinned, pinned}, resolved, "the image is checked at the digest that was read")
+	// BuildKit matches a nested index's children again, so its descriptor
+	// does not establish the variant of the image it selects.
+	root = index(ocispecs.MediaTypeImageIndex, armV7)
+	require.ErrorContains(t, verify(noVariant, armV7), "nested index")
+	// BuildKit matches a v6-only index for a v7 request.
+	root = index(ocispecs.MediaTypeImageManifest, armV6)
+	require.ErrorContains(t, verify(noVariant, armV7), "has no linux/arm/v7 image")
+	// A single manifest keeps the normalized default.
+	root = nil
+	require.ErrorContains(t, verify(noVariant, armV6), "has no linux/arm/v6 image")
+	require.NoError(t, verify(noVariant, armV7))
+	// A failed lookup is reported as such, and an unreadable root is not
+	// taken for a single manifest.
+	resolveErr = context.Canceled
+	require.ErrorIs(t, verify(noVariant, armV7), context.Canceled)
+	resolveErr = copabuildkit.ErrImageRootUnavailable
+	require.ErrorContains(t, verify(noVariant, armV7), "cannot read its manifest")
+	resolveErr = nil
+	require.ErrorContains(t, verifySuppliedPlatform(t.Context(), nil, &copabuildkit.Config{ConfigData: []byte(noVariant)}, armV7, "app"), "has no digest")
+
+	resolved = nil
+	require.NoError(t, verify(`{"os":"linux","architecture":"arm","variant":"v6"}`, armV6))
+	require.ErrorContains(t, verify(`{"os":"linux","architecture":"arm","variant":"v7"}`, armV6), "it is linux/arm/v7")
+	require.NoError(t, verify(`{"os":"linux","architecture":"arm64"}`, &ocispecs.Platform{OS: osLinux, Architecture: "arm64", Variant: "v8"}))
+	require.ErrorContains(t, verify(`{"os":"linux","architecture":"amd64"}`, &ocispecs.Platform{OS: osLinux, Architecture: "arm64"}), "has no linux/arm64")
+	require.NoError(t, verify(`{"config":{}}`, armV6), "an undeclared platform is not contradicted")
+	assert.Empty(t, resolved, "a declared variant needs no lookup")
 }
