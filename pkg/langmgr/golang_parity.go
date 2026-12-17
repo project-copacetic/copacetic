@@ -26,6 +26,8 @@ var CriticalGoBuildSettings = []string{
 	"GOAMD64",
 	"GOARM",
 	"GOARM64",
+	"GOPPC64",
+	"GORISCV64",
 }
 
 // BuildSettingDrift describes a mismatch in a critical Go build setting
@@ -121,6 +123,16 @@ func normalizeImplicitArchDefault(key, val string) string {
 	case "GOAMD64":
 		if v == "" {
 			return "v1"
+		}
+		return v
+	case "GOPPC64":
+		if v == "" {
+			return "power8"
+		}
+		return v
+	case "GORISCV64":
+		if v == "" {
+			return "rva20u64"
 		}
 		return v
 	case "GOARM":

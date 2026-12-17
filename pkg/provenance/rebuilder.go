@@ -1151,6 +1151,14 @@ func validateGoBuildEnvValue(key, val string) error {
 		if !goarm64ValueRe.MatchString(val) {
 			return fmt.Errorf("GOARM64 contains invalid value: %q", val)
 		}
+	case "GOPPC64":
+		if val != "power8" && val != "power9" && val != "power10" {
+			return fmt.Errorf("GOPPC64 contains invalid value: %q", val)
+		}
+	case "GORISCV64":
+		if val != "rva20u64" && val != "rva22u64" && val != "rva23u64" {
+			return fmt.Errorf("GORISCV64 contains invalid value: %q", val)
+		}
 	case "GOEXPERIMENT":
 		if !goexperimentValueRe.MatchString(val) {
 			return fmt.Errorf("GOEXPERIMENT contains invalid value: %q", val)
@@ -1173,7 +1181,7 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 			return "", "", err
 		}
 	}
-	extraEnvKeys := []string{"GO386", "GOAMD64", "GOARM", "GOARM64", "GOEXPERIMENT"}
+	extraEnvKeys := []string{"GO386", "GOAMD64", "GOARM", "GOARM64", "GOPPC64", "GORISCV64", "GOEXPERIMENT"}
 	for _, key := range extraEnvKeys {
 		if val, ok := buildInfo.BuildArgs[key]; ok && val != "" {
 			if err := validateGoBuildEnvValue(key, val); err != nil {
