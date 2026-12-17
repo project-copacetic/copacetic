@@ -151,10 +151,17 @@ done
 touch "$OUTPUT"
 `, outputFile)
 
-	// Run the detection script with target image mounted at /target
+	// Resolve the source inside the image, not in the tooling container where
+	// an absolute symlink would point outside /target. Keep the reported alias.
+	inspect := *targetState
+	if binaryPath != "" {
+		inspect = llb.Scratch().File(llb.Copy(*targetState, binaryPath, binaryPath, &llb.CopyInfo{
+			FollowSymlinks: true, CreateDestPath: true,
+		}))
+	}
 	execState := tooling.Run(
 		llb.Args([]string{"sh", "-c", script, "copa-detect", binaryPath}),
-		llb.AddMount("/target", *targetState, llb.Readonly),
+		llb.AddMount("/target", inspect, llb.Readonly),
 	).Root()
 
 	// Solve to get the result
