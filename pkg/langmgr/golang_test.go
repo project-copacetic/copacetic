@@ -9,6 +9,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/provenance"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -2406,5 +2407,41 @@ require golang.org/x/net v0.23.0
 				require.ErrorContains(t, err, "could verify the update for example.com/orphan")
 			}
 		})
+	}
+}
+
+func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
+	rows := unversioned.LangUpdatePackages{
+		{Name: "example.org/lib", Type: utils.GoBinary, PkgPath: "bin/a", InstalledVersion: "v1.5.0", FixedVersion: "v1.5.1"},
+		{Name: "example.org/lib", Type: utils.GoBinary, PkgPath: "bin/b", InstalledVersion: "v1.2.0", FixedVersion: "v1.2.1"},
+		{Name: "k8s.io/kubernetes", Type: utils.GoBinary, PkgPath: "/bin/a", FixedVersion: "v1.31.1"},
+		{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/a", FixedVersion: "v1.25.3"},
+		{Name: "example.org/lib", Type: utils.GoModules, PkgPath: "go.mod", FixedVersion: "v1.6.0"},
+	}
+	groups, paths := binaryTargets(rows)
+	require.Equal(t, []string{"/bin/a", "/bin/b"}, paths)
+	deps, stdlib := filterGoPackages(groups["/bin/a"])
+	req := buildBinaryUpdateMap(deps)
+	require.Equal(t, map[string]string{"example.org/lib": "v1.5.1"}, req)
+	require.Equal(t, "v1.25.3", stdlib)
+	assert.Equal(t, "v1.2.1", buildBinaryUpdateMap(groups["/bin/b"])["example.org/lib"])
+	before := &provenance.BinaryInfo{GoVersion: "go1.25.1", Dependencies: map[string]string{"example.org/lib": "v1.5.0", "other.org/lib": "v1.2.0"}}
+	after := &provenance.BinaryInfo{GoVersion: "go1.25.4", Dependencies: map[string]string{"example.org/lib": "v1.5.2"}}
+	out, err := verifyBinaryUpdates(groups["/bin/a"], req, before, after)
+	require.NoError(t, err)
+	require.Len(t, out, 3)
+	assert.Equal(t, "v1.5.2", out[0].ObservedVersion)
+	assert.Equal(t, "bin/a", out[0].PkgPath)
+	assert.Equal(t, unversioned.TargetStatusSkipped, out[1].Status)
+	assert.Equal(t, "1.25.4", out[2].ObservedVersion)
+	for _, bad := range []*provenance.BinaryInfo{
+		{GoVersion: "go1.25.4"},
+		{GoVersion: "go1.25.2", Dependencies: after.Dependencies},
+		{GoVersion: "go1.25.4", Dependencies: before.Dependencies},
+		{GoVersion: "go1.25.4", Dependencies: map[string]string{"example.org/lib": "v1.5.2", "other.org/lib": "v1.1.0"}},
+	} {
+		proofs, err := verifyBinaryUpdates(groups["/bin/a"], req, before, bad)
+		require.Error(t, err)
+		assert.Empty(t, proofs)
 	}
 }
