@@ -2,10 +2,13 @@ package bulk
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -243,4 +246,32 @@ func TestGenerateAndPushPatchedChartsRejectsFailedChartImage(t *testing.T) {
 
 	err := generateAndPushPatchedCharts(context.Background(), []chartResolution{resolution}, mappings, map[string]struct{}{"redis:7.0": {}}, &config)
 	require.ErrorContains(t, err, "not publishing wrapper")
+}
+
+func TestDiscoverTagsOverlapsLookupsInConfigOrder(t *testing.T) {
+	original := listAllTags
+	t.Cleanup(func() { listAllTags = original })
+	second := make(chan struct{})
+	listAllTags = func(repo name.Repository) ([]string, error) {
+		if repo.RepositoryStr() == "first" {
+			select {
+			case <-second:
+				return []string{"1.2.3"}, nil
+			case <-time.After(5 * time.Second):
+				return nil, errors.New("second discovery did not start")
+			}
+		}
+		close(second)
+		return nil, errors.New("registry unavailable")
+	}
+	images := []ImageSpec{
+		{Image: "example.com/first", Tags: TagStrategy{Strategy: StrategyLatest}},
+		{Image: "example.com/second", Tags: TagStrategy{Strategy: StrategyLatest}},
+		{Image: "example.com/third", Tags: TagStrategy{Strategy: StrategyList, List: []string{"stable"}}},
+	}
+	results := discoverTags(t.Context(), images)
+	require.NoError(t, results[0].err)
+	assert.Equal(t, []string{"1.2.3"}, results[0].tags)
+	require.ErrorContains(t, results[1].err, "registry unavailable")
+	assert.Equal(t, []string{"stable"}, results[2].tags)
 }

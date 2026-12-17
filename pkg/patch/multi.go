@@ -757,17 +757,30 @@ func captureSelectedSourceAnnotations(
 	if local != nil {
 		readLocal = local.ManifestAnnotations
 	}
+	// Child references are immutable. Overlap independent registry requests
+	// while retaining the preflight barrier before any export can start.
+	group, lookupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(4)
+	var mu sync.Mutex
 	sourceAnnotations := make(map[string]map[string]string, len(platforms))
 	for _, p := range platforms {
 		if p.ShouldPreserve {
 			continue
 		}
-		key := buildkit.PlatformKey(p.Platform)
-		annotations, err := captureSourceAnnotationsWith(ctx, image, sourceImages[key], sourceDescriptors[key], &p.Platform, readLocal)
-		if err != nil {
-			return nil, fmt.Errorf("capture source annotations for platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
-		}
-		sourceAnnotations[key] = annotations
+		group.Go(func() error {
+			key := buildkit.PlatformKey(p.Platform)
+			annotations, err := captureSourceAnnotationsWith(lookupCtx, image, sourceImages[key], sourceDescriptors[key], &p.Platform, readLocal)
+			if err != nil {
+				return fmt.Errorf("capture source annotations for platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
+			}
+			mu.Lock()
+			sourceAnnotations[key] = annotations
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	return sourceAnnotations, nil
 }

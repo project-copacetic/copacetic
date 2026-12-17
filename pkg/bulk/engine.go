@@ -18,6 +18,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v3"
 )
 
@@ -325,6 +326,29 @@ func chartHasFailedPatches(res *chartResolution, failedSources map[string]struct
 	return false
 }
 
+type tagDiscovery struct {
+	tags []string
+	err  error
+}
+
+// Overlap independent registry lookups, but collect jobs and discovery
+// errors in config order. A failed repository must not cancel the others.
+func discoverTags(ctx context.Context, images []ImageSpec) []tagDiscovery {
+	results := make([]tagDiscovery, len(images))
+	var group errgroup.Group
+	group.SetLimit(4)
+	for i := range images {
+		group.Go(func() error {
+			if ctx.Err() == nil {
+				results[i].tags, results[i].err = FindTagsToPatch(&images[i])
+			}
+			return nil
+		})
+	}
+	_ = group.Wait()
+	return results
+}
+
 // PatchFromConfig orchestrates the bulk patching process based on a configuration file.
 func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options) error {
 	yamlFile, err := os.ReadFile(configPath) // #nosec G304 - configPath is provided by user via CLI flag
@@ -388,9 +412,13 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 	var jobsToRun []job
 	var discoveryErrors *multierror.Error
 
-	for i := range config.Images {
+	discovered := discoverTags(ctx, config.Images)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for i, result := range discovered {
 		imageSpec := &config.Images[i]
-		tagsToPatch, err := FindTagsToPatch(imageSpec)
+		tagsToPatch, err := result.tags, result.err
 		if err != nil {
 			discoveryErrors = multierror.Append(discoveryErrors, fmt.Errorf("error discovering tags for '%s': %w", imageSpec.Name, err))
 			continue
@@ -417,9 +445,9 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 		reports = buildReportIndex(opts.Report)
 	}
 
-	numWorkers := runtime.NumCPU()
+	numWorkers := min(runtime.NumCPU(), len(jobsToRun))
 
-	// Initialize a worker pool with a number of workers equal to the number of CPUs.
+	// Initialize a worker pool bounded by the number of CPUs and jobs.
 	log.Debugf("initializing worker pool with %d concurrent workers.", numWorkers)
 
 	var wg sync.WaitGroup
