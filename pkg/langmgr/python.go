@@ -1175,36 +1175,37 @@ fi`
 	return ParseTargetABIOutput(string(data))
 }
 
-// validateToolingStagedWheels inspects *.dist-info/WHEEL tags staged under
-// /copa-pkgs in toolingState and verifies every candidate wheel is compatible
-// with the target image's libc ABI before copying files into the target image.
+// Parse WHEEL headers in the tooling interpreter. Group by directory rather
+// than distribution name so one compatible wheel cannot mask another.
+const inspectStagedWheels = `
+import json, sys
+from email.parser import BytesHeaderParser
+from pathlib import Path
+
+wheels = {}
+for directory in sorted(Path(sys.argv[1]).glob("*.dist-info")):
+    with (directory / "WHEEL").open("rb") as wheel:
+        headers = BytesHeaderParser().parse(wheel)
+    if headers.defects:
+        sys.exit("malformed WHEEL headers in " + directory.name)
+    wheels[directory.name] = [tag.strip() for tag in headers.get_all("Tag", [])]
+with open(sys.argv[2], "w") as result:
+    json.dump(wheels, result)
+`
+
+// validateToolingStagedWheels checks every wheel before copying staged files.
 func (pm *pythonManager) validateToolingStagedWheels(ctx context.Context, targetState, toolingState *llb.State) error {
 	if pm.config == nil || pm.config.Client == nil || targetState == nil || toolingState == nil {
-		return nil
+		return fmt.Errorf("cannot inspect staged Python wheels without target and tooling states and a BuildKit client")
 	}
 	targetABI := pm.detectTargetPythonABI(ctx, targetState)
-
-	const tagsFile = "/copa-staged-wheel-tags"
-	const script = `set -eu
-: > ` + tagsFile + `
-for dir in /copa-pkgs/*.dist-info; do
-  wheel="$dir/WHEEL"
-  [ -f "$wheel" ] || exit 1
-  pkg=$(awk -F': ' '/^Name:/{print $2; exit}' "$dir/METADATA" 2>/dev/null | tr -d '\r')
-  [ -z "$pkg" ] && pkg=$(basename "$dir")
-  awk -F': ' -v p="$pkg" '/^Tag:/{gsub(/\r/,"",$2); printTag=1; printf "%s\t%s\n", p, $2} END{if(!printTag) exit 1}' "$wheel" >> ` + tagsFile + `
-done`
-	inspected := toolingState.Run(llb.Args([]string{"sh", "-c", script})).Root()
+	const tagsFile = "/copa-staged-wheel-tags.json"
+	inspected := toolingState.Run(llb.Args([]string{"python", "-I", "-S", "-c", inspectStagedWheels, "/copa-pkgs", tagsFile}), llb.Network(llb.NetModeNone)).Root()
 	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &inspected, tagsFile)
 	if err != nil {
 		return fmt.Errorf("failed to inspect staged Python wheel tags for target ABI %s: %w", targetABI.Libc, err)
 	}
-	for pkg, tags := range ParseStagedWheelTags(data) {
-		if err := ValidatePythonWheelTags(pkg, tags, targetABI); err != nil {
-			return err
-		}
-	}
-	return nil
+	return validateStagedWheelTags(data, targetABI)
 }
 
 // upgradeVenvPackages installs package upgrades in a specific virtual environment.

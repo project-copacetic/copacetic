@@ -1,6 +1,9 @@
 package langmgr
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,6 +23,8 @@ func TestValidatePythonWheelTags(t *testing.T) {
 
 	require.NoError(t, ValidatePythonWheelTags("demo", []string{"py3-none-any"}, PythonTargetABI{}))
 	require.Error(t, ValidatePythonWheelTags("demo", nil, PythonTargetABI{}))
+	require.Error(t, ValidatePythonWheelTags("demo", []string{"py3..py2-none-any"}, PythonTargetABI{}))
+	require.NoError(t, ValidatePythonWheelTags("demo", []string{"py2.py3-none-any"}, PythonTargetABI{}))
 	tests := []struct {
 		name    string
 		tags    []string
@@ -100,16 +105,47 @@ func TestValidatePythonWheelTags(t *testing.T) {
 	}
 }
 
-func TestParseTargetABIOutputAndStagedWheelTags(t *testing.T) {
+func TestParseTargetABIOutput(t *testing.T) {
 	abi := ParseTargetABIOutput("glibc 2.31 x86_64\n")
 	assert.Equal(t, PythonTargetABI{Libc: "glibc", Major: 2, Minor: 31, Arch: "x86_64"}, abi)
 
 	musl := ParseTargetABIOutput("musl 1.2 aarch64")
 	assert.Equal(t, PythonTargetABI{Libc: "musl", Major: 1, Minor: 2, Arch: "aarch64"}, musl)
+}
 
-	staged := ParseStagedWheelTags([]byte("cryptography\tcp39-abi3-manylinux_2_34_x86_64\nurllib3\tpy3-none-any\n"))
-	assert.Equal(t, []string{"cp39-abi3-manylinux_2_34_x86_64"}, staged["cryptography"])
-	assert.Equal(t, []string{"py3-none-any"}, staged["urllib3"])
+func TestInspectStagedWheels(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	root := t.TempDir()
+	result := filepath.Join(root, "tags.json")
+	abi := PythonTargetABI{Libc: "musl", Major: 1, Minor: 2, Arch: "x86_64"}
+	check := func() error {
+		out, err := exec.Command(python, "-I", "-S", "-c", inspectStagedWheels, root, result).CombinedOutput()
+		require.NoError(t, err, string(out))
+		data, err := os.ReadFile(result)
+		require.NoError(t, err)
+		return validateStagedWheelTags(data, abi)
+	}
+	write := func(dir, headers string) {
+		p := filepath.Join(root, dir+".dist-info")
+		require.NoError(t, os.MkdirAll(p, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(p, "WHEEL"), []byte("Wheel-Version: 1.0\r\n"+headers+"\r\n"), 0o600))
+	}
+	require.ErrorContains(t, check(), "no staged wheel metadata")
+	write("demo-1", "Tag: py3-none-any")
+	require.NoError(t, check())
+	for _, header := range []string{"Tag:", "Tag: ", "tag:\t"} {
+		write("demo-2", header+"cp39-abi3-manylinux_2_34_x86_64")
+		require.ErrorContains(t, check(), "requires glibc")
+	}
+	write("demo-2", "Generator: demo")
+	require.ErrorContains(t, check(), "missing wheel tags")
+	write("demo-2", "Tag: py3-none-any\r\nTag:")
+	require.ErrorContains(t, check(), "malformed wheel tag")
+	write("demo-2", "Tag: cp39-abi3-manylinux_2_34_x86_64\r\nTag: cp39-abi3-musllinux_1_2_x86_64")
+	require.NoError(t, check())
 }
 
 func TestPythonToolingImageState_BindsTargetPlatform(t *testing.T) {
