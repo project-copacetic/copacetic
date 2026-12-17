@@ -43,6 +43,9 @@ var pruneStaleStatusdScript string
 //go:embed scripts/finalize_dpkg_status.sh
 var finalizeDPKGStatusScript []byte
 
+//go:embed scripts/update_ca_certificates_shim.sh
+var updateCACertificatesShimScript []byte
+
 const (
 	dpkgLibPath        = "/var/lib/dpkg"
 	dpkgStatusPath     = dpkgLibPath + "/status"
@@ -1938,6 +1941,18 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 			File(llb.Mkfile(dpkgUpdatePackagesPath, 0o444, selectedPackageData))
 	}
 
+	// The archive's update-ca-certificates uses openssl rehash for configured
+	// targets. Prepare it in the tooling image before applying target Debconf.
+	if dm.installationMode == dpkgInstallationModeExternalStatusDirectory {
+		updated = updated.Run(
+			buildkit.Sh(`if grep -Eq '^ca-certificates([:=]|$)' `+dpkgUpdatePackagesPath+` && ! command -v openssl >/dev/null; then
+				apt-get -o Acquire::Retries=3 install -y --no-install-recommends openssl
+			fi`),
+			llb.WithProxy(utils.GetProxy()),
+			llb.WithCustomName("Preparing certificate tooling for Debian package updates"),
+		).Root()
+	}
+
 	// Rebuild enough of the temporary dpkg administrative database to run
 	// maintainer scripts. Full-status images already provide complete control
 	// paragraphs, so a minimal administrative tree is sufficient and avoids
@@ -1999,7 +2014,8 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 
 	updated = updated.
 		File(llb.Mkfile("/download.sh", 0o555, aptGetDownloadScript)).
-		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript))
+		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript)).
+		File(llb.Mkfile("/update_ca_certificates_shim.sh", 0o555, updateCACertificatesShimScript))
 
 	// Always base the temporary target root on the currently supplied image. In
 	// particular, a second Copa run must use the already-patched dpkg status and
