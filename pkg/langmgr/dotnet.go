@@ -17,9 +17,11 @@ import (
 )
 
 type dotnetManager struct {
-	config         *buildkit.Config
-	workingFolder  string
-	targetOutcomes []unversioned.TargetOutcome
+	config            *buildkit.Config
+	workingFolder     string
+	targetOutcomes    []unversioned.TargetOutcome
+	libraryPatchLevel string
+	excludedByDeps    map[string]map[string]bool
 }
 
 func (dnm *dotnetManager) LastTargetOutcomes() []unversioned.TargetOutcome {
@@ -234,6 +236,9 @@ func (dnm *dotnetManager) InstallUpdates(
 		log.Warn("No .NET update packages were specified to apply.")
 		return imageState, []string{}, nil
 	}
+	dnm.libraryPatchLevel = manifest.LibraryPatchLevel
+	dnm.excludedByDeps = collectExcludedDotnetNamesByDepsPath(dotnetUpdates)
+	warnRegistryReleases(ctx, utils.DotNetPackages, updatesToAttempt)
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
 	// Perform the upgrade.
@@ -321,6 +326,66 @@ else
 	exit 1
 fi`
 
+// ClassifyDotnetPkgPath distinguishes unpatchable SDK manifests from invalid
+// targets, which must not fall back to automatic manifest discovery.
+func ClassifyDotnetPkgPath(pkgPath string) (string, bool, error) {
+	if pkgPath == "" {
+		return "", true, nil
+	}
+	key := "/" + strings.TrimPrefix(pkgPath, "/")
+	if !strings.HasSuffix(key, ".deps.json") || path.Clean(key) != key || strings.ContainsAny(key, "\r\n\x00") {
+		return "", false, fmt.Errorf("unsupported .NET package path %q: expected a .deps.json manifest", pkgPath)
+	}
+	return key, !isDotnetSystemToolPath(key), nil
+}
+
+// collectExcludedDotnetNamesByDepsPath returns, per normalized *.deps.json path
+// (or "" for genuinely pathless rows), the lowercase names of .NET packages
+// whose report rows were all skipped/excluded (FixedVersion == "") and
+// therefore dropped by GetUniqueLatestUpdates. Explicitly addressed ineligible
+// artifacts (single-file/AOT executables or SDK/system tool manifests) are
+// ignored so they never leak into the global "" exclusion bucket. A package
+// that also has a planned row for the same deps.json is not considered excluded.
+func collectExcludedDotnetNamesByDepsPath(rawUpdates unversioned.LangUpdatePackages) map[string]map[string]bool {
+	planned := make(map[string]map[string]bool)
+	skipped := make(map[string]map[string]bool)
+	for i := range rawUpdates {
+		u := &rawUpdates[i]
+		if u.Name == "" {
+			continue
+		}
+		key, eligible, _ := ClassifyDotnetPkgPath(u.PkgPath)
+		if !eligible {
+			continue
+		}
+		lower := strings.ToLower(u.Name)
+		if u.FixedVersion != "" {
+			if planned[key] == nil {
+				planned[key] = make(map[string]bool)
+			}
+			planned[key][lower] = true
+		} else {
+			if skipped[key] == nil {
+				skipped[key] = make(map[string]bool)
+			}
+			skipped[key][lower] = true
+		}
+	}
+	excluded := make(map[string]map[string]bool)
+	for key, names := range skipped {
+		for lower := range names {
+			if planned[key][lower] {
+				continue
+			}
+			if excluded[key] == nil {
+				excluded[key] = make(map[string]bool)
+			}
+			excluded[key][lower] = true
+		}
+	}
+	return excluded
+}
+
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
 	imageState *llb.State,
@@ -340,24 +405,18 @@ func (dnm *dotnetManager) upgradePackages(
 	var depsPaths []string
 	for i := range updates {
 		u := &updates[i]
-		key := u.PkgPath
-		if key != "" {
-			key = "/" + strings.TrimPrefix(key, "/")
-			if !strings.HasSuffix(key, ".deps.json") || path.Clean(key) != key || strings.ContainsAny(key, "\r\n\x00") {
-				err := fmt.Errorf("unsupported .NET package path %q: expected a .deps.json manifest", u.PkgPath)
-				dnm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
-				if !ignoreErrors {
-					return imageState, nil, err
-				}
-				log.Warn(err)
-				continue
+		key, eligible, err := ClassifyDotnetPkgPath(u.PkgPath)
+		if err != nil {
+			dnm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
+			if !ignoreErrors {
+				return imageState, nil, err
 			}
-			if isDotnetSystemToolPath(key) {
-				reason := fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key)
-				log.Debugf("Skipping %s@%s: %s", u.Name, u.FixedVersion, reason)
-				dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
-				continue
-			}
+			log.Warn(err)
+			continue
+		}
+		if !eligible {
+			dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fmt.Sprintf("skipping .NET SDK/system tool manifest %s (not a user application)", key))
+			continue
 		}
 		if _, seen := byDepsPath[key]; !seen {
 			depsPaths = append(depsPaths, key)
@@ -443,6 +502,35 @@ func (dnm *dotnetManager) patchRuntimeImage(
 	frameworkVersion := strings.TrimSpace(string(frameworkVersionBytes))
 	if frameworkVersion == "" {
 		frameworkVersion = "8.0"
+	}
+
+	depsFile, err := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/deps_file_path")
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("reading .NET application path: %w", err)
+	}
+	manifestPath := strings.TrimSpace(string(depsFile))
+	original, err := buildkit.ExtractFileFromState(ctx, dnm.config.Client, imageState, manifestPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("reading %s: %w", manifestPath, err)
+	}
+	installed, err := ParseDotnetDepsInventory(original)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("reading inventory in %s: %w", manifestPath, err)
+	}
+	excluded := map[string]bool{}
+	for _, key := range []string{"", manifestPath} {
+		for name := range dnm.excludedByDeps[key] {
+			excluded[name] = true
+		}
+	}
+	cmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	plan, err := ExpandLockstepFamilies(utils.DotNetPackages, updates, installed, excluded, cmp, dnm.libraryPatchLevel)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("checking lockstep packages in %s: %w", manifestPath, err)
+	}
+	updates = plan.ExpandedUpdates
+	if len(plan.AddedSiblings) > 0 {
+		log.Infof("Aligning .NET dependencies in %s: %v", manifestPath, plan.AddedSiblings)
 	}
 
 	// Use the detected framework version to select the appropriate SDK image
