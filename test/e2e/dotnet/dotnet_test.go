@@ -69,7 +69,7 @@ func TestDotNetSDKImagePatching(t *testing.T) {
 			// 2. Patch the image.
 			t.Log("patching image")
 			tagPatched := img.Tag + "-patched"
-			copaOutput := patchImage(t, ref, tagPatched, scanResultsFile)
+			copaOutput := patchImage(t, ref, tagPatched, scanResultsFile, "major")
 
 			// 3. Scan the patched image.
 			t.Log("scanning patched image")
@@ -172,7 +172,7 @@ func scanAndParse(t *testing.T, image string, outputFile string, cacheDir string
 	return vulns
 }
 
-func patchImage(t *testing.T, image, tag, reportFile string) string {
+func patchImage(t *testing.T, image, tag, reportFile, level string) string {
 	t.Helper()
 
 	args := []string{
@@ -181,7 +181,7 @@ func patchImage(t *testing.T, image, tag, reportFile string) string {
 		"-r=" + reportFile,
 		"-t=" + tag,
 		"--pkg-types=library",
-		"--library-patch-level=major",
+		"--library-patch-level=" + level,
 		"--timeout=10m",
 		"--debug",
 	}
