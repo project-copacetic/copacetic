@@ -243,3 +243,30 @@ func TestPreviewSkipsIneligiblePathsWithoutWarnings(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewSkipsNonNewerGoTargets(t *testing.T) {
+	for _, kind := range []string{utils.GoModules, utils.GoBinary} {
+		for _, tc := range []struct{ fixed, status string }{
+			{"v1.2.2", "skipped"},
+			{"1.2.3", "skipped"},
+			{"v1.2.4", "planned"},
+		} {
+			t.Run(kind+"/"+tc.fixed, func(t *testing.T) {
+				// A scanner plugin can supply a single pin without a patch-level policy.
+				manifest := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{{
+					Name: "example.org/demo", Type: kind, PkgPath: "bin/app",
+					InstalledVersion: "v1.2.3", FixedVersion: tc.fixed, AdvisoryTitle: "behavior change",
+				}}}
+				entry := BuildPatchPlan("", "", manifest, "").Entries[0]
+				require.Equal(t, tc.status, entry.Status)
+				if tc.status == "skipped" {
+					assert.Empty(t, entry.TargetVersion)
+					assert.Empty(t, entry.BehaviorWarnings)
+				} else {
+					assert.Equal(t, tc.fixed, entry.TargetVersion)
+					assert.NotEmpty(t, entry.BehaviorWarnings)
+				}
+			})
+		}
+	}
+}

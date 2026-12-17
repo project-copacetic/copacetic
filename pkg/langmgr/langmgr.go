@@ -100,7 +100,7 @@ func EligibleLibraryTarget(u *unversioned.UpdatePackage) bool {
 		_, eligible, _ := ClassifyDotnetPkgPath(u.PkgPath)
 		return eligible
 	case utils.GoModules, utils.GoBinary:
-		return true
+		return u.Name == goStdlibPackage || !nonNewerGoTarget(u)
 	default:
 		return false
 	}
