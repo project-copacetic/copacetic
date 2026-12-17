@@ -2382,7 +2382,8 @@ func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
 	assert.Equal(t, "v1.2.1", buildBinaryUpdateMap(groups["/bin/b"])["example.org/lib"])
 	before := &provenance.BinaryInfo{GoVersion: "go1.25.1", Dependencies: map[string]string{"example.org/lib": "v1.5.0", "other.org/lib": "v1.2.0"}}
 	after := &provenance.BinaryInfo{GoVersion: "go1.25.4", Dependencies: map[string]string{"example.org/lib": "v1.5.2"}}
-	out, err := verifyBinaryUpdates(groups["/bin/a"], req, before, after)
+	gm := golangManager{}
+	out, err := gm.verifyBinaryUpdates(groups["/bin/a"], req, before, after)
 	require.NoError(t, err)
 	require.Len(t, out, 3)
 	assert.Equal(t, "v1.5.2", out[0].ObservedVersion)
@@ -2395,7 +2396,7 @@ func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
 		{GoVersion: "go1.25.4", Dependencies: before.Dependencies},
 		{GoVersion: "go1.25.4", Dependencies: map[string]string{"example.org/lib": "v1.5.2", "other.org/lib": "v1.1.0"}},
 	} {
-		proofs, err := verifyBinaryUpdates(groups["/bin/a"], req, before, bad)
+		proofs, err := gm.verifyBinaryUpdates(groups["/bin/a"], req, before, bad)
 		require.Error(t, err)
 		assert.Empty(t, proofs)
 	}
@@ -2497,4 +2498,51 @@ func TestGoDependencyOnlySyntheticFallback(t *testing.T) {
 	require.Equal(t, []string{"stdlib"}, failed)
 	require.Len(t, gm.targetOutcomes, 1)
 	require.Equal(t, "example.org/module", gm.targetOutcomes[0].Name)
+}
+
+func TestRebuildRequiresEverySelectedAdvisoryOnObservedBranch(t *testing.T) {
+	info := func(compiler, version string) string {
+		return fmt.Sprintf(`=== BINARY: /bin/app ===
+/target/bin/app: go%s-X:boringcrypto
+ path github.com/example/app
+ mod github.com/example/app (devel)
+ dep example.org/module %s
+ build GOOS=linux
+ build GOARCH=amd64
+ build CGO_ENABLED=1
+ build vcs.revision=0123456789012345678901234567890123456789
+`, compiler, version)
+	}
+	for _, tc := range []struct {
+		version string
+		ok      bool
+	}{{"v1.2.4", true}, {"v1.3.0", false}, {"v1.3.1", true}} {
+		t.Run(tc.version, func(t *testing.T) {
+			gateway := &binaryProofGateway{outputs: []string{info("1.26.10", "v1.2.3"), info("1.26.11", tc.version)}}
+			gm := golangManager{config: &buildkit.Config{Client: gateway}, toolchainPatchLevel: "patch"}
+			row := unversioned.UpdatePackage{Name: "example.org/module", Type: utils.GoBinary, PkgPath: "bin/app", InstalledVersion: "v1.2.3", FixedVersion: "v1.2.4"}
+			first, second := row, row
+			first.AdvisoryFixedVersions = "v1.2.4"
+			second.AdvisoryFixedVersions = "v1.2.4, v1.3.1"
+			ignored := row
+			ignored.FixedVersion = ""
+			ignored.AdvisoryFixedVersions = "v2.0.0"
+			stdlib := unversioned.UpdatePackage{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/app", InstalledVersion: "1.26.10", FixedVersion: "1.26.11"}
+			in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{first, second, ignored, stdlib}}
+			state := llb.Scratch()
+			result, failed, err := gm.InstallUpdates(t.Context(), &state, in, true)
+			require.NoError(t, err)
+			require.Empty(t, gateway.outputs)
+			if !tc.ok {
+				require.Same(t, &state, result)
+				require.ElementsMatch(t, []string{row.Name, stdlib.Name}, failed)
+				require.Empty(t, gm.targetOutcomes)
+				return
+			}
+			require.Empty(t, failed)
+			require.Len(t, gm.targetOutcomes, 2)
+			require.Equal(t, "1.26.11", gm.targetOutcomes[1].ObservedVersion)
+			require.Equal(t, tc.version, gm.targetOutcomes[0].ObservedVersion)
+		})
+	}
 }

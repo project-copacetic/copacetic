@@ -210,6 +210,17 @@ touch "$OUTPUT"
 	return binaries, nil
 }
 
+// SplitGoVersion separates the release from experiment metadata in the
+// version header. Explicit build settings are parsed afterward and take precedence.
+func SplitGoVersion(version string) (release, experiments string) {
+	for _, sep := range []string{"-X:", " X:"} {
+		if v, x, ok := strings.Cut(version, sep); ok && x != "" {
+			return v, x
+		}
+	}
+	return version, ""
+}
+
 // parseGoVersionOutput parses the output of `go version -m` for multiple binaries.
 func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 	var binaries []*BinaryInfo
@@ -267,7 +278,11 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 		if strings.Contains(line, ": go1.") || strings.Contains(line, ": go2.") {
 			parts := strings.SplitN(line, ": ", 2)
 			if len(parts) == 2 {
-				current.GoVersion = parts[1]
+				release, experiments := SplitGoVersion(parts[1])
+				current.GoVersion = release
+				if experiments != "" {
+					current.BuildSettings["GOEXPERIMENT"] = experiments
+				}
 			}
 			continue
 		}

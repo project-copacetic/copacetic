@@ -11,6 +11,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/provenance"
+	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -36,6 +37,8 @@ const (
 	toolingGoTemplate   = "docker.io/library/golang:%s"
 )
 
+type goBinaryTarget struct{ name, path string }
+
 type golangManager struct {
 	config              *buildkit.Config
 	workingFolder       string
@@ -44,6 +47,7 @@ type golangManager struct {
 	imageRef            string
 	targetOutcomes      []unversioned.TargetOutcome
 	reportedGoVersions  map[string]string
+	binaryFixes         map[goBinaryTarget][]string
 }
 
 // Binary updates need positive, path-specific evidence. Source modules still
@@ -657,6 +661,7 @@ func (gm *golangManager) InstallUpdates(
 
 	gm.targetOutcomes = nil
 	gm.reportedGoVersions = collectGoBinaryVersions(manifest.LangUpdates)
+	gm.binaryFixes = make(map[goBinaryTarget][]string)
 	var goUpdates unversioned.LangUpdatePackages
 	for _, u := range manifest.LangUpdates {
 		if (u.Type != utils.GoModules && u.Type != utils.GoBinary) || u.FixedVersion == "" {
@@ -681,6 +686,12 @@ func (gm *golangManager) InstallUpdates(
 			}
 			errPkgsReported = append(errPkgsReported, u.Name)
 			continue
+		}
+		// Installation deduplicates by name and path. Keep each selected
+		// advisory separate: different release lines can have different fixes.
+		if u.Type == utils.GoBinary && u.AdvisoryFixedVersions != "" {
+			k := goBinaryTarget{u.Name, u.PkgPath}
+			gm.binaryFixes[k] = append(gm.binaryFixes[k], u.AdvisoryFixedVersions)
 		}
 		goUpdates = append(goUpdates, u)
 	}
@@ -1015,12 +1026,17 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 		}
 
 		log.Infof("  Synthetic binary: %s (module: %s)", path, modulePath)
+		release, experiments := provenance.SplitGoVersion(goVersion)
+		settings := map[string]string{"CGO_ENABLED": "0"}
+		if experiments != "" {
+			settings["GOEXPERIMENT"] = experiments
+		}
 		binaries = append(binaries, &provenance.BinaryInfo{
 			Path:          path,
-			GoVersion:     goVersion, // from stdlib InstalledVersion or empty
+			GoVersion:     release, // from stdlib InstalledVersion or empty
 			ModulePath:    modulePath,
 			Dependencies:  make(map[string]string),
-			BuildSettings: map[string]string{"CGO_ENABLED": "0"},
+			BuildSettings: settings,
 			VCS:           make(map[string]string),
 			FileMode:      "0755",
 			FileOwner:     "0:0",
@@ -1169,14 +1185,14 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 	if err := verifyGoBuildParity(binaryInfo, observed, gm.toolchainPatchLevel); err != nil {
 		return nil, nil, err
 	}
-	outcomes, err := verifyBinaryUpdates(group, requirements, binaryInfo, observed)
+	outcomes, err := gm.verifyBinaryUpdates(group, requirements, binaryInfo, observed)
 	if err != nil {
 		return nil, nil, err
 	}
 	return &newState, outcomes, nil
 }
 
-func verifyBinaryUpdates(group unversioned.LangUpdatePackages, requirements map[string]string, before, after *provenance.BinaryInfo) ([]unversioned.TargetOutcome, error) {
+func (gm *golangManager) verifyBinaryUpdates(group unversioned.LangUpdatePackages, requirements map[string]string, before, after *provenance.BinaryInfo) ([]unversioned.TargetOutcome, error) {
 	if before.ModulePath != "" && before.Main != "" && before.ModulePath != after.ModulePath {
 		return nil, fmt.Errorf("changed main package from %s to %s", before.ModulePath, after.ModulePath)
 	}
@@ -1204,6 +1220,11 @@ func verifyBinaryUpdates(group unversioned.LangUpdatePackages, requirements map[
 		}
 		if !isValidGoVersion(o.ObservedVersion) || isLessThanGoVersion(o.ObservedVersion, u.FixedVersion) {
 			return nil, fmt.Errorf("could not verify %s >= %s in rebuilt binary (observed %q)", u.Name, u.FixedVersion, o.ObservedVersion)
+		}
+		for _, fixes := range gm.binaryFixes[goBinaryTarget{u.Name, u.PkgPath}] {
+			if !report.AdvisorySatisfiedByVersion(fixes, o.ObservedVersion) {
+				return nil, fmt.Errorf("rebuilt %s version %s does not satisfy advisory fixes %s", u.Name, o.ObservedVersion, fixes)
+			}
 		}
 		o.Status = unversioned.TargetStatusVerified
 		outcomes = append(outcomes, o)
