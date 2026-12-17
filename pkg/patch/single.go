@@ -477,11 +477,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 	if updates != nil {
-		var errored []string
+		var osErrored, langErrored []string
 		if patchResult != nil {
-			errored = patchResult.ErroredPackages
+			osErrored, langErrored = patchResult.OSErroredPackages, patchResult.LangErroredPackages
 		}
-		result.Summary = updates.CombinedSummaryAfterPatch(errored)
+		result.Summary = updates.CombinedSummaryAfterPatch(osErrored, langErrored)
 	}
 	return result, nil
 }

@@ -509,13 +509,13 @@ func getErrorInfo(err error) tui.ErrorInfo {
 			Message: errStr,
 			Hint:    "Check that BuildKit is running (docker buildx create --use) and accessible",
 		}
-	case containsIgnoreCase(errStr, "not found") || containsIgnoreCase(errStr, "404"):
+	case containsIgnoreCase(errStr, "not found") || containsHTTPStatus(errStr, "404"):
 		return tui.ErrorInfo{
 			Title:   "Resource Not Found",
 			Message: errStr,
 			Hint:    "Check that the image name is correct and accessible",
 		}
-	case containsIgnoreCase(errStr, "unauthorized") || containsIgnoreCase(errStr, "401"):
+	case containsIgnoreCase(errStr, "unauthorized") || containsHTTPStatus(errStr, "401"):
 		return tui.ErrorInfo{
 			Title:   "Authentication Failed",
 			Message: errStr,
@@ -534,6 +534,27 @@ func getErrorInfo(err error) tui.ErrorInfo {
 			Hint:    "",
 		}
 	}
+}
+
+// containsHTTPStatus reports whether s mentions the HTTP status code as its own
+// token. A plain substring match would also hit digests and other hex strings
+// (for example "sha256:...a401b..."), which are common in registry errors.
+func containsHTTPStatus(s, code string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], code)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(code)
+		if (start == 0 || !isWordByte(s[start-1])) && (end == len(s) || !isWordByte(s[end])) {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // containsIgnoreCase checks if s contains substr (case-insensitive).

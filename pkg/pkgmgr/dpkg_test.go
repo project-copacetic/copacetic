@@ -3219,9 +3219,20 @@ func TestValidateDebianPackageVersions(t *testing.T) {
 			updates: unversioned.UpdatePackages{
 				{Name: "not-installed", FixedVersion: "1.0.0"},
 			},
-			cmp:          dpkgComparer,
-			resultsBytes: validDPKGManifest,
-			ignoreErrors: false,
+			cmp:             dpkgComparer,
+			resultsBytes:    validDPKGManifest,
+			ignoreErrors:    false,
+			expectedErrPkgs: []string{"not-installed"},
+		},
+		{
+			name: "package not installed with ignore errors",
+			updates: unversioned.UpdatePackages{
+				{Name: "not-installed", FixedVersion: "1.0.0"},
+			},
+			cmp:             dpkgComparer,
+			resultsBytes:    validDPKGManifest,
+			ignoreErrors:    true,
+			expectedErrPkgs: []string{"not-installed"},
 		},
 		{
 			name: "invalid version",

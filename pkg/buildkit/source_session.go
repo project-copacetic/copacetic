@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 
@@ -97,6 +98,56 @@ func ResolveImageSourceWithClient(ctx context.Context, c gwclient.Client, image 
 		}
 	}
 	return source, nil
+}
+
+// ErrImageRootUnavailable reports a gateway that cannot expose an image's
+// manifest or index.
+var ErrImageRootUnavailable = errors.New("BuildKit cannot read the image manifest")
+
+// ReadImageRootWithClient reads the manifest or index a digest-pinned image
+// names. It returns the index, or nil when the image is a single manifest.
+// The image is first resolved for platform as a build would read it, so a
+// source policy that would read another digest is refused.
+func ReadImageRootWithClient(ctx context.Context, c gwclient.Client, image string, platform *specs.Platform) (*specs.Index, error) {
+	named, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return nil, err
+	}
+	pinned, ok := named.(reference.Digested)
+	if !ok {
+		return nil, fmt.Errorf("image %s is not pinned to a digest", image)
+	}
+	r := &gatewayImageResolver{ImageMetaResolver: sourceresolver.NewImageMetaResolver(c), client: c}
+	opt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: llb.ResolveModePreferLocal.String()}}
+	_, resolved, _, err := r.ResolveImageConfig(ctx, image, opt)
+	if err != nil {
+		return nil, err
+	}
+	if resolved != pinned.Digest() {
+		return nil, fmt.Errorf("BuildKit source does not match immutable reference")
+	}
+	data, err := r.sourceBlob(ctx, image)
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, ErrImageRootUnavailable
+	}
+	var index specs.Index
+	if err := json.Unmarshal(data, &index); err != nil || index.SchemaVersion != 2 {
+		return nil, fmt.Errorf("invalid image manifest for %s", image)
+	}
+	mediaType := v1types.MediaType(index.MediaType)
+	if index.Manifests == nil {
+		if index.MediaType != "" && !mediaType.IsImage() {
+			return nil, fmt.Errorf("image %s is neither an index nor an image manifest", image)
+		}
+		return nil, nil
+	}
+	if index.MediaType != "" && !mediaType.IsIndex() {
+		return nil, fmt.Errorf("image index %s has an invalid media type", image)
+	}
+	return &index, nil
 }
 
 func sourceFromSessionBlob(image string, root digest.Digest, data, config []byte) (*ImageSource, error) {
