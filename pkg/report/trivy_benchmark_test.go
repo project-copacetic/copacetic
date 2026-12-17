@@ -52,7 +52,7 @@ func BenchmarkDefaultParseScanReportOSOnlyLargeReport(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		manifest, err := defaultParseScanReport(path, utils.PkgTypeOS, majorPatchLevel)
+		manifest, err := defaultParseScanReport(path, utils.PkgTypeOS, majorPatchLevel, "")
 		if err != nil {
 			b.Fatal(err)
 		}

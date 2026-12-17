@@ -497,7 +497,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 	}
 	if updates == nil {
 		var err error
-		updates, err = report.TryParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+		updates, err = report.TryParseScanReportWithToolchain(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.ToolchainPatchLevel)
 		if err != nil {
 			return nil, err
 		}

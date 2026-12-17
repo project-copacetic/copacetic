@@ -74,10 +74,26 @@ func NewPatchCmd() *cobra.Command {
 copa patch -i example.com/acme/app:1.0 --input-oci-layout ./input-layout --oci-dir ./patched-layout (OCI Layout Input)
 copa patch --config copa-bulk-config.yaml --push (Bulk Image Patching)
 copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/stakater/charts --chart-registry oci://ghcr.io/myorg/charts --push (Single Chart Patching)`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			// Validate library patch level
 			if err := validateLibraryPatchLevel(ua.libraryPatchLevel, ua.pkgTypes); err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("toolchain-patch-level") {
+				// Cobra treats a space-separated optional value as a positional.
+				if len(args) == 1 && ua.toolchainPatchLevel == utils.PatchTypePatch {
+					ua.toolchainPatchLevel = args[0]
+				} else if len(args) > 0 {
+					return cobra.NoArgs(cmd, args)
+				}
+				switch ua.toolchainPatchLevel {
+				case utils.PatchTypePatch, utils.PatchTypeMinor, utils.PatchTypeMajor:
+				default:
+					return fmt.Errorf("invalid toolchain patch level %q", ua.toolchainPatchLevel)
+				}
+				if !strings.Contains(ua.pkgTypes, utils.PkgTypeLibrary) {
+					return errors.New("--toolchain-patch-level can only be used when 'library' is included in --pkg-types")
+				}
 			}
 			// Leave the level empty when the flag isn't set, so plugin reports keep their own fixed versions.
 			if !cmd.Flags().Changed("library-patch-level") {
