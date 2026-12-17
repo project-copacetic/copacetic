@@ -3,6 +3,7 @@ package patch
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/distribution/reference"
@@ -17,6 +18,7 @@ import (
 
 // countingLocalSource stands in for one operation's shared local archive.
 type countingLocalSource struct {
+	mu          sync.Mutex
 	image       string
 	root        digest.Digest
 	annotations map[digest.Digest]map[string]string
@@ -26,6 +28,8 @@ type countingLocalSource struct {
 }
 
 func (s *countingLocalSource) ManifestAnnotations(_ context.Context, image string, selected digest.Digest) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.lookups = append(s.lookups, "annotations "+image)
 	return s.annotations[selected], nil
 }

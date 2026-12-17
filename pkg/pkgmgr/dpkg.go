@@ -34,6 +34,9 @@ var aptGetDownloadScript []byte
 //go:embed scripts/select_dpkg_updates.sh
 var selectDPKGUpdatesScript []byte
 
+//go:embed scripts/rebuild_dpkg.sh
+var rebuildDPKGScript string
+
 //go:embed scripts/probe_dpkg.sh
 var probeDPKGScript []byte
 
@@ -197,7 +200,11 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	// resolving an apt tooling image so native images never depend on target
 	// binaries or on the availability of a matching apt container.
 	currentState := dm.currentImageState()
-	hasNativeManifest, err := stateFileExists(ctx, dm.config.Client, &currentState, chiselManifestPath)
+	ref, err := dpkgStateReference(ctx, dm.config.Client, &currentState)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving Debian metadata: %w", err)
+	}
+	hasNativeManifest, err := stateFileExists(ctx, ref, chiselManifestPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("probing for native Chisel manifest %s: %w", chiselManifestPath, err)
 	}
@@ -212,14 +219,17 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 		return nil, nil, fmt.Errorf("unable to get image platform %w", err)
 	}
 
-	// Probe with manager-detected OS metadata so no-report Ubuntu images use
-	// Ubuntu tooling rather than the Debian fallback.
-	toolImageName := getAPTImageName(dm.osType, dm.osVersion, true)
-	if _, err := tryImage(ctx, toolImageName, dm.config.Client, imagePlatform); err != nil {
-		toolImageName = getAPTImageName(dm.osType, dm.osVersion, false)
-	}
-	if err := dm.probeDPKGStatus(ctx, toolImageName, imagePlatform); err != nil {
+	var toolImageName string
+	if ok, err := dm.probeTargetTools(ctx, ref, imagePlatform); err != nil {
 		return nil, nil, err
+	} else if !ok {
+		toolImageName = getAPTImageName(dm.osType, dm.osVersion, true)
+		if _, err := tryImage(ctx, toolImageName, dm.config.Client, imagePlatform); err != nil {
+			toolImageName = getAPTImageName(dm.osType, dm.osVersion, false)
+		}
+		if err := dm.probeDPKGStatus(ctx, toolImageName, imagePlatform); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	log.Infof("Detected Debian installation mode: %s", dm.installationMode)
@@ -284,28 +294,30 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	return updatedImageState, errPkgs, nil
 }
 
-// stateFileExists solves the state and probes path with StatFile only. Keeping
-// this separate from manifest extraction prevents an existence check from
-// reading an arbitrarily large, untrusted manifest into the client process.
-func stateFileExists(ctx context.Context, client gwclient.Client, state *llb.State, path string) (bool, error) {
+func dpkgStateReference(ctx context.Context, client gwclient.Client, state *llb.State) (gwclient.Reference, error) {
 	definition, err := state.Marshal(ctx)
 	if err != nil {
-		return false, fmt.Errorf("marshaling state: %w", err)
+		return nil, fmt.Errorf("marshaling state: %w", err)
 	}
 	result, err := client.Solve(ctx, gwclient.SolveRequest{
 		Evaluate:   true,
 		Definition: definition.ToPB(),
 	})
 	if err != nil {
-		return false, fmt.Errorf("solving state: %w", err)
+		return nil, fmt.Errorf("solving state: %w", err)
 	}
 	reference, err := result.SingleRef()
 	if err != nil {
-		return false, fmt.Errorf("resolving state reference: %w", err)
+		return nil, fmt.Errorf("resolving state reference: %w", err)
 	}
 	if reference == nil {
-		return false, fmt.Errorf("resolving state reference: BuildKit returned no reference")
+		return nil, fmt.Errorf("resolving state reference: BuildKit returned no reference")
 	}
+	return reference, nil
+}
+
+// Check for Chisel without reading an arbitrarily large manifest into the client.
+func stateFileExists(ctx context.Context, reference gwclient.Reference, path string) (bool, error) {
 	stat, err := reference.StatFile(ctx, gwclient.StatRequest{Path: path})
 	if err != nil {
 		if isStateFileNotFound(err, path) {
@@ -431,6 +443,43 @@ func parseDPKGProbeResult(b []byte) (dpkgProbeResult, error) {
 		hasAdministrativeState: hasAdministrativeState,
 		missingTools:           strings.Fields(missingTools),
 	}, nil
+}
+
+// Most Debian and Ubuntu images have a complete dpkg database and native
+// tools in the standard locations. Reuse the Chisel check's immutable reference
+// rather than downloading a tooling image. Leave ambiguous paths, alternate
+// layouts and minimal images to the root-confined BusyBox probe.
+func (dm *dpkgManager) probeTargetTools(ctx context.Context, ref gwclient.Reference, platform *ocispecs.Platform) (bool, error) {
+	for _, tool := range requiredDPKGTools {
+		dir := "/usr/bin/"
+		if tool == "sh" || tool == "grep" {
+			dir = "/bin/"
+		}
+		stat, err := ref.StatFile(ctx, gwclient.StatRequest{Path: dir + tool})
+		if err != nil || stat == nil || !fs.FileMode(stat.Mode).IsRegular() || stat.Mode&0o111 == 0 {
+			return false, ctx.Err()
+		}
+	}
+	stat, err := ref.StatFile(ctx, gwclient.StatRequest{Path: dpkgStatusPath})
+	if err != nil || stat == nil || !fs.FileMode(stat.Mode).IsRegular() {
+		return false, ctx.Err()
+	}
+	contents, err := buildkit.ReadFileWithLimit(ctx, ref, dpkgStatusPath, maxDPKGStatusBytes)
+	if err != nil {
+		return false, fmt.Errorf("reading %s: %w", dpkgStatusPath, err)
+	}
+	status, err := parseDPKGStatus(contents)
+	if err != nil {
+		return false, fmt.Errorf("parsing %s: %w", dpkgStatusPath, err)
+	}
+	arch, err := debianArchitectureForPlatform(platform)
+	if err != nil {
+		return false, fmt.Errorf("resolving target Debian architecture: %w", err)
+	}
+	dm.installationMode = dpkgInstallationModeTargetTools
+	dm.targetDPKGArchitecture = arch
+	dm.packageInfo, dm.heldPackages = status.packages, status.heldPackages
+	return true, nil
 }
 
 // Probe the target without invoking its shell or any of its binaries. A
@@ -1726,20 +1775,15 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	// detect held packages and log them
-	checkHeldCmd := `sh -c "apt-mark showhold | tee /held.txt"`
-	heldState := aptGetUpdated.Run(
-		llb.Shlex(checkHeldCmd),
-		llb.WithCustomName("Checking held packages"),
-	).Root()
-
-	// read that file from the solve output
-	heldBytes, err := buildkit.ExtractFileFromState(ctx, dm.config.Client, &heldState, "/held.txt")
-	if err == nil && len(heldBytes) > 0 {
-		lines := strings.Split(strings.TrimSpace(string(heldBytes)), "\n")
-		if len(lines) > 0 && lines[0] != "" {
-			log.Warnf("apt-held packages found, not patched by Copa: %v", lines)
+	// The probe already read dpkg's selections. Do not solve a separate
+	// apt-mark step just to display the same holds.
+	if len(dm.heldPackages) > 0 {
+		held := make([]string, 0, len(dm.heldPackages))
+		for name := range dm.heldPackages {
+			held = append(held, name)
 		}
+		sort.Strings(held)
+		log.Warnf("apt-held packages found, not patched by Copa: %v", held)
 	}
 
 	// Install all requested update packages without specifying the version. This works around:
@@ -1940,8 +1984,8 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 	// Rebuild enough of the temporary dpkg administrative database to run
 	// maintainer scripts. Full-status images already provide complete control
 	// paragraphs, so a minimal administrative tree is sufficient and avoids
-	// reinstalling every package into the tooling image. Preserve the established
-	// status.d reconstruction path unchanged.
+	// reinstalling every package into the tooling image. Batch the
+	// status.d reinstalls to avoid resolving dependencies once per package.
 	var dpkgdb llb.State
 	if dm.installationMode == dpkgInstallationModeExternalFullStatus {
 		dpkgdb = llb.Scratch().
@@ -1951,34 +1995,12 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 			File(llb.Mkfile(dpkgStatusPath, 0o644, dm.tempStatusFile)).
 			File(llb.Mkfile(filepath.Join(dpkgLibPath, "available"), 0o644, nil))
 	} else {
-		dpkgdb = updated.Run(
-			llb.Args([]string{
-				bashName, `-xec`, `
-                            rm -rf /var/lib/dpkg/info
-                            mkdir -p /var/lib/dpkg/info
-
-                            apt-get -o Acquire::Retries=3 update
-
-                            while IFS='|' read -r pkg_name installed_version selection extra || [ -n "${pkg_name}${installed_version}${selection}${extra}" ]; do
-                                if [ -z "$pkg_name" ] || [ -z "$installed_version" ] || [ -z "$selection" ] || [ -n "$extra" ]; then
-                                    echo "invalid installed package record" >&2
-                                    exit 1
-                                fi
-                                case "$selection" in
-                                    hold) continue ;;
-                                    install) ;;
-                                    *) echo "invalid package selection: $selection" >&2; exit 1 ;;
-                                esac
-                                apt-get -o Acquire::Retries=3 install --reinstall -y -- "$pkg_name"
-                            done < /copa-dpkg-installed-packages
-
-                            apt --fix-broken install -y
-                            dpkg --configure -a
-                            apt-get check
-                        `,
-			}),
-			llb.WithCustomName("Setting up package database in tooling container"),
-		).Root().File(llb.Mkfile(dpkgStatusPath, 0o644, dm.tempStatusFile))
+		dpkgdb = updated.
+			File(llb.Rm(dpkgLibPath+"/info", llb.WithAllowNotFound(true)).Mkdir(dpkgLibPath+"/info", 0o755, llb.WithParents(true))).
+			Run(
+				llb.Args([]string{bashName, "-xec", rebuildDPKGScript, "rebuild-dpkg", dpkgInstalledPackagesPath}),
+				llb.WithCustomName("Setting up package database in tooling container"),
+			).Root().File(llb.Mkfile(dpkgStatusPath, 0o644, dm.tempStatusFile))
 	}
 
 	updateAll := falseConst

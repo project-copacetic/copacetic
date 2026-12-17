@@ -3094,6 +3094,30 @@ func copyBlobs(ctx context.Context, srcBlobsDir, dstBlobsDir string, blobsSet ma
 	})
 }
 
+// Keep the source file visible to io.Copy so Go can use kernel-assisted
+// file-to-file copies. Bound each transfer to keep cancellation responsive.
+type blobFileSource struct {
+	*os.File
+	ctx context.Context
+}
+
+func (src *blobFileSource) WriteTo(dst io.Writer) (int64, error) {
+	var written int64
+	for {
+		if err := src.ctx.Err(); err != nil {
+			return written, err
+		}
+		n, err := io.CopyN(dst, src.File, 8<<20)
+		written += n
+		if err == io.EOF {
+			return written, src.ctx.Err()
+		}
+		if err != nil {
+			return written, err
+		}
+	}
+}
+
 // copyBlobFile copies one blob file, stopping on cancellation.
 func copyBlobFile(ctx context.Context, srcPath, dstPath string) error {
 	srcFile, err := os.Open(srcPath)
@@ -3101,7 +3125,7 @@ func copyBlobFile(ctx context.Context, srcPath, dstPath string) error {
 		return fmt.Errorf("failed to open source blob %s: %w", srcPath, err)
 	}
 	defer srcFile.Close()
-	if err := replaceFile(dstPath, &contextReader{ctx: ctx, reader: srcFile}, 0o666); err != nil {
+	if err := replaceFile(dstPath, &blobFileSource{ctx: ctx, File: srcFile}, 0o666); err != nil {
 		return fmt.Errorf("failed to copy blob %s: %w", srcPath, err)
 	}
 	return nil
@@ -3381,7 +3405,10 @@ func copyBlobsToOutput(ctx context.Context, outputDir, tempDir string, blobsSet 
 
 		// Look for blobs directories
 		if info.IsDir() && info.Name() == "blobs" {
-			return copyBlobs(ctx, path, outputBlobsDir, blobsSet)
+			if err := copyBlobs(ctx, path, outputBlobsDir, blobsSet); err != nil {
+				return err
+			}
+			return filepath.SkipDir
 		}
 
 		return nil

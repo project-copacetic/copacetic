@@ -91,7 +91,7 @@ download_external_full_status_closure() {
 
 : > "$RESULT_MANIFEST"
 
-apt-get -o Acquire::Retries=3 update
+# Use the same freshly updated indexes that selected these candidates.
 mkdir -p "$DOWNLOAD_DIR/partial"
 if [ "$DPKG_INSTALLATION_MODE" = "external-full-status" ]; then
     if [ ! -s "$RESOLVER_STATUS_FILE" ]; then

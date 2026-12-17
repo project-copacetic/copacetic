@@ -802,6 +802,20 @@ func Test_installUpdates_RPM(t *testing.T) {
 				assert.NoError(t, err)
 				assert.NotNil(t, updatedState)
 				assert.Equal(t, tt.expectedResult, resultBytes)
+				if tt.updates != nil {
+					def, err := updatedState.Marshal(t.Context())
+					require.NoError(t, err)
+					found := false
+					for _, raw := range def.Def {
+						var op pb.Op
+						require.NoError(t, op.Unmarshal(raw))
+						if strings.Contains(strings.Join(op.GetExec().GetMeta().GetArgs(), " "), "upgrade --refresh") {
+							found = true
+							assert.True(t, def.Metadata[digest.FromBytes(raw)].IgnoreCache)
+						}
+					}
+					assert.True(t, found)
+				}
 			}
 
 			mockClient.AssertExpectations(t)
@@ -1380,6 +1394,8 @@ func TestRPMUpdateAllUpgradesOnTopOfCheck(t *testing.T) {
 			}
 			require.NotEmpty(t, checkDigest, "check step not found in the patch graph")
 			require.NotEmpty(t, upgradeDigest, "upgrade step not found in the patch graph")
+			assert.True(t, def.Metadata[digest.Digest(checkDigest)].IgnoreCache, "repository check must run on every patch")
+			assert.True(t, def.Metadata[digest.Digest(upgradeDigest)].IgnoreCache, "upgrade must run on every patch")
 
 			upgradeInputs := ops[upgradeDigest].GetInputs()
 			require.NotEmpty(t, upgradeInputs)

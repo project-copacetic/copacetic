@@ -620,7 +620,10 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		customName = fmt.Sprintf("Installing security updates for %d packages", len(updates))
 	}
 
+	// --refresh only takes effect when BuildKit actually runs the transaction.
+	// Never reuse an old upgrade just because the requested names are unchanged.
 	installed := imageStateCurrent.Run(
+		llb.IgnoreCache,
 		llb.Shlex(installCmd),
 		llb.WithProxy(utils.GetProxy()),
 		llb.WithCustomName(customName),
@@ -686,6 +689,7 @@ func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdat
 
 	checkUpdate := fmt.Sprintf(checkUpdateTemplate, toolPath)
 	stateWithCheck := imageStateCurrent.Run(
+		llb.IgnoreCache,
 		llb.Shlex(checkUpdate),
 		llb.WithCustomName("Checking for available updates")).Root()
 
@@ -743,6 +747,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	// In the case of update all packages, only update packages that are not latest version. Store these packages in packages.txt.
 	if updates == nil {
 		busyboxCopied = busyboxCopied.Run(
+			llb.IgnoreCache,
 			llb.AddEnv("PACKAGES_PRESENT", string(jsonPackageData)),
 			llb.Args([]string{
 				bashName, `-c`, `
@@ -889,6 +894,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	}
 
 	downloaded := busyboxCopied.Run(
+		llb.IgnoreCache,
 		llb.AddEnv("OS_VERSION", rm.osVersion),
 		llb.AddEnv("IGNORE_ERRORS", errorValidation),
 		buildkit.Sh(downloadCmd),
@@ -1010,6 +1016,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
 
 	run := toolingBase.Run(
+		llb.IgnoreCache,
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
 		llb.AddEnv("COPA_MANIFEST_FILE", filepath.Join(chrootDir, manifestFile)),
@@ -1171,6 +1178,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	}
 
 	run := toolingBase.Run(
+		llb.IgnoreCache,
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_REPOS_DIR", reposDir),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),

@@ -78,3 +78,18 @@ func TestExportHelpersObserveCancellation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "{}", string(data))
 }
+
+func TestCopyBlobFilePreservesContentAndDestinationOnCancellation(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	data := bytes.Repeat([]byte("blob"), (2<<20)+1)
+	require.NoError(t, os.WriteFile(src, data, 0o600))
+	require.NoError(t, copyBlobFile(t.Context(), src, dst))
+	require.NoError(t, os.WriteFile(src, []byte("new"), 0o600))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, copyBlobFile(ctx, src, dst), context.Canceled)
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got))
+}
