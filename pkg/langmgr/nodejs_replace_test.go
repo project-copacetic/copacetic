@@ -575,6 +575,27 @@ func TestNpmCheckJS(t *testing.T) {
 		}
 	})
 
+	t.Run("linked native directories are not traversed or silently removed", func(t *testing.T) {
+		tr := newTree(t)
+		dir := filepath.Join(tr.root, "app/node_modules/a")
+		cache := filepath.Join(tr.root, "app/node_modules/native-cache")
+		require.NoError(t, os.Mkdir(cache, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(cache, "addon.node"), []byte("fixture"), 0o600))
+		require.NoError(t, os.Symlink("../native-cache", filepath.Join(dir, "build")))
+		_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+		require.Error(t, err)
+		require.Contains(t, out, "cannot verify native bindings through directory symlink")
+	})
+
+	t.Run("nested dependencies own their directory symlinks", func(t *testing.T) {
+		tr := newTree(t)
+		tr.pkg("app/node_modules/a/node_modules/child", `{"name":"child","version":"1.0.0"}`)
+		require.NoError(t, os.Symlink(".", filepath.Join(tr.root, "app/node_modules/a/node_modules/child/build")))
+		got, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+		require.NoError(t, err, out)
+		require.Equal(t, "accept", got["node_modules/a"])
+	})
+
 	t.Run("malformed staged package.json is an error", func(t *testing.T) {
 		tr := newTree(t)
 		_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `not json`))
