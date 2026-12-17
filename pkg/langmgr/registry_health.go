@@ -53,7 +53,7 @@ func releaseEndpoint(kind, name, version string) string {
 	case utils.NodePackages:
 		return "https://registry.npmjs.org/" + url.PathEscape(name) + "/" + url.PathEscape(version)
 	case utils.DotNetPackages:
-		return "https://api.nuget.org/v3/registration5-gz-semver2/" + url.PathEscape(strings.ToLower(name)) + "/" + url.PathEscape(strings.ToLower(version)) + ".json"
+		return "https://api.nuget.org/v3/registration5-gz-semver2/" + url.PathEscape(strings.ToLower(name)) + "/" + url.PathEscape(nugetVersionKey(version)) + ".json"
 	default:
 		return ""
 	}

@@ -25,3 +25,15 @@ func TestReleaseWarning(t *testing.T) {
 		require.Equal(t, want, got)
 	}
 }
+
+func TestNuGetReleaseEndpointUsesNormalizedVersion(t *testing.T) {
+	const base = "https://api.nuget.org/v3/registration5-gz-semver2/newtonsoft.json/"
+	for _, tc := range []struct{ pin, leaf string }{
+		{"13.0.1.0", "13.0.1"},
+		{"013.00.01+Build.5", "13.0.1"},
+		{"13.0.1.0-RC.2+Build.5", "13.0.1-rc.2"},
+		{"13.0.1.2", "13.0.1.2"},
+	} {
+		require.Equal(t, base+tc.leaf+".json", releaseEndpoint(utils.DotNetPackages, "Newtonsoft.Json", tc.pin), tc.pin)
+	}
+}

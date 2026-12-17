@@ -1172,7 +1172,9 @@ fi`
 	if err != nil {
 		return PythonTargetABI{}
 	}
-	return ParseTargetABIOutput(string(data))
+	abi := ParseTargetABIOutput(string(data))
+	abi.Arch = wheelArchitecture(pm.config.Platform, abi.Arch)
+	return abi
 }
 
 // Parse WHEEL headers in the tooling interpreter. Group by directory rather

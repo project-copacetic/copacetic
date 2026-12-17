@@ -172,3 +172,32 @@ func TestPythonToolingImageState_BindsTargetPlatform(t *testing.T) {
 	}
 	assert.True(t, foundArm64, "tooling LLB ops must target configured arm64 platform")
 }
+
+func TestToolingWheelsUseTargetArchitecture(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		platform                        *ispec.Platform
+		probe, compatible, incompatible string
+	}{
+		{"32-bit x86 on a 64-bit kernel", &ispec.Platform{OS: "linux", Architecture: "386"}, "glibc 2.31 x86_64", "manylinux_2_17_i686", "manylinux_2_17_x86_64"},
+		{"32-bit ARM on a 64-bit kernel", &ispec.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, "musl 1.2 aarch64", "musllinux_1_2_armv7l", "musllinux_1_2_aarch64"},
+		{"ARM v6 is not v7", &ispec.Platform{OS: "linux", Architecture: "arm", Variant: "v6"}, "glibc 2.31 armv7l", "manylinux_2_17_armv6l", "manylinux_2_17_armv7l"},
+		{"ARM64 with no uname", &ispec.Platform{OS: "linux", Architecture: "arm64"}, "glibc 2.31", "manylinux2014_aarch64", "manylinux2014_x86_64"},
+		{"no target platform", nil, "glibc 2.31 x86_64", "manylinux2014_x86_64", "manylinux2014_i686"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string][]byte{"/copa-target-abi": []byte(tc.probe)}
+			gateway := &fakeGatewayClient{ref: &fakeGatewayReference{reads: new(int), files: files}}
+			pm := pythonManager{config: &buildkit.Config{Client: gateway, Platform: tc.platform}}
+			state := llb.Scratch()
+			validate := func(tag string) error {
+				files["/copa-staged-wheel-tags.json"] = []byte(`{"demo.dist-info":["cp311-cp311-` + tag + `"]}`)
+				return pm.validateToolingStagedWheels(t.Context(), &state, &state)
+			}
+			require.NoError(t, validate(tc.compatible))
+			require.ErrorContains(t, validate(tc.incompatible), "arch ")
+			delete(files, "/copa-target-abi")
+			require.ErrorContains(t, validate(tc.compatible), "unknown target libc")
+		})
+	}
+}
