@@ -112,8 +112,7 @@ RUN mkdir -p /app/node_modules/minimist/node_modules/pinned-child \
 		checkOut, checkErr := exec.Command("docker", "run", "--rm", patchedTag, "node", "-e", checkScript).CombinedOutput()
 		require.NoError(t, checkErr, "container check failed:\n%s", string(checkOut))
 		got := strings.TrimSpace(string(checkOut))
-		assert.True(t, strings.HasPrefix(got, "1.2.") && !strings.HasPrefix(got, "1.2.5|") && strings.HasSuffix(got, "|0.1.0"),
-			"expected minimist upgraded beyond 1.2.5 within 1.2.x and preserved nested pinned-child 0.1.0, got %q", got)
+		assert.Equal(t, "1.2.6|0.1.0", got, "must retain the requested pin and the nested child")
 	})
 
 	// Case 2: Vendored subpath (next/dist/compiled/cookie) is rejected by strict root-path guard.
@@ -139,7 +138,8 @@ RUN mkdir -p /app/node_modules/minimist/node_modules/pinned-child \
 		repPath := filepath.Join(dir, "vendored-report.json")
 		require.NoError(t, os.WriteFile(repPath, []byte(report), 0o600))
 
-		out, err := runCopaPatch(baseTag, patchedTag, repPath, "--library-patch-level=minor")
+		// A pre-1.0 minor jump needs major opt-in to reach the path guard.
+		out, err := runCopaPatch(baseTag, patchedTag, repPath, "--library-patch-level=major")
 		skipIfNoLocalImageAccess(t, out, err)
 		require.Error(t, err, "expected vendored subpath to be rejected:\n%s", out)
 		assert.Contains(t, out, "invalid npm target")
