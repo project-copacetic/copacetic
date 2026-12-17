@@ -247,3 +247,38 @@ func TestLockstepNuGetVersionIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestDotnetLockstepReadback(t *testing.T) {
+	const jwt = "System.IdentityModel.Tokens.Jwt"
+	const tokens = "Microsoft.IdentityModel.Tokens"
+	rows := unversioned.LangUpdatePackages{{Type: utils.DotNetPackages, Name: jwt, InstalledVersion: "7.1.0", FixedVersion: "7.1.1"}}
+	for _, tc := range []struct {
+		name, installedSibling, jwtVersion, tokensVersion, level string
+		ok                                                       bool
+	}{
+		{"aligned higher patch", "7.1.0", "7.1.2", "7.1.2.0", "patch", true},
+		{"split after restore", "7.1.0", "7.1.1", "7.1.2", "patch", false},
+		{"aligned but above cap", "7.1.0", "7.2.0", "7.2.0", "patch", false},
+		{"aligned within minor policy", "7.1.0", "7.2.0", "7.2.0", "minor", true},
+		{"previously aligned sibling left behind", "7.1.1", "7.1.2", "", "patch", false},
+		{"sibling already aligned", "7.1.1", "7.1.1", "", "patch", true},
+		{"plugin implicit sibling cap", "7.1.0", "7.2.0", "7.2.0", "", false},
+		{"sibling restored on another major", "7.1.0", "7.1.1", "8.0.0", "major", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installed := map[string]string{jwt: "7.1.0", tokens: tc.installedSibling}
+			plan, err := ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}, tc.level)
+			require.NoError(t, err)
+			observed := map[string]string{"system.identitymodel.tokens.jwt": tc.jwtVersion}
+			if tc.tokensVersion != "" {
+				observed["microsoft.identitymodel.tokens"] = tc.tokensVersion
+			}
+			err = validateResolvedDotnetVersions(plan, installed, observed, tc.level)
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

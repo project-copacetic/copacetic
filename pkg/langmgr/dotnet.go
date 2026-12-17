@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Masterminds/semver"
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -749,7 +751,7 @@ rm -f /tmp/framework_version
 		}
 		resolvedVersions = parseDotnetResolvedVersions(resolvedBytes)
 	}
-	if err := validateResolvedDotnetVersions(updates, resolvedVersions); err != nil {
+	if err := validateResolvedDotnetVersions(plan, installed, resolvedVersions, dnm.libraryPatchLevel); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -757,15 +759,51 @@ rm -f /tmp/framework_version
 }
 
 // Require positive evidence for every update before promoting the batch.
-func validateResolvedDotnetVersions(updates unversioned.LangUpdatePackages, observed map[string]string) error {
-	for _, u := range updates {
+func validateResolvedDotnetVersions(plan *LockstepPlanResult, installed, observed map[string]string, patchLevel string) error {
+	original := make(map[string]string, len(installed))
+	for name, v := range installed {
+		original[strings.ToLower(name)] = nugetVersionKey(v)
+	}
+	resolved := slices.Clone(plan.ExpandedUpdates)
+	for i := range resolved {
+		u := &resolved[i]
 		if u.FixedVersion == "" {
 			continue
 		}
-		v := observed[strings.ToLower(u.Name)]
-		if validateDotnetVersion(v) != nil || isLessThanDotnetVersion(v, u.FixedVersion) || v == u.InstalledVersion {
+		name := strings.ToLower(u.Name)
+		v := observed[name]
+		got := nugetVersionKey(v)
+		old := original[name]
+		if old == "" {
+			old = nugetVersionKey(u.InstalledVersion)
+		}
+		if validateDotnetVersion(v) != nil || isLessThanDotnetVersion(got, nugetVersionKey(u.FixedVersion)) || got == old || (old != "" && isLessThanDotnetVersion(got, old)) {
 			return fmt.Errorf("cannot verify .NET package %s: observed %q, need at least %s", u.Name, v, u.FixedVersion)
 		}
+		// A plugin may supply a pin without a policy, but automatically added
+		// siblings are still constrained by the default patch level.
+		level := patchLevel
+		if level == "" && slices.Contains(plan.AddedSiblings, u.Name) {
+			level = utils.PatchTypePatch
+		}
+		if level != "" && (old == "" || report.SelectOptimalVersionForAdvisories(old, []string{got}, level) == "") {
+			return fmt.Errorf("resolved .NET package %s: %s -> %s violates library patch level %s", u.Name, old, got, level)
+		}
+		for j := range curatedLockstepFamilies {
+			if curatedLockstepFamilies[j].matches(utils.DotNetPackages, u.Name) && versionMajorLine(got) != versionMajorLine(u.FixedVersion) {
+				return fmt.Errorf("resolved .NET package %s moved off planned lockstep line %s to %s", u.Name, u.FixedVersion, v)
+			}
+		}
+		u.FixedVersion = got
+	}
+	// NuGet may resolve above the requested minimum. Recheck the actual
+	// versions, including siblings that needed no change at planning time.
+	check, err := ExpandLockstepFamilies(utils.DotNetPackages, resolved, installed, nil, VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}, patchLevel)
+	if err != nil {
+		return fmt.Errorf("checking resolved .NET lockstep versions: %w", err)
+	}
+	if len(check.AddedSiblings) > 0 {
+		return fmt.Errorf("resolved .NET versions leave unaligned siblings: %v", check.AddedSiblings)
 	}
 	return nil
 }
