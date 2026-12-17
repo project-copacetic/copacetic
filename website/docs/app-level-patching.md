@@ -490,7 +490,7 @@ go version -m /path/to/binary | grep vcs
 
 6. **Build reproducibility**: Rebuilt binaries may differ from originals due to timestamps, Go version differences, or non-deterministic build steps.
 
-7. **Multi-binary images**: If an image contains multiple Go binaries and some lack VCS metadata, Copa will rebuild the ones it can and skip the rest. The skipped binaries remain unchanged in the patched image.
+7. **Multi-binary images**: Copa can keep a successful rebuild even when another executable cannot be rebuilt. Two paths can point to the same file through a symlink. In that case, Copa rechecks the earlier path and discards the later rebuild if it would invalidate a verified fix. OpenVEX uses the versions verified in the accepted image.
 
 ##### Example with Binary Rebuild
 
