@@ -28,7 +28,7 @@ func TestGoBinaryMixedRollback(t *testing.T) {
 RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -buildvcs=false -tags=netgo github.com/itchyny/gojq/cmd/gojq@v0.12.16
 FROM golang:1
 COPY --from=build /out/gojq /opt/gojq
-RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && cp /opt/gojq /app/rollback
+RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && ln -s /opt /linked && cp /opt/gojq /app/rollback
 `
 	repo := fmt.Sprintf("registry.invalid/copa-e2e/go-proof-%d", time.Now().UnixNano())
 	base, patched := repo+":base", repo+":patched"
@@ -42,14 +42,16 @@ RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && cp /opt/gojq /app/rollback
 	// second executable. Return the latter's checksum for a byte-for-byte check.
 	const inspect = `set -eu
  test "$(readlink /app/accepted)" = /opt/gojq
- for exe in /app/accepted /app/rollback; do
+ test "$(readlink /linked)" = /opt
+ for exe in /app/accepted /linked/gojq /app/rollback; do
    test "$("$exe" -n -r '0 | strftime("%Y-%m-%d")')" = 1970-01-01
    go version -m "$exe" > /tmp/buildinfo
    grep -Fq -- '-tags=netgo' /tmp/buildinfo
    version=$(awk '$1 == "dep" && $2 == "github.com/itchyny/timefmt-go" {print $3}' /tmp/buildinfo)
-   expected=v0.1.6
-   if [ "$exe" = /app/accepted ]; then expected="$1"; fi
-   test "$version" = "$expected" || { cat /tmp/buildinfo >&2; exit 1; }
+   sys=$(awk '$1 == "dep" && $2 == "golang.org/x/sys" {print $3}' /tmp/buildinfo)
+   expected="$1"
+   if [ "$exe" = /app/rollback ]; then expected="v0.1.6 v0.20.0"; fi
+   test "$version $sys" = "$expected" || { cat /tmp/buildinfo >&2; exit 1; }
  done
  sha256sum /app/rollback`
 	check := func(image, version string) string {
@@ -59,26 +61,34 @@ RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && cp /opt/gojq /app/rollback
 		require.NoError(t, err, "checking %s:\n%s", image, result)
 		return strings.TrimSpace(string(result))
 	}
-	original := check(base, "v0.1.6")
-	// The second target also requests a module gojq does not import. The build
-	// succeeds but readback must reject the whole candidate, including timefmt.
+	original := check(base, "v0.1.6 v0.20.0")
+	// The rollback copy requests a module gojq does not import. The directory
+	// alias targets the accepted executable with an x/sys version that satisfies
+	// its own advisory but not the first path's synthetic v0.22.x constraint.
 	const report = `{"apiVersion":"v1alpha2","metadata":{"config":{"arch":%q}},"langupdates":[
  {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"app/accepted","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ACCEPTED"},
+ {"type":"gobinary","name":"golang.org/x/sys","pkgPath":"app/accepted","installedVersion":"v0.20.0","fixedVersion":"v0.21.0, v0.22.1","vulnerabilityID":"TEST-SYS"},
+ {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"linked/gojq","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ALIAS"},
+ {"type":"gobinary","name":"golang.org/x/sys","pkgPath":"linked/gojq","installedVersion":"v0.20.0","fixedVersion":"v0.22.0","vulnerabilityID":"TEST-ALIAS-SYS"},
  {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"app/rollback","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ROLLBACK"},
  {"type":"gobinary","name":"github.com/stretchr/testify","pkgPath":"app/rollback","installedVersion":"v1.8.3","fixedVersion":"v1.8.4","vulnerabilityID":"TEST-ABSENT"}
  ]}`
 	dir := t.TempDir()
 	reportFile, vexFile := filepath.Join(dir, "report.json"), filepath.Join(dir, "vex.json")
 	require.NoError(t, os.WriteFile(reportFile, []byte(fmt.Sprintf(report, runtime.GOARCH)), 0o600))
-	log, err := tryPatchImage(t, base, "patched", reportFile, "patch", "--scanner=native", "--go-vcs-url="+source, "--ignore-errors", "--output="+vexFile, "--format=openvex")
+	log, err := tryPatchImage(t, base, "patched", reportFile, "major", "--scanner=native", "--go-vcs-url="+source, "--ignore-errors", "--output="+vexFile, "--format=openvex")
 	require.NoError(t, err, log)
 	require.Contains(t, log, "could not verify github.com/stretchr/testify", log)
-	require.Equal(t, original, check(patched, "v0.1.7"))
+	require.Contains(t, log, "verifying /app/accepted: rebuilt golang.org/x/sys version v0.22.0 does not satisfy advisory fixes", log)
+	require.Equal(t, original, check(patched, "v0.1.7 v0.21.0"))
 	data, err := os.ReadFile(vexFile)
 	require.NoError(t, err, log)
 	var doc vex.VEX
 	require.NoError(t, json.Unmarshal(data, &doc))
-	require.Len(t, doc.Statements, 1)
-	require.Equal(t, "TEST-ACCEPTED", doc.Statements[0].Vulnerability.ID)
-	require.Equal(t, vex.StatusFixed, doc.Statements[0].Status)
+	var fixed []string
+	for _, statement := range doc.Statements {
+		require.Equal(t, vex.StatusFixed, statement.Status)
+		fixed = append(fixed, statement.Vulnerability.ID)
+	}
+	require.ElementsMatch(t, []string{"TEST-ACCEPTED", "TEST-SYS"}, fixed)
 }
