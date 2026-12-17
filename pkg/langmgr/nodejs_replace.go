@@ -437,11 +437,18 @@ function main(planFile, decisionsFile, semverPath, noFallback) {
       var oldPath = p.join(dir, entry.name), next = p.join(stage, entry.name);
       if (entry.isDirectory()) { checkBindings(oldPath, next); return; }
       // Do not walk a link into a cycle or a different package's tree.
-      var target = entry.isSymbolicLink() ? fs.statSync(oldPath) : entry;
+      var native = /\.node$/.test(entry.name), target = entry;
+      if (entry.isSymbolicLink()) {
+        try { target = fs.statSync(oldPath); }
+        catch (err) {
+          if (!native && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
+          throw err;
+        }
+      }
       if (target.isDirectory()) {
         throw new Error('cannot verify native bindings through directory symlink: ' + oldPath);
       }
-      if (/\.node$/.test(entry.name) && target.isFile() &&
+      if (native && target.isFile() &&
           (!fs.existsSync(next) || !fs.lstatSync(next).isFile())) {
         throw new Error('installed native addon would be removed: ' + oldPath);
       }
