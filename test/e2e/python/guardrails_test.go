@@ -1,11 +1,13 @@
 package python
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,4 +119,46 @@ RUN mkdir -p /opt/nopip/lib/python3.11/site-packages/cryptography-43.0.0.dist-in
 		require.Error(t, err, "expected wheel libc guard to reject manylinux wheel on Alpine musl:\n%s", out)
 		assert.Contains(t, out, "incompatible with target libc (musl")
 	})
+}
+
+// A venv without pip forces staging in a separate tooling image. On amd64 CI
+// both the installer and the exported native extension must run under ARM64.
+func TestPythonNativeWheelCopyARM64(t *testing.T) {
+	if buildkitAddr != "" && !strings.HasPrefix(buildkitAddr, "docker://") {
+		t.Skip("fixture requires the Docker daemon's local image store")
+	}
+	const dockerfile = `FROM python:3.11-slim
+RUN python -m venv --without-pip /opt/venv && \
+    python -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+    --target /opt/venv/lib/python3.11/site-packages orjson==3.10.15
+`
+	repo := fmt.Sprintf("registry.invalid/copa-e2e/native-wheel-%d", time.Now().UnixNano())
+	base, patched := repo+":base", repo+":patched"
+	t.Cleanup(func() { _ = exec.Command("docker", "rmi", "-f", patched, base).Run() })
+	build := exec.Command("docker", "build", "--platform=linux/arm64", "--provenance=false", "-t", base, "-")
+	build.Stdin = strings.NewReader(dockerfile)
+	out, err := build.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	check := func(image, version string) {
+		t.Helper()
+		const probe = `import orjson, orjson.orjson, platform
+assert platform.machine() == "aarch64"
+assert orjson.orjson.__file__.endswith(".so")
+assert orjson.loads(orjson.dumps([42])) == [42]
+print(orjson.__version__)`
+		cmd := exec.Command("docker", "run", "--platform=linux/arm64", "--pull=never", "--rm", "--network=none", image, "/opt/venv/bin/python", "-I", "-c", probe)
+		result, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(result))
+		require.Equal(t, version, strings.TrimSpace(string(result)))
+	}
+	check(base, "3.10.15")
+	const report = `{"SchemaVersion":2,"Metadata":{"ImageConfig":{"architecture":"arm64","os":"linux"}},
+ "Results":[{"Target":"Python","Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[{
+ "VulnerabilityID":"TEST-ORJSON","PkgName":"orjson","InstalledVersion":"3.10.15","FixedVersion":"3.10.16",
+ "PkgPath":"opt/venv/lib/python3.11/site-packages/orjson-3.10.15.dist-info/METADATA"}]}]}`
+	path := filepath.Join(t.TempDir(), "scan.json")
+	require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	patchImage(t, base, "patched", path, "--library-patch-level=patch")
+	check(patched, "3.10.16")
 }
