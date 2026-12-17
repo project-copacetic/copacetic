@@ -43,8 +43,8 @@ rewrite() {
                 esac
                 text=${text#"${text%%[![:space:]]*}"}
             done ;;
-        # Other URI schemes still belong to the list, even though we leave them intact.
-        rpm:"$key"://*) [ "$list" = true ] && [ "$text" != "$line" ] || return 0 ;;
+        # A list entry may start with a literal URI or an unexpanded RPM variable.
+        rpm:"$key"://*|rpm:'$'*) [ "$list" = true ] && [ "$text" != "$line" ] || return 0 ;;
         rpm:*=*|pacman:*=*)
             list=false
             case "$key" in Server|CacheServer) ;; *[A-Z]*) key=$(lower "$key") ;; esac

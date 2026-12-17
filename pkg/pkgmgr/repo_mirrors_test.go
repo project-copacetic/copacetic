@@ -100,6 +100,22 @@ proxy=https://packages.microsoft.com
 		"mirrors.example=http://mirror:9000",
 	}, map[string]mirrorFixture{
 		"etc/yum.repos.d/azurelinux.repo": {original, strings.Replace(original, "https://packages.microsoft.com", "https://proxy.example/azl", 1)},
+		"etc/yum.repos.d/variables.repo": {
+			`[vendor]
+baseurl=https://other.example/os
+    $vendor_mirror
+    ${fallback}/$basearch?release=$releasever,https://mirrors.example/second
+    https://mirrors.example/last
+gpgkey=https://mirrors.example/key
+`,
+			`[vendor]
+baseurl=https://other.example/os
+    $vendor_mirror
+    ${fallback}/$basearch?release=$releasever,http://mirror:9000/second
+    http://mirror:9000/last
+gpgkey=https://mirrors.example/key
+`,
+		},
 		"etc/yum.repos.d/redhat.repo": {
 			`[rhel]
 baseurl = https://cdn.redhat.com/content/dist/$releasever/$basearch/os,https://mirrors.example/fallback
