@@ -2609,3 +2609,19 @@ func TestGoLibraryPolicyDoesNotLimitCompiler(t *testing.T) {
 	require.Len(t, proofs, 1)
 	require.Equal(t, "1.26.3", proofs[0].ObservedVersion)
 }
+
+func TestGoBinaryReadbackChecksObservedBaseline(t *testing.T) {
+	gm := golangManager{libraryPatchLevel: utils.PatchTypePatch}
+	const name = "example.org/lib"
+	rows := unversioned.LangUpdatePackages{{Name: name, Type: utils.GoBinary, PkgPath: "bin/app", InstalledVersion: "v1.3.0", FixedVersion: "v1.3.1"}}
+	requirements := map[string]string{name: "v1.3.1"}
+	before := &provenance.BinaryInfo{Dependencies: map[string]string{name: "v1.2.3"}}
+	after := &provenance.BinaryInfo{Dependencies: requirements}
+	proofs, err := gm.verifyBinaryUpdates(rows, requirements, before, after)
+	require.ErrorContains(t, err, "v1.2.3 -> v1.3.1 violates library patch level patch")
+	require.Empty(t, proofs)
+	before.Dependencies = nil
+	proofs, err = gm.verifyBinaryUpdates(rows, requirements, before, after)
+	require.NoError(t, err)
+	require.Len(t, proofs, 1)
+}
