@@ -15,6 +15,8 @@ import (
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	"github.com/distribution/reference"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
 	"github.com/project-copacetic/copacetic/integration/common"
 	"github.com/project-copacetic/copacetic/pkg/imageloader"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -106,8 +108,15 @@ func TestPatchBuiltOpenSSL(t *testing.T) {
 	scanner.Scan(t, patchedImage, false, common.DockerDINDAddress.Env()...)
 	after, afterConfig := inspectOpenSSLFixture(t, loader, patchedImage)
 	require.Equal(t, before, after, "package status record names must be preserved")
-	// Copa records the patch origin and its re-patch locator; the remaining
-	// image configuration must stay identical to the recipe's output.
+	// Derive the expected chain ID from the input scan, before the patch layer.
+	require.NotEmpty(t, report.Metadata.DiffIDs)
+	diffIDs := make([]digest.Digest, len(report.Metadata.DiffIDs))
+	for i, raw := range report.Metadata.DiffIDs {
+		diffID, err := digest.Parse(raw)
+		require.NoError(t, err)
+		diffIDs[i] = diffID
+	}
+
 	if beforeConfig.Labels == nil {
 		beforeConfig.Labels = map[string]string{}
 	}
@@ -116,6 +125,7 @@ func TestPatchBuiltOpenSSL(t *testing.T) {
 	beforeConfig.Labels[types.AnnotationPatchOriginKind] = types.PatchOriginImage
 	beforeConfig.Labels[types.AnnotationPatchOriginName] = ref.String()
 	beforeConfig.Labels[types.AnnotationPatchOriginDigest] = sourceDigest.String()
+	beforeConfig.Labels[types.LabelPatchOriginalChainID] = identity.ChainID(diffIDs).String()
 	require.Equal(t, beforeConfig, afterConfig, "runtime image config must be preserved")
 	if reportFile {
 		common.ValidateVEXJSON(t, dir)
