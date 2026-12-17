@@ -8,7 +8,7 @@ type PatchSummary struct {
 }
 
 type UpdateManifest struct {
-	LibraryPatchLevel string             `json:"-"` // Local policy for installed siblings absent from the report.
+	LibraryPatchLevel string             `json:"-"` // Effective local policy for library selection and readback.
 	Metadata          Metadata           `json:"metadata"`
 	OSUpdates         UpdatePackages     `json:"osupdates"`
 	LangUpdates       LangUpdatePackages `json:"langupdates"`

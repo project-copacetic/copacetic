@@ -52,6 +52,26 @@ func (d *Detector) DetectGoBinaries(
 	targetState *llb.State,
 	platform *specs.Platform,
 ) ([]*BinaryInfo, error) {
+	return d.detectGoBinaries(ctx, gwClient, targetState, platform, "")
+}
+
+// DetectGoBinary reads only the reported executable, including paths outside
+// the usual search directories. Reading the result forces the candidate solve.
+func (d *Detector) DetectGoBinary(ctx context.Context, gwClient client.Client, target *llb.State, platform *specs.Platform, binaryPath string) (*BinaryInfo, error) {
+	if err := validateBinaryPath(binaryPath); err != nil {
+		return nil, err
+	}
+	binaries, err := d.detectGoBinaries(ctx, gwClient, target, platform, binaryPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(binaries) != 1 || binaries[0].Path != binaryPath {
+		return nil, fmt.Errorf("missing Go build information at %s", binaryPath)
+	}
+	return binaries[0], nil
+}
+
+func (d *Detector) detectGoBinaries(ctx context.Context, gwClient client.Client, targetState *llb.State, platform *specs.Platform, binaryPath string) ([]*BinaryInfo, error) {
 	if gwClient == nil {
 		return nil, fmt.Errorf("gateway client is nil")
 	}
@@ -105,6 +125,11 @@ fi
 ENDHELPER
 chmod +x "$HELPER"
 
+if [ -n "$1" ]; then
+    "$HELPER" "/target$1" "$OUTPUT" "$GO_BIN"
+    exit $?
+fi
+
 # Check root directory first (common for distroless single-binary containers).
 # Shell glob expansion handles filenames with spaces correctly.
 for f in /target/*; do
@@ -126,10 +151,17 @@ done
 touch "$OUTPUT"
 `, outputFile)
 
-	// Run the detection script with target image mounted at /target
+	// Resolve the source inside the image, not in the tooling container where
+	// an absolute symlink would point outside /target. Keep the reported alias.
+	inspect := *targetState
+	if binaryPath != "" {
+		inspect = llb.Scratch().File(llb.Copy(*targetState, binaryPath, binaryPath, &llb.CopyInfo{
+			FollowSymlinks: true, CreateDestPath: true,
+		}))
+	}
 	execState := tooling.Run(
-		llb.Shlex("sh -c '"+strings.ReplaceAll(script, "'", "'\"'\"'")+"'"),
-		llb.AddMount("/target", *targetState, llb.Readonly),
+		llb.Args([]string{"sh", "-c", script, "copa-detect", binaryPath}),
+		llb.AddMount("/target", inspect, llb.Readonly),
 	).Root()
 
 	// Solve to get the result
@@ -178,14 +210,28 @@ touch "$OUTPUT"
 	return binaries, nil
 }
 
+// SplitGoVersion separates the release from experiment metadata in the
+// version header. Explicit build settings are parsed afterward and take precedence.
+func SplitGoVersion(version string) (release, experiments string) {
+	for _, sep := range []string{"-X:", " X:"} {
+		if v, x, ok := strings.Cut(version, sep); ok && x != "" {
+			return v, x
+		}
+	}
+	return version, ""
+}
+
 // parseGoVersionOutput parses the output of `go version -m` for multiple binaries.
 func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 	var binaries []*BinaryInfo
 	var current *BinaryInfo
+	var lastDep string
 
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := scanner.Text()
+		previousDep := lastDep
+		lastDep = ""
 
 		// New binary section
 		if strings.HasPrefix(line, "=== BINARY: ") {
@@ -232,7 +278,11 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 		if strings.Contains(line, ": go1.") || strings.Contains(line, ": go2.") {
 			parts := strings.SplitN(line, ": ", 2)
 			if len(parts) == 2 {
-				current.GoVersion = parts[1]
+				release, experiments := SplitGoVersion(parts[1])
+				current.GoVersion = release
+				if experiments != "" {
+					current.BuildSettings["GOEXPERIMENT"] = experiments
+				}
 			}
 			continue
 		}
@@ -260,7 +310,16 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 			}
 		case "dep":
 			if len(fields) >= 3 {
-				current.Dependencies[fields[1]] = fields[2]
+				lastDep = fields[1]
+				current.Dependencies[lastDep] = fields[2]
+			}
+		case "=>":
+			// A requirement is not proof of its effective version when replaced.
+			if previousDep != "" {
+				delete(current.Dependencies, previousDep)
+				if len(fields) >= 3 && fields[1] == previousDep {
+					current.Dependencies[previousDep] = fields[2]
+				}
 			}
 		case "build":
 			// Build settings come as key=value pairs
@@ -286,6 +345,10 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 				}
 			}
 		}
+	}
+
+	if scanner.Err() != nil {
+		return nil
 	}
 
 	// Don't forget the last binary
@@ -339,12 +402,34 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 		buildInfo.CGOEnabled = cgo == "1"
 	}
 
-	// Extract GOOS/GOARCH
+	// Extract GOOS/GOARCH and architecture-applicable micro-level / experiment env vars.
 	if goos, ok := bi.BuildSettings["GOOS"]; ok {
 		buildInfo.BuildArgs["GOOS"] = goos
 	}
-	if goarch, ok := bi.BuildSettings["GOARCH"]; ok {
+	goarch := bi.BuildSettings["GOARCH"]
+	if goarch != "" {
 		buildInfo.BuildArgs["GOARCH"] = goarch
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GO386"]); v != "" && (goarch == "" || goarch == "386") {
+		buildInfo.BuildArgs["GO386"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOAMD64"]); v != "" && (goarch == "" || goarch == "amd64") {
+		buildInfo.BuildArgs["GOAMD64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOARM"]); v != "" && (goarch == "" || goarch == "arm") {
+		buildInfo.BuildArgs["GOARM"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOARM64"]); v != "" && (goarch == "" || goarch == "arm64") {
+		buildInfo.BuildArgs["GOARM64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOPPC64"]); v != "" && (goarch == "ppc64le" || goarch == "ppc64") {
+		buildInfo.BuildArgs["GOPPC64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GORISCV64"]); v != "" && goarch == "riscv64" {
+		buildInfo.BuildArgs["GORISCV64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOEXPERIMENT"]); v != "" {
+		buildInfo.BuildArgs["GOEXPERIMENT"] = v
 	}
 
 	// Extract ldflags if present.
@@ -353,6 +438,19 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	// go rejects the flag with "parameter may not start with quote character".
 	if ldflags, ok := bi.BuildSettings["-ldflags"]; ok {
 		buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-ldflags="+stripOuterQuotes(ldflags))
+	}
+	// Preserve -tags if the original binary was built with build tags (e.g. netgo).
+	if tags, ok := bi.BuildSettings["-tags"]; ok {
+		if cleaned := strings.TrimSpace(stripOuterQuotes(tags)); cleaned != "" {
+			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-tags="+cleaned)
+		}
+	}
+	// Preserve supported executable build modes (e.g. -buildmode=pie); omit
+	// default "exe" and do not replay unsupported non-executable modes.
+	if buildMode, ok := bi.BuildSettings["-buildmode"]; ok {
+		if cleaned := strings.TrimSpace(stripOuterQuotes(buildMode)); cleaned == "pie" {
+			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-buildmode="+cleaned)
+		}
 	}
 	// Preserve -trimpath if the original binary was built with it
 	if trimpath, ok := bi.BuildSettings["-trimpath"]; ok && trimpath == "true" {

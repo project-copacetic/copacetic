@@ -16,7 +16,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
-type TrivyParser struct{}
+type TrivyParser struct{ toolchainPatchLevel string }
 
 var (
 	nodeVersionRe = regexp.MustCompile(`ENV NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)`)
@@ -776,6 +776,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 			// Determine patch level to use, with special handling for certain packages.
 			// Use info.Name (the actual package name) not the composite key.
 			patchLevelToUse := libraryPatchLevel
+			if info.Name == "stdlib" && info.Type == utils.GoBinary && t.toolchainPatchLevel != "" {
+				patchLevelToUse = t.toolchainPatchLevel
+			}
 			if specialPatchLevel, exists := specialPackagePatchLevels[info.Name]; exists {
 				patchLevelToUse = specialPatchLevel
 			}

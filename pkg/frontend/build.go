@@ -299,7 +299,7 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 			Info("About to parse vulnerability report")
 
 		var err error
-		um, err = report.TryParseScanReport(reportPath, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+		um, err = report.TryParseScanReportWithToolchain(reportPath, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.ToolchainPatchLevel)
 		if err != nil {
 			return llb.State{}, errors.Wrapf(err, "failed to parse vulnerability report from path: %s", reportPath)
 		}
