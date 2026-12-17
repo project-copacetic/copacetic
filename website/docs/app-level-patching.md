@@ -6,7 +6,7 @@ title: App-Level Patching
 App-level patching is an experimental feature that requires setting the `COPA_EXPERIMENTAL=1` environment variable to enable. This feature is under active development, and future releases may introduce breaking changes. Feedback is welcome!
 :::
 
-Copa supports patching application-level dependencies, such as Python packages, Node.js packages, and Go modules, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
+Copa supports patching application-level dependencies, such as Python packages, Node.js packages, Go modules/binaries, and .NET NuGet packages, in addition to operating system packages. This feature allows you to update vulnerable libraries and packages in various programming language ecosystems.
 
 :::caution Private registry limitation
 App-level patching currently expects public source and package registries. Docker/BuildKit registry authentication can authenticate image pulls and pushes, but Copa does not yet pass credentials to git source clones or package-manager downloads for private Go, npm, PyPI, or NuGet sources.
@@ -18,7 +18,8 @@ App-level patching works by scanning and updating application dependencies found
 
 - Python packages (`pip` is the supported package manager)
 - Node.js packages (`npm` is the supported package manager, for both user applications and globally-installed packages)
-- Go modules (`go.mod` files are supported; vendor directories are also supported)
+- Go modules and binaries (`go.mod` files, vendor directories, and Go binary rebuilds are supported)
+- .NET packages (runtime DLL and `*.deps.json` patching)
 
 Please note that app-level patching requires scanner results that identify vulnerabilities in application libraries.
 
@@ -92,7 +93,7 @@ For pre-1.0 packages, changing the minor version (for example, `0.37.4` → `0.5
 - **Allows**: Any version update
 - **Preference**: Maximize advisory coverage, then prefer the smallest version change.
 - **Example**: If both `2.6.1` and `2.7.0` fix the same advisories, Copa chooses `2.6.1`.
-- **Use case**: Aggressive updates, all fixes applied regardless of compatibility risk
+- **Use case**: Maximize advisory coverage when you can test broader compatibility changes
 
 :::warning
 Please note that `copa` does not guarantee compatibility with all versions. The patch level only controls the maximum version bump allowed. Always test your application after patching.
@@ -153,7 +154,7 @@ Copa installs the selected versions without automatically upgrading their depend
 
 #### Python Version Compatibility
 
-Copa does not check whether the updated Python packages are compatible with the Python version in the image. For example, if you update a package that requires Python 3.12 to a version that is not compatible with Python 3.11, you may encounter runtime or dependency resolution errors.
+Copa compares installed package inventories before and after an update. It rejects unexpected additions, removals, version changes and downgrades. When it stages wheels in a separate tooling image, Copa checks their platform tags against the target architecture and libc. If it cannot establish native compatibility, it rejects the batch. Pure-Python wheels do not require a libc match. These checks do not prove that a package will import or behave correctly at runtime.
 
 #### Testing and Validation
 
@@ -225,11 +226,7 @@ The patching process is designed for standard `npm`-based projects. Images built
 
 ##### Node.js Native Modules
 
-Copa uses the `--ignore-scripts` flag when installing Node.js packages to avoid issues with native module compilation (node-gyp). This means:
-
-- Packages with native dependencies may not build their native components.
-- Most security patches work without native rebuilds.
-- In rare cases, functionality relying on native modules might be affected.
+Copa does not run package installation scripts to rebuild native bindings. It rejects a replacement if it would remove an existing package-owned `.node` file, including a symlink to a binding. A matching filename does not guarantee ABI compatibility. Test native modules in the patched image.
 
 ###### Node.js Testing and Validation
 
@@ -264,7 +261,7 @@ copa patch \
 
 ##### Compiled Binary Limitations
 
-**Critical Limitation**: Copa updates `go.mod` and `go.sum` files but **does not automatically rebuild compiled Go binaries**. This is the most important limitation to understand:
+**Source module reports**: A `gomod` finding updates source metadata only. To patch an executable, include a `gobinary` finding with its path (see [Go binary rebuilding](#experimental-go-binary-rebuilding)). For module-only reports:
 
 - **What Copa Does**: Updates `go.mod` and `go.sum` with fixed dependency versions
 - **What Copa Doesn't Do**: Rebuild compiled binaries to include the fixed dependencies
@@ -385,7 +382,7 @@ By default, Copa only updates third-party Go module dependencies. The `--toolcha
 
 When specified without a value, `--toolchain-patch-level` defaults to `patch`, meaning Copa will upgrade the Go compiler to the latest patch release within the same minor version (e.g., Go 1.23.0 -> 1.23.10). You can also specify `minor` or `major` for broader upgrades.
 
-When enabled, Copa compares each binary's embedded Go version against the fixed version reported by the vulnerability scanner. Only binaries whose Go version is older than the fix version are rebuilt with the newer compiler.
+The toolchain policy is independent of `--library-patch-level`. For example, a `stdlib` fix requiring Go 1.24.1 on Go 1.23.0 is skipped at `patch` even if `--library-patch-level minor` is set. Use `--toolchain-patch-level=minor` to allow that fix without widening the library policy. With an explicit toolchain level, Copa checks the compiler version in the rebuilt executable and rejects an out-of-policy build.
 
 ```bash
 # Fix both dependency and stdlib vulnerabilities (defaults to patch level)
@@ -400,20 +397,20 @@ copa patch \
     -i $IMAGE \
     -r scan.json \
     --pkg-types library \
-    --toolchain-patch-level minor
+    --toolchain-patch-level=minor
 ```
 
 ##### How Binary Rebuilding Works
 
 Copa analyzes Go binaries in the image and rebuilds them using embedded build metadata:
 
-1. **Binary detection**: Runs `go version -m` on each binary in the image to extract embedded build metadata (module path, dependency versions, build flags, VCS info)
+1. **Binary detection**: Runs `go version -m` on each reported executable to extract embedded build metadata (module path, dependency versions, build flags, VCS info)
 2. **Source derivation**: Derives the source repository URL from the module path (e.g., `github.com/example/repo`), with built-in mappings for vanity imports (`k8s.io`, `golang.org/x`, `cloud.google.com/go`, `go.uber.org`, `go.etcd.io`, `go.opentelemetry.io`, `google.golang.org/grpc`, `google.golang.org/protobuf`)
 3. **Source resolution**: Resolves the git ref to clone using a 4-step fallback chain (see [Source Resolution Chain](#source-resolution-chain) below)
 4. **Build reconstruction**: Reconstructs build flags from the embedded build settings (`-ldflags`, `-tags`, `CGO_ENABLED`, etc.)
-5. **Dependency update**: Applies `go get module@version` for each vulnerable dependency, runs `go mod tidy`
+5. **Dependency update**: Sets the requested module versions for that executable together and runs `go mod tidy -e`
 6. **Main package discovery**: Locates the main package in the cloned source using multiple strategies (explicit path, `cmd/` directory, binary name matching)
-7. **Rebuild and replace**: Rebuilds the binary with updated dependencies and copies it back to its original location in the image
+7. **Rebuild and verify**: Re-reads the executable at the original path. Copa checks the requested module and compiler versions, rejects dependency downgrades, and compares observed build settings including `GOOS`, `GOARCH`, CGO, build tags, build mode and architecture options. Changes to existing `DefaultGODEBUG` settings produce warnings. When the original metadata is unavailable and `--go-vcs-url` supplies a fallback, Copa cannot compare the original flags; it still requires post-build version evidence.
 
 ##### Source Resolution Chain
 
@@ -551,9 +548,7 @@ stricter `go mod tidy`) after applying the requested module version
 bumps. The `-e` flag instructs the Go toolchain to continue past
 errors loading packages that are unrelated to the CVE patch — a common
 situation when upstream projects ship a `go.mod` that does not survive
-a fresh tidy under a modern Go toolchain. The patched binary is still
-rebuilt and rescanned end-to-end, so any real regression is caught by
-the post-patch vulnerability scan rather than masked.
+a fresh tidy under a modern Go toolchain. Copa checks the resulting binary metadata. Rescan and run application tests before deploying the image.
 
 ### .NET
 
@@ -596,9 +591,7 @@ Copa generates correct metadata by using `dotnet publish` in an SDK container an
 
 **Validation**: Copa verifies that patched DLLs are successfully copied to the app directory. The updated `deps.json` is verified to contain the new package versions. However, runtime compatibility is not tested.
 
-**Multi-Application Containers**: Only the first discovered application is patched. Split multi-app containers for proper patching.
-
-**Non-Vulnerable Packages**: Packages that are not in the vulnerability report remain unchanged. Only vulnerable packages are updated.
+**Package alignment**: In each application manifest, Copa may align installed `Microsoft.IdentityModel.*` and `System.IdentityModel.Tokens.Jwt` siblings on the same major line. It excludes the independently versioned `Microsoft.IdentityModel.Clients.ActiveDirectory`. If alignment requires a downgrade, conflicting target versions, or a change beyond the allowed patch level, Copa rejects the batch. For example, `patch` cannot align a 7.1.0 sibling with a 7.4.1 target.
 
 **Ignore Errors**: Use `--ignore-errors` to continue patching even if some packages fail. This is useful when:
 - Some packages have dependency conflicts
@@ -631,6 +624,121 @@ These are `DotnetPlatform` NuGet package types that are part of the .NET shared 
 
 ##### Dependency Resolution
 
-Copa does not perform full dependency resolution. It applies updates based on scanner results. If updating a package causes dependency conflicts, you may need to:
+Copa validates the merged `*.deps.json` dependency constraints but does not perform full dependency resolution. If updating a package still causes dependency conflicts, you may need to:
 - Use `--ignore-errors` to continue patching other packages
 - Manually resolve version conflicts in your `.csproj` file
+
+## Previewing a Patch Plan with `--dry-run`
+
+Use `--dry-run` with `-r/--report` to inspect which packages Copa plans to update or skip—along with any advisory-driven behavioral change warnings—without starting BuildKit or modifying an image:
+
+```bash
+export COPA_EXPERIMENTAL=1
+
+# Interactive terminal output (styled summary + behavioral notes)
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run
+
+# Machine-readable JSON output when stdout is piped or redirected
+copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+```
+
+**Output behavior and constraints:**
+- **Single report file** emits a single JSON object on non-TTY stdout; a **report directory** (multi-platform) emits a JSON array of per-platform plan objects.
+- Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
+- Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
+- The preview uses the report, not the contents of a remote image. Vendored Python packages and Node application manifests appear as skipped without behavior warnings. Runtime validation can reject planned targets, and .NET alignment can add installed siblings.
+- For library-only reports, Copa accepts a missing OS family (for example, a Go executable in a scratch image). Supply the architecture for each report and only one report per platform.
+
+**Example JSON output:**
+
+```json
+{
+  "image": "example.io/app:1.0",
+  "platform": "linux/amd64",
+  "entries": [
+    {
+      "class": "lang-pkgs",
+      "type": "python-pkg",
+      "name": "urllib3",
+      "pkgPath": "usr/local/lib/python3.11/site-packages/urllib3-1.26.16.dist-info/METADATA",
+      "installedVersion": "1.26.16",
+      "targetVersion": "1.26.17",
+      "status": "planned",
+      "advisories": [
+        "CVE-2023-43804"
+      ],
+      "behaviorWarnings": [
+        {
+          "evidence": "advisory_summary",
+          "advisoryId": "CVE-2023-43804",
+          "summary": "urllib3: Cookie request header isn't stripped during cross-origin redirects",
+          "rolloutHint": "Watch 401/403 auth or downstream integration errors after redirects/forwards.",
+          "upstreamReference": "https://avd.aquasec.com/nvd/cve-2023-43804"
+        }
+      ]
+    },
+    {
+      "class": "os-pkgs",
+      "type": "debian",
+      "name": "openssl",
+      "installedVersion": "3.0.11-1",
+      "targetVersion": "3.0.13-1",
+      "status": "planned",
+      "advisories": [
+        "CVE-2024-0001"
+      ]
+    }
+  ]
+}
+```
+
+## Safely Rolling Out App-Level Patches (Breaking Changes in Patch Releases)
+
+`--library-patch-level patch` limits how far a version moves, **not** whether the upstream release is behaviorally compatible. Community packages occasionally ship breaking behavioral changes inside patch releases (for example, stricter HTTP/URL/JWT parsing or tighter default payload limits where the security fix *is* the behavior change).
+
+During patching, Copa makes best-effort, version-specific public registry checks. It warns about yanked PyPI releases, deprecated npm versions and unlisted NuGet versions. Neither a registry response nor a lookup failure changes the selected version. The preview does not make these requests.
+
+Advisory titles and CWE-based hints in `behaviorWarnings` can help you choose regression tests. An empty warning list is not proof of compatibility. Rescan the candidate and test the same application contract before and after patching.
+
+### Test the candidate digest in CI
+
+This example assumes `trivy.json` was generated for `BASE_IMAGE` and `run-contract-tests.sh` is your own test suite. Configure the scanner exit policy for your release criteria.
+
+```bash
+set -euo pipefail
+
+export COPA_EXPERIMENTAL=1
+export BASE_IMAGE="ghcr.io/org/app@sha256:<original-digest>"
+# Use a unique write-once tag per CI run/attempt so concurrent pipelines never
+# overwrite the candidate tag before digest resolution.
+export CANDIDATE_TAG="1.2.3-copa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+# 1. Inspect the patch plan (including behaviorWarnings) before mutating anything
+copa patch -i "$BASE_IMAGE" -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
+
+# 2. Patch to a unique candidate tag (never overwrite a live production tag in-place)
+copa patch -i "$BASE_IMAGE" -r trivy.json -t "$CANDIDATE_TAG" \
+  --pkg-types os,library --library-patch-level patch \
+  --output vex.json --push
+
+CANDIDATE_DIGEST=$(crane digest "ghcr.io/org/app:$CANDIDATE_TAG")
+CANDIDATE_REF="ghcr.io/org/app@$CANDIDATE_DIGEST"
+
+# 3. Rescan the exact candidate digest
+trivy image --pkg-types os,library --exit-code 1 --severity CRITICAL "$CANDIDATE_REF"
+
+# 4. Run the SAME representative application contract test against original vs. candidate
+#    Assert real request/response behavior (status, headers, serialized body), not only process startup.
+./scripts/run-contract-tests.sh "$BASE_IMAGE" > orig.out
+./scripts/run-contract-tests.sh "$CANDIDATE_REF" > cand.out
+diff -u orig.out cand.out
+
+# 5. Canary and promote THAT EXACT candidate digest (retaining BASE_IMAGE for rollback)
+```
+
+### Handling a Known-Bad Patch Release
+
+If contract tests or canary traffic reveal that a specific community patch release breaks your workload:
+
+- **Keep the original base digest in production** (never overwrite live tags in-place). To temporarily skip the offending package while shipping other fixes, exclude **all** advisories targeting that package/path (and any lockstep-family siblings that would otherwise pull it along) in your scanner report (for example, via `.trivyignore` or a filtered scan report), then re-run contract tests on the new candidate digest before promotion.
+- **Never silently report a skipped package as fixed:** Unpatched or skipped packages are omitted from Copa's OpenVEX `fixed` statements so your vulnerability tracking stays accurate until an upstream fix or application change lands.
