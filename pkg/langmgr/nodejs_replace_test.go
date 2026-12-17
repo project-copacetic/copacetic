@@ -575,6 +575,21 @@ func TestNpmCheckJS(t *testing.T) {
 		}
 	})
 
+	t.Run("dangling documentation links do not mask native binding checks", func(t *testing.T) {
+		tr := newTree(t)
+		dir := filepath.Join(tr.root, "app/node_modules/a")
+		require.NoError(t, os.Symlink("docs/README.md", filepath.Join(dir, "README.md")))
+		plan := tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`)
+		got, out, err := tr.check(env.semver, plan)
+		require.NoError(t, err, out)
+		require.Equal(t, "accept", got["node_modules/a"])
+
+		require.NoError(t, os.Symlink("missing.bin", filepath.Join(dir, "addon.node")))
+		_, out, err = tr.check(env.semver, plan)
+		require.Error(t, err)
+		require.Contains(t, out, "addon.node")
+	})
+
 	t.Run("linked native directories are not traversed or silently removed", func(t *testing.T) {
 		tr := newTree(t)
 		dir := filepath.Join(tr.root, "app/node_modules/a")
