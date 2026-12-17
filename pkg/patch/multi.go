@@ -52,11 +52,16 @@ func patchMultiPlatformImage(
 
 	var platforms []types.PatchPlatform
 	if reportDir != "" {
+		pkgTypes, err := parsePkgTypes(opts.PkgTypes)
+		if err != nil {
+			return err
+		}
+		libraryOnly := !shouldIncludeOSUpdates(pkgTypes)
 		// Using report directory - discover platforms from the selected image
 		// source, then mark only platforms with reports for patching.
 		if opts.OCISource == nil {
 			var err error
-			platforms, err = buildkit.DiscoverPlatformsWithContext(ctx, image, reportDir, opts.Scanner)
+			platforms, err = buildkit.DiscoverPlatformsForPatch(ctx, image, reportDir, opts.Scanner, libraryOnly)
 			if err != nil {
 				return err
 			}
@@ -66,7 +71,7 @@ func patchMultiPlatformImage(
 			if err != nil {
 				return err
 			}
-			reportPlatforms, err := buildkit.DiscoverPlatformsFromReportStrict(reportDir, opts.Scanner)
+			reportPlatforms, err := buildkit.DiscoverReportPlatforms(reportDir, opts.Scanner, true, libraryOnly)
 			if err != nil {
 				return err
 			}
@@ -241,6 +246,17 @@ func patchPreparedMultiPlatformImage(
 	// Display styled patching plan before starting
 	plan := buildPatchingPlan(opts, platforms)
 	fmt.Fprintln(os.Stderr, tui.RenderPatchingPlan(plan))
+	if !opts.DryRun {
+		for _, p := range platforms {
+			if p.ShouldPreserve {
+				continue
+			}
+			input := patchInputs[buildkit.PlatformKey(p.Platform)]
+			if input.reportErr == nil && input.updates != nil {
+				DisplayBehaviorWarnings(input.updates, opts.ToolchainPatchLevel)
+			}
+		}
+	}
 
 	// Create a shared progress channel for unified TUI display.
 	// Buffered to prevent backpressure from the display blocking BuildKit.

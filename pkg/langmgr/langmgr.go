@@ -83,6 +83,29 @@ func GetLanguageManagers(config *buildkit.Config, workingFolder string, manifest
 	return managers
 }
 
+// EligibleLibraryTarget checks only constraints knowable from a report. Installers
+// still verify the selected instance and its dependencies against the actual image.
+func EligibleLibraryTarget(u *unversioned.UpdatePackage) bool {
+	switch u.Type {
+	case utils.PythonPackages:
+		return !isNestedSitePackage(u.PkgPath)
+	case utils.NodePackages:
+		var report npmReport
+		if len(report.appDependencies(unversioned.LangUpdatePackages{*u})) == 0 {
+			return false
+		}
+		_, _, err := npmTarget(u)
+		return err == nil
+	case utils.DotNetPackages:
+		_, eligible, _ := ClassifyDotnetPkgPath(u.PkgPath)
+		return eligible
+	case utils.GoModules, utils.GoBinary:
+		return true
+	default:
+		return false
+	}
+}
+
 // getPackageTypes returns a set of unique package types found in the language updates.
 func getPackageTypes(langUpdates unversioned.LangUpdatePackages) map[string]bool {
 	packageTypes := make(map[string]bool)
