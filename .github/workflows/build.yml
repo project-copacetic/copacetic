@@ -208,6 +208,39 @@ jobs:
           .github/workflows/scripts/singlearch-fixture.sh load
           echo "COPA_BUILDKIT_ADDR=${COPA_BUILDKIT_ADDR}" >> "$GITHUB_ENV"
           gotestsum --format testname --junitfile test-results.xml -- ./integration/singlearch --addr="${COPA_BUILDKIT_ADDR}" --copa="$(pwd)/copa" -timeout 0
+      - name: Test temporary APT substitution through the Azure Ubuntu mirror
+        if: matrix.buildkit_mode == 'docker/custom-unix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_HOST="${COPA_BUILDKIT_ADDR#docker://}"
+          image=127.0.0.1:1/copa-ubuntu-mirror
+          # Reuse the pinned Noble base with an outdated libc6. Both sources
+          # must be substituted: no cached indexes or usable fallback hosts.
+          base=$(jq -er '.[] | select(.id == "ubuntu-full-status-base") | .reference' test/e2e/chisel/fixtures/test-images.json)
+          docker buildx build --builder default --load --provenance=false --sbom=false \
+            --build-arg "BASE=$base" -t "$image:original" - <<'EOF'
+          ARG BASE
+          FROM ${BASE}
+          RUN rm -rf /var/lib/apt/lists/* /etc/apt/sources.list /etc/apt/sources.list.d/* && \
+              printf '%s\n' 'Types: deb' 'URIs: http://archive.invalid/ubuntu' 'Suites: noble noble-updates' 'Components: main' '' \
+                  'Types: deb' 'URIs: http://security.invalid/ubuntu' 'Suites: noble-security' 'Components: main' > /etc/apt/sources.list.d/ubuntu.sources && \
+              echo 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/99copa-mirror && \
+              sha256sum /etc/apt/sources.list.d/ubuntu.sources > /original-sources.sha256
+          EOF
+          ./copa patch -a "$COPA_BUILDKIT_ADDR" -i "$image:original" -t patched --progress plain \
+            --repo-mirror archive.invalid=http://azure.archive.ubuntu.com \
+            --repo-mirror security.invalid=http://azure.archive.ubuntu.com
+          version() { docker run --rm --pull=never --network none "$image:$1" dpkg-query -W -f='${Version}' libc6; }
+          before=$(version original)
+          after=$(version patched)
+          echo "libc6: $before -> $after"
+          dpkg --compare-versions "$after" gt "$before"
+          docker run --rm --pull=never --network none "$image:patched" sha256sum -c /original-sources.sha256
+      - name: Test DNF installroot mirror and exported re-patch layer
+        if: matrix.buildkit_mode == 'buildx/named'
+        shell: bash
+        run: .github/workflows/scripts/test-dnf-mirror.sh
       - name: Test Summary
         uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2
         with:

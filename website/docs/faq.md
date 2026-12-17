@@ -142,15 +142,41 @@ After scanning the patched image, if you’re still seeing vulnerabilities that 
 
 ## Can I replace the package repositories in the image with my own?
 
+Use `copa patch --repo-mirror HOST=URL` once per OS package repository host. For example:
+
+```shell
+copa patch -i debian:bookworm-slim -t patched \
+  --repo-mirror deb.debian.org=https://mirror.example.com \
+  --repo-mirror security.debian.org=https://security-mirror.example.com
+
+copa patch -i mcr.microsoft.com/azurelinux/base/core:3.0 -t patched \
+  --repo-mirror packages.microsoft.com=https://mirror.example.com/microsoft
+```
+
+Copa matches the exact HTTP or HTTPS host, including any explicit port, and appends the original repository path to the mirror URL. For example, `deb.debian.org=https://mirror.example.com/cache` routes `http://deb.debian.org/debian-security` to `https://mirror.example.com/cache/debian-security`. If both archives use `deb.debian.org`, one rule covers both.
+
+The rules apply during patching to the target and any OS tooling images. They do not replace the image's saved repository configuration. For example, a Red Hat UBI image may need a rule for `cdn-ubi.redhat.com` and another for `packages.microsoft.com` for the tooling image.
+
+| Package manager | Repository settings Copa rewrites |
+| --- | --- |
+| APT (Debian, Ubuntu) | `sources.list`, plus `.list` and deb822 `.sources` files in `/etc/apt/sources.list.d` |
+| DNF, microdnf, TDNF, YUM and Zypper (Azure Linux, Red Hat, Fedora, SUSE and others) | `baseurl`, `mirrorlist` and `metalink` in standard `.repo` files, including Fedora's `/usr/share/dnf5/repos.d` |
+| APK (Alpine) | `/etc/apk/repositories` and `repositories.d/*.list` |
+| Pacman (Arch Linux) | `Server` and `CacheServer` in `/etc/pacman.conf` and mirror lists or `.conf` files in `/etc/pacman.d` |
+
+Use a trusted HTTP or HTTPS base URL without credentials, query parameters or fragments. Existing repository authentication and signature settings are unchanged. For HTTPS, each image running the package manager must trust the mirror certificate.
+
+This is not a network allowlist. Unmatched hosts, signing key URLs and URLs returned by mirror lists or metalinks are not rewritten. Language registries and native Chisel archives are outside the scope of this flag.
+
+### Replacing the tooling image
+
 :::caution
 
 Experimental: This feature might change without preserving backwards compatibility.
 
 :::
 
-Copa does not support replacing the repositories in the package managers with alternatives. Images must already use the intended package repositories. For example, for debian, updating `/etc/apt/sources.list` from `http://archive.ubuntu.com/ubuntu/` to a mirror, such as `https://mirrors.wikimedia.org/ubuntu/`.
-
-If you need the tooling image to use a different package repository, you can create a source policy to define a replacement image and/or pin to a digest. For example, the following source policy replaces `ghcr.io/project-copacetic/copacetic/debian:11-slim` image with `foo.io/bar/baz:latest@sha256:42d3e6bc186572245aded5a0be381012adba6d89355fa9486dd81b0c634695b5`:
+To replace the tooling image itself or pin it to a digest, use a BuildKit source policy. For example, the following source policy replaces `ghcr.io/project-copacetic/copacetic/debian:11-slim` with `foo.io/bar/baz:latest@sha256:42d3e6bc186572245aded5a0be381012adba6d89355fa9486dd81b0c634695b5`:
 
 ```shell
 cat <<EOF > source-policy.json

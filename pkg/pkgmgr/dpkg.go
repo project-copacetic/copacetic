@@ -92,6 +92,7 @@ const (
 var requiredDPKGTools = []string{"apt-get", "apt-mark", "dpkg", "sh", "grep", "tee"}
 
 type dpkgManager struct {
+	mirrors                repoMirrors
 	config                 *buildkit.Config
 	workingFolder          string
 	installationMode       dpkgInstallationMode
@@ -451,7 +452,7 @@ func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, pl
 		llb.ResolveModeDefault,
 	)
 	updated := toolingBase.Run(
-		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
+		dm.mirrors.command("/", "apt-get", "-o", "Acquire::Retries=3", "update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -1702,13 +1703,8 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 //
 // Images with neither (i.e. Google Debian Distroless) should be patched with unpackAndMergeUpdates.
 func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.UpdatePackages, ignoreErrors bool) (*llb.State, []byte, error) {
-	imageStateCurrent := dm.config.ImageState
-	if dm.config.PatchedConfigData != nil {
-		imageStateCurrent = dm.config.PatchedImageState
-	}
-
-	aptGetUpdated := imageStateCurrent.Run(
-		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
+	aptGetUpdated := suppliedImageState(dm.config).Run(
+		dm.mirrors.command("/", "apt-get", "-o", "Acquire::Retries=3", "update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -1815,16 +1811,7 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		return nil, nil, err
 	}
 
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
-	if dm.config.PatchedConfigData != nil {
-		return repatchMerge(dm.config, &aptGetUpdated, &aptGetInstalled), resultsBytes, nil
-	}
-
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(aptGetUpdated, aptGetInstalled)
-	patchMerge := llb.Merge([]llb.State{dm.config.ImageState, patchDiff})
-
-	return &patchMerge, resultsBytes, nil
+	return mergePackageUpdates(dm.config, &aptGetUpdated, &aptGetInstalled), resultsBytes, nil
 }
 
 func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, ignoreErrors bool) (*llb.State, []byte, error) {
@@ -1887,7 +1874,7 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 		toolingSetupCommand += " && apt-get -o Acquire::Retries=3 install -y busybox-static"
 	}
 	updated := toolingBase.Run(
-		buildkit.Sh(toolingSetupCommand),
+		dm.mirrors.command("/", shellPath, "-c", toolingSetupCommand),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database in tooling container"),
