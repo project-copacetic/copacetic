@@ -1,6 +1,7 @@
 package langmgr
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -20,7 +21,10 @@ type PythonTargetABI struct {
 	Arch string
 }
 
+const wheelTagPart = `[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*`
+
 var (
+	wheelTagRe        = regexp.MustCompile(`^` + wheelTagPart + `-` + wheelTagPart + `-` + wheelTagPart + `$`)
 	manylinuxModernRe = regexp.MustCompile(`^manylinux_(\d+)_(\d+)_(.+)$`)
 	musllinuxRe       = regexp.MustCompile(`^musllinux_(\d+)_(\d+)_(.+)$`)
 	linuxBareRe       = regexp.MustCompile(`^linux_(.+)$`)
@@ -41,6 +45,11 @@ var legacyManylinuxFloor = map[string][2]int{
 func ValidatePythonWheelTags(pkgName string, wheelTags []string, targetABI PythonTargetABI) error {
 	if len(wheelTags) == 0 {
 		return fmt.Errorf("missing wheel tags for %s", pkgName)
+	}
+	for _, tag := range wheelTags {
+		if !wheelTagRe.MatchString(tag) {
+			return fmt.Errorf("malformed wheel tag %q for %s", tag, pkgName)
+		}
 	}
 	var reasons []string
 	for _, tag := range wheelTags {
@@ -74,7 +83,7 @@ func isWheelTagCompatible(tag string, targetABI PythonTargetABI) (bool, string) 
 	if len(parts) != 3 {
 		return false, "malformed wheel tag"
 	}
-	plat := strings.TrimSpace(parts[len(parts)-1])
+	plat := parts[2]
 	if plat == "any" && parts[1] == "none" {
 		return true, ""
 	}
@@ -162,20 +171,18 @@ func ParseTargetABIOutput(raw string) PythonTargetABI {
 	return abi
 }
 
-// ParseStagedWheelTags parses "<pkgName>\t<tag>" lines extracted from staged
-// /copa-pkgs/*.dist-info/WHEEL files in the tooling container.
-func ParseStagedWheelTags(raw []byte) map[string][]string {
-	out := make(map[string][]string)
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		pkg, tag, ok := strings.Cut(line, "\t")
-		if !ok || pkg == "" || tag == "" {
-			continue
-		}
-		out[pkg] = append(out[pkg], strings.TrimSpace(tag))
+func validateStagedWheelTags(data []byte, abi PythonTargetABI) error {
+	var wheels map[string][]string
+	if err := json.Unmarshal(data, &wheels); err != nil {
+		return fmt.Errorf("reading staged wheel tags: %w", err)
 	}
-	return out
+	if len(wheels) == 0 {
+		return fmt.Errorf("no staged wheel metadata found")
+	}
+	for wheel, tags := range wheels {
+		if err := ValidatePythonWheelTags(wheel, tags, abi); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -214,3 +214,36 @@ func TestPythonInventoryAcrossInstallers(t *testing.T) {
 		require.Error(t, verifyPythonInventory(original, []byte(bad), specs))
 	}
 }
+
+func TestLockstepNuGetVersionIdentity(t *testing.T) {
+	cmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	for _, tc := range []struct {
+		left, right string
+		equivalent  bool
+	}{
+		{"7.1.2", "7.1.2.0", true},
+		{"7.1.2+build.1", "07.01.002+build.2", true},
+		{"7.1.2-preview.1", "7.1.2.0-PREVIEW.1", true},
+		{"7.1.2", "7.1.2.1", false},
+		{"7.1.2", "7.1.2.0-preview.1", false},
+		{"7.1.2-preview.1", "7.1.2-preview.2", false},
+	} {
+		t.Run(tc.left+" vs "+tc.right, func(t *testing.T) {
+			rows := unversioned.LangUpdatePackages{
+				{Name: "Microsoft.IdentityModel.Tokens", Type: utils.DotNetPackages, FixedVersion: tc.left},
+				{Name: "Microsoft.IdentityModel.Logging", Type: utils.DotNetPackages, FixedVersion: tc.right},
+			}
+			plan, err := ExpandLockstepFamilies(utils.DotNetPackages, rows, nil, nil, cmp, utils.PatchTypePatch)
+			if !tc.equivalent {
+				require.ErrorContains(t, err, "conflicting target versions")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, rows, plan.ExpandedUpdates)
+			inventory := map[string]string{rows[1].Name: tc.right}
+			plan, err = ExpandLockstepFamilies(utils.DotNetPackages, rows[:1], inventory, nil, cmp, utils.PatchTypePatch)
+			require.NoError(t, err)
+			require.Empty(t, plan.AddedSiblings, "equivalent installed sibling must remain untouched")
+		})
+	}
+}

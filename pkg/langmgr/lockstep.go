@@ -74,6 +74,32 @@ type LockstepPlanResult struct {
 	AddedSiblings []string
 }
 
+// Compare NuGet release identities without changing the pins written to the
+// project. A zero revision is optional, build metadata is not part of identity,
+// and prerelease labels are case-insensitive but still distinguish releases.
+func lockstepVersionKey(v string) string {
+	if !isValidDotnetVersion(v) {
+		return v
+	}
+	release, _, _ := strings.Cut(v, "+")
+	core, pre, _ := strings.Cut(release, "-")
+	parts := strings.Split(core, ".")
+	for i, part := range parts {
+		parts[i] = strings.TrimLeft(part, "0")
+		if parts[i] == "" {
+			parts[i] = "0"
+		}
+	}
+	if len(parts) == 4 && parts[3] == "0" {
+		parts = parts[:3]
+	}
+	key := strings.Join(parts, ".")
+	if pre != "" {
+		key += "-" + strings.ToLower(pre)
+	}
+	return key
+}
+
 // versionMajorLine extracts the leading major version token (e.g., "7" from
 // "7.1.3" or "v7.1.3-preview.1") so curated lockstep expansion only aligns
 // siblings on the same major version line (preventing unrelated packages under
@@ -84,7 +110,7 @@ func versionMajorLine(v string) string {
 	if v == "" {
 		return ""
 	}
-	major, _, _ := strings.Cut(v, ".")
+	major, _, _ := strings.Cut(lockstepVersionKey(v), ".")
 	return major
 }
 
@@ -156,7 +182,7 @@ func ExpandLockstepFamilies(
 			if existing, ok := targetsByMajor[majorLine]; !ok {
 				targetsByMajor[majorLine] = majorTarget{version: u.FixedVersion, source: *u}
 				majorLines = append(majorLines, majorLine)
-			} else if existing.version != u.FixedVersion {
+			} else if lockstepVersionKey(existing.version) != lockstepVersionKey(u.FixedVersion) {
 				return nil, fmt.Errorf("lockstep family %s (major %s) has conflicting target versions: %s wants %s, %s wants %s",
 					fam.id, majorLine, existing.source.Name, existing.version, u.Name, u.FixedVersion)
 			}
@@ -192,7 +218,7 @@ func ExpandLockstepFamilies(
 					continue
 				}
 				sibInstalled := installed[sibName]
-				if sibInstalled == familyTarget {
+				if lockstepVersionKey(sibInstalled) == lockstepVersionKey(familyTarget) {
 					continue
 				}
 				if targetMajor != "" && versionMajorLine(sibInstalled) != targetMajor {
