@@ -1194,13 +1194,34 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 	return &newState, outcomes, nil
 }
 
+// Go's minimum version selection can raise both requested pins and indirect
+// dependencies. Use the same upgrade policy that selected the requested fixes.
+func (gm *golangManager) checkDependencyUpgrade(name, installed, observed string) error {
+	if gm.libraryPatchLevel == "" {
+		return nil
+	}
+	if !isValidGoVersion(installed) || report.SelectOptimalVersionForAdvisories(installed, []string{observed}, gm.libraryPatchLevel) == "" {
+		return fmt.Errorf("rebuilt dependency %s: %s -> %s violates library patch level %s", name, installed, observed, gm.libraryPatchLevel)
+	}
+	return nil
+}
+
 func (gm *golangManager) verifyBinaryUpdates(group unversioned.LangUpdatePackages, requirements map[string]string, before, after *provenance.BinaryInfo) ([]unversioned.TargetOutcome, error) {
 	if before.ModulePath != "" && before.Main != "" && before.ModulePath != after.ModulePath {
 		return nil, fmt.Errorf("changed main package from %s to %s", before.ModulePath, after.ModulePath)
 	}
 	for name, old := range before.Dependencies {
-		if got, ok := after.Dependencies[name]; ok && isValidGoVersion(old) && isLessThanGoVersion(got, old) {
+		got, ok := after.Dependencies[name]
+		if !ok || old == got || !isValidGoVersion(old) {
+			continue
+		}
+		if isLessThanGoVersion(got, old) {
 			return nil, fmt.Errorf("rebuilt dependency %s downgraded from %s to %s", name, old, got)
+		}
+		if isLessThanGoVersion(old, got) {
+			if err := gm.checkDependencyUpgrade(name, old, got); err != nil {
+				return nil, err
+			}
 		}
 	}
 	outcomes := make([]unversioned.TargetOutcome, 0, len(group))
@@ -1223,17 +1244,14 @@ func (gm *golangManager) verifyBinaryUpdates(group unversioned.LangUpdatePackage
 		if !isValidGoVersion(o.ObservedVersion) || isLessThanGoVersion(o.ObservedVersion, u.FixedVersion) {
 			return nil, fmt.Errorf("could not verify %s >= %s in rebuilt binary (observed %q)", u.Name, u.FixedVersion, o.ObservedVersion)
 		}
-		// Go's minimum version selection can raise a requested pin. Check the
-		// resolved dependency against the original version, not just the pin.
-		// An unset plugin policy leaves its own pins intact. The compiler has
-		// its own upgrade policy and is never subject to the library cap.
-		if u.Name != goStdlibPackage && gm.libraryPatchLevel != "" {
-			installed := u.InstalledVersion
-			if !isValidGoVersion(installed) {
-				installed = before.Dependencies[u.Name]
-			}
-			if !isValidGoVersion(installed) || report.SelectOptimalVersionForAdvisories(installed, []string{o.ObservedVersion}, gm.libraryPatchLevel) == "" {
-				return nil, fmt.Errorf("rebuilt dependency %s: %s -> %s violates library patch level %s", u.Name, installed, o.ObservedVersion, gm.libraryPatchLevel)
+		// Also enforce the report baseline when it differs or the original
+		// build information was unavailable. Stdlib uses the compiler policy.
+		if u.Name != goStdlibPackage {
+			original := before.Dependencies[u.Name]
+			if !isValidGoVersion(original) || (isValidGoVersion(u.InstalledVersion) && u.InstalledVersion != original) {
+				if err := gm.checkDependencyUpgrade(u.Name, u.InstalledVersion, o.ObservedVersion); err != nil {
+					return nil, err
+				}
 			}
 		}
 		for _, fixes := range gm.binaryFixes[goBinaryTarget{u.Name, u.PkgPath}] {
