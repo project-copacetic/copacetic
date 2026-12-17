@@ -64,7 +64,11 @@ func TestStateFileExistsUsesStatOnly(t *testing.T) {
 			}
 
 			state := llb.Scratch()
-			got, err := stateFileExists(t.Context(), client, &state, path)
+			ref, err := dpkgStateReference(t.Context(), client, &state)
+			var got bool
+			if err == nil {
+				got, err = stateFileExists(t.Context(), ref, path)
+			}
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 			} else {
@@ -3624,4 +3628,71 @@ func writeDPKGTestFile(t *testing.T, path string, contents []byte, mode os.FileM
 	t.Helper()
 	assert.NoError(t, os.WriteFile(path, contents, 0o600))
 	assert.NoError(t, os.Chmod(path, mode))
+}
+
+func TestDPKGProbeUsesCurrentTargetWithoutTooling(t *testing.T) {
+	ref := &mocks.MockReference{}
+	ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: chiselManifestPath}).Return(&fstypes.Stat{}, fs.ErrNotExist).Once()
+	for _, path := range []string{"/usr/bin/apt-get", "/usr/bin/apt-mark", "/usr/bin/dpkg", "/bin/sh", "/bin/grep", "/usr/bin/tee"} {
+		ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: path}).Return(&fstypes.Stat{Mode: 0o755}, nil).Once()
+	}
+	data := []byte("Package: example\nVersion: 1.2\nArchitecture: arm64\nStatus: hold ok installed\n")
+	ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: dpkgStatusPath}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
+	ref.On("ReadFile", mock.Anything, mock.MatchedBy(func(req gwclient.ReadRequest) bool {
+		return req.Filename == dpkgStatusPath && req.Range != nil
+	})).Return(data, nil).Once()
+	client := &mocks.MockGWClient{}
+	result := gwclient.NewResult()
+	result.SetRef(ref)
+	client.On("Solve", mock.Anything, mock.Anything).Return(result, nil).Once()
+	dm := &dpkgManager{config: &buildkit.Config{
+		Client: client, PatchedConfigData: []byte("{}"),
+		PatchedImageState: llb.Image("example.org/patched:latest", llb.Platform(ocispecs.Platform{OS: "linux", Architecture: "arm64"})),
+	}}
+	_, _, err := dm.InstallUpdates(t.Context(), &unversioned.UpdateManifest{}, false)
+	require.NoError(t, err)
+	assert.Equal(t, dpkgInstallationModeTargetTools, dm.installationMode)
+	assert.Equal(t, "arm64", dm.targetDPKGArchitecture)
+	assert.Equal(t, "1.2", dm.packageInfo["example:arm64"])
+	assert.Contains(t, dm.heldPackages, "example:arm64")
+	ref.AssertExpectations(t)
+	client.AssertExpectations(t)
+}
+
+func TestDPKGProbeFallsBackOnAmbiguousTools(t *testing.T) {
+	for _, mode := range []os.FileMode{0o644, os.ModeDir | 0o755, os.ModeSymlink | 0o777} {
+		ref := &mocks.MockReference{}
+		ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: "/usr/bin/apt-get"}).Return(&fstypes.Stat{Mode: uint32(mode)}, nil).Once()
+		dm := &dpkgManager{}
+		ok, err := dm.probeTargetTools(t.Context(), ref, nil)
+		require.NoError(t, err)
+		require.False(t, ok)
+		assert.Equal(t, dpkgInstallationModeUnknown, dm.installationMode)
+		ref.AssertExpectations(t)
+	}
+}
+
+func TestRebuildDPKGBatchesOnlyUnheldPackages(t *testing.T) {
+	dir := t.TempDir()
+	installed := filepath.Join(dir, "inventory")
+	log := filepath.Join(dir, "transactions")
+	script := "set -- \"$INVENTORY\"\n" + rebuildDPKGScript
+	writeTestExecutable(t, dir, "apt-get", `#!/bin/sh
+printf '%s\n' "$*" >> "$LOG"
+`)
+	for _, tool := range []string{"apt", "dpkg"} {
+		writeTestExecutable(t, dir, tool, "#!/bin/sh\nexit 0\n")
+	}
+	var records, names []string
+	for i := range 129 {
+		name := fmt.Sprintf("pkg%d:arm64", i)
+		names = append(names, name)
+		records = append(records, name+"|1.0|install")
+	}
+	records = append([]string{"held|1.0|hold"}, records...)
+	require.NoError(t, os.WriteFile(installed, []byte(strings.Join(records, "\n")), 0o600))
+	env := map[string]string{"PATH": dir + ":" + os.Getenv("PATH"), "LOG": log, "INVENTORY": installed}
+	runEmbeddedShellScript(t, []byte(script), env)
+	const prefix = "-o Acquire::Retries=3 install --reinstall -y -- "
+	assertFileContent(t, log, prefix+strings.Join(names[:128], " ")+"\n"+prefix+names[128]+"\ncheck\n")
 }
