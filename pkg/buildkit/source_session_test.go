@@ -134,3 +134,52 @@ func TestSourceSessionCapture(t *testing.T) {
 		})
 	}
 }
+
+func TestReadImageRootWithClient(t *testing.T) {
+	marshal := func(v any) []byte {
+		data, err := json.Marshal(v)
+		require.NoError(t, err)
+		return data
+	}
+	arm := &specs.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}
+	index := marshal(specs.Index{
+		Versioned: specsgo.Versioned{SchemaVersion: 2}, MediaType: specs.MediaTypeImageIndex,
+		Manifests: []specs.Descriptor{{Digest: digest.FromString("nested"), MediaType: specs.MediaTypeImageIndex, Platform: arm}},
+	})
+	manifest := marshal(specs.Manifest{Versioned: specsgo.Versioned{SchemaVersion: 2}, MediaType: specs.MediaTypeImageManifest})
+	other := marshal(specs.Manifest{Versioned: specsgo.Versioned{SchemaVersion: 2}, MediaType: "application/vnd.example"})
+	var redirect bool
+	read := func(data []byte, unsupported bool) (*specs.Index, error) {
+		gateway := &sourceSessionGateway{originIndexGateway: &originIndexGateway{unsupported: unsupported}}
+		gateway.metadata = func(op *pb.SourceOp, opt sourceresolver.Opt) (*sourceresolver.MetaResponse, error) {
+			require.Equal(t, arm, opt.ImageOpt.Platform)
+			selected := digest.FromBytes(data)
+			if redirect {
+				selected = digest.FromString("redirected")
+			}
+			return &sourceresolver.MetaResponse{Op: op, Image: &sourceresolver.ResolveImageResponse{Digest: selected, Config: []byte(`{}`)}}, nil
+		}
+		gateway.solve = func(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
+			return &gwclient.Result{Ref: &originIndexReference{read: func(context.Context, gwclient.ReadRequest) ([]byte, error) {
+				return data, nil
+			}}}, nil
+		}
+		return ReadImageRootWithClient(t.Context(), gateway, "example.com/source@"+digest.FromBytes(data).String(), arm)
+	}
+
+	got, err := read(index, false)
+	require.NoError(t, err)
+	require.Len(t, got.Manifests, 1, "a nested index is read only at the root")
+	got, err = read(manifest, false)
+	require.NoError(t, err)
+	require.Nil(t, got, "a single manifest has no index")
+	_, err = read(manifest, true)
+	require.ErrorIs(t, err, ErrImageRootUnavailable, "an unreadable root is not taken for a manifest")
+	_, err = read(other, false)
+	require.ErrorContains(t, err, "neither an index nor an image manifest")
+	_, err = read([]byte("corrupt"), false)
+	require.ErrorContains(t, err, "invalid image manifest")
+	redirect = true
+	_, err = read(index, false)
+	require.ErrorContains(t, err, "does not match immutable reference", "a source policy cannot redirect the digest read")
+}

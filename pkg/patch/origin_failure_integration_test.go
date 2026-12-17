@@ -61,8 +61,17 @@ func TestOriginFailureAfterPreflight(t *testing.T) {
 				healthyExported := make(chan struct{})
 				var healthyOnce sync.Once
 				handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+				// The original shares the input's repository: one in another
+				// repository that is not publicly readable is discarded rather
+				// than recovered. Its manifest is rejected by tag and digest.
+				var originalDigest atomic.Value
+				isOriginal := func(path string) bool {
+					d, _ := originalDigest.Load().(string)
+					return strings.HasSuffix(path, "/copa-1678-failure/manifests/original") ||
+						(d != "" && strings.HasSuffix(path, "/copa-1678-failure/manifests/"+d))
+				}
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if unavailable.Load() && strings.Contains(r.URL.Path, "/copa-1678-failure-base/manifests/") {
+					if unavailable.Load() && isOriginal(r.URL.Path) {
 						rejected.Add(1)
 						if timing == late {
 							select {
@@ -93,10 +102,13 @@ func TestOriginFailureAfterPreflight(t *testing.T) {
 				original, err = mutate.ConfigFile(original, cfg)
 				require.NoError(t, err)
 				original = mutate.MediaType(original, v1types.OCIManifestSchema1)
-				require.NoError(t, remote.Write(originTestReference(t, repo+"-base:original"), original, remote.WithContext(ctx)))
+				require.NoError(t, remote.Write(originTestReference(t, repo+":original"), original, remote.WithContext(ctx)))
+				originalManifest, err := original.Digest()
+				require.NoError(t, err)
+				originalDigest.Store(originalManifest.String())
 				bkNewClient = buildkit.NewClient
 				err = Patch(ctx, &types.Options{
-					Image: repo + "-base:original", Report: originTestReport(t, originAMD64), Scanner: "trivy",
+					Image: repo + ":original", Report: originTestReport(t, originAMD64), Scanner: "trivy",
 					Push: true, PatchedTag: repo + ":p1", BkAddr: "docker://", PkgTypes: "os", Progress: "quiet", Timeout: 2 * time.Minute,
 				})
 				require.NoError(t, err)

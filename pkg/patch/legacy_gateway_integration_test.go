@@ -104,7 +104,12 @@ func testLegacyGatewaySource(t *testing.T, ctx context.Context, original v1.Imag
 					require.NoError(t, err)
 					patchedConfig, err := patched.ConfigFile()
 					require.NoError(t, err)
-					require.Equal(t, root.String(), patchedConfig.Config.Labels[types.AnnotationPatchOriginDigest], "retain the exact native root, including an index root")
+					if generation == "p1" {
+						require.Equal(t, root.String(), patchedConfig.Config.Labels[types.AnnotationPatchOriginDigest], "retain the exact native root, including an index root")
+					} else {
+						// The re-patch reads patched-output, while worker-input is private.
+						requireDiscardedOrigin(t, patched)
+					}
 					for key, value := range application {
 						require.Equal(t, value, patchedConfig.Config.Labels[key])
 					}

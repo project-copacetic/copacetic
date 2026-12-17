@@ -181,7 +181,7 @@ const (
 // output is still re-patched from its recorded base.
 func TestUpdateImageConfigDataPatchesDerivedImageAsSupplied(t *testing.T) {
 	const (
-		osBase   = "registry.example/os:base"
+		osBase   = "registry.example/app:base"
 		app      = "registry.example/app:1.0"
 		appLocal = "registry.example/app:local"
 	)
@@ -305,10 +305,10 @@ func TestUpdateImageConfigDataPatchesDerivedImageAsSupplied(t *testing.T) {
 // output must in turn be patched as supplied.
 func TestRepatchOutputOfDerivedImage(t *testing.T) {
 	const (
-		osBase  = "registry.example/os:base"
+		osBase  = "registry.example/app:os-base"
 		app     = "registry.example/app:1.0"
 		patched = "registry.example/app:1.0-patched"
-		app2    = "registry.example/app2:1.0"
+		app2    = "registry.example/app:app2-1.0"
 	)
 	osDigest, appDigest := digest.FromString("os base"), digest.FromString("app 1.0")
 	patchedDigest, app2Digest := digest.FromString("app 1.0-patched"), digest.FromString("app2 1.0")
@@ -384,7 +384,7 @@ func TestRepatchOutputOfDerivedImage(t *testing.T) {
 func TestInitializeBuildkitConfigReadsDerivedImageAsSupplied(t *testing.T) {
 	const (
 		app    = "example.com/app:1.0"
-		osBase = "example.com/os:base"
+		osBase = "example.com/app:os-base"
 	)
 	appDigest, osDigest := digest.FromString("app 1.0"), digest.FromString("os base")
 	platform := &specs.Platform{OS: "linux", Architecture: "amd64"}
@@ -415,12 +415,12 @@ func TestInitializeBuildkitConfigReadsDerivedImageAsSupplied(t *testing.T) {
 // even when the input is built on it.
 func TestUpdateImageConfigDataChecksOriginWithBaseImage(t *testing.T) {
 	const (
-		originRef = "registry.example/os:patched"
+		originRef = "registry.example/app:os-patched"
 		app       = "registry.example/app:1.0-patched"
 	)
 	originDigest := digest.FromString("os patched")
 	platform := &specs.Platform{OS: "linux", Architecture: "amd64"}
-	originLabels := []byte(`{"os":"linux","architecture":"amd64","config":{"Labels":{"BaseImage":"registry.example/os:base"}}}`)
+	originLabels := []byte(`{"os":"linux","architecture":"amd64","config":{"Labels":{"BaseImage":"registry.example/app:os-base"}}}`)
 	inputLabels := (&types.SourceLineage{Kind: types.PatchOriginImage, Name: originRef, Digest: originDigest}).Annotations()
 	inputLabels["BaseImage"] = originRef
 	input := func(t *testing.T, layers ...testLayer) []byte {
@@ -487,7 +487,7 @@ func TestUpdateImageConfigDataChecksOriginWithBaseImage(t *testing.T) {
 			input:  input(t, otherLayer, testPatchLayer2),
 			wantErr: []string{
 				"image is not built on its recorded patch origin",
-				"the recorded origin has its own BaseImage label registry.example/os:base",
+				"the recorded origin has its own BaseImage label registry.example/app:os-base",
 				`LABEL BaseImage="" sh.copa.patch.origin.kind=""`,
 			},
 		},
@@ -517,7 +517,7 @@ func TestUpdateImageConfigDataChecksOriginWithBaseImage(t *testing.T) {
 // so empty BaseImage and origin labels count as absent.
 func TestUpdateImageConfigDataTreatsEmptyLabelsAsAbsent(t *testing.T) {
 	const (
-		osBase = "registry.example/os:base"
+		osBase = "registry.example/app:os-base"
 		app    = "registry.example/app:1.0"
 	)
 	appDigest := digest.FromString("app 1.0")

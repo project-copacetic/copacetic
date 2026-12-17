@@ -3219,9 +3219,20 @@ func TestValidateDebianPackageVersions(t *testing.T) {
 			updates: unversioned.UpdatePackages{
 				{Name: "not-installed", FixedVersion: "1.0.0"},
 			},
-			cmp:          dpkgComparer,
-			resultsBytes: validDPKGManifest,
-			ignoreErrors: false,
+			cmp:             dpkgComparer,
+			resultsBytes:    validDPKGManifest,
+			ignoreErrors:    false,
+			expectedErrPkgs: []string{"not-installed"},
+		},
+		{
+			name: "package not installed with ignore errors",
+			updates: unversioned.UpdatePackages{
+				{Name: "not-installed", FixedVersion: "1.0.0"},
+			},
+			cmp:             dpkgComparer,
+			resultsBytes:    validDPKGManifest,
+			ignoreErrors:    true,
+			expectedErrPkgs: []string{"not-installed"},
 		},
 		{
 			name: "invalid version",
@@ -3624,6 +3635,222 @@ func writeDPKGTestFile(t *testing.T, path string, contents []byte, mode os.FileM
 	t.Helper()
 	assert.NoError(t, os.WriteFile(path, contents, 0o600))
 	assert.NoError(t, os.Chmod(path, mode))
+}
+
+// statusDirTestRecord is one file in a fake /var/lib/dpkg/status.d.
+type statusDirTestRecord struct {
+	name     string
+	contents string
+	md5sums  bool // also create "<name>.md5sums"
+}
+
+func writePruneStatusdFixture(t *testing.T, status string, records []statusDirTestRecord) string {
+	t.Helper()
+	dpkgLib := t.TempDir()
+	statusd := filepath.Join(dpkgLib, "status.d")
+	require.NoError(t, os.Mkdir(statusd, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dpkgLib, "status"), []byte(status), 0o600))
+	for _, record := range records {
+		require.NoError(t, os.WriteFile(filepath.Join(statusd, record.name), []byte(record.contents), 0o600))
+		if record.md5sums {
+			require.NoError(t, os.WriteFile(filepath.Join(statusd, record.name+".md5sums"), []byte("sum  file\n"), 0o600))
+		}
+	}
+	return dpkgLib
+}
+
+func pruneStatusdRecords(t *testing.T, dpkgLib string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dpkgLib, "status.d"))
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+func TestPruneStaleStatusdScript(t *testing.T) {
+	const status = "Package: libc6\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.41-12+deb13u6+dhi1\n\n" +
+		"Package: libexpat1\nVersion: 2.9.0-1~deb13u1+dhi5\nArchitecture: arm64\nStatus: install ok installed\n\n" +
+		"Package: libattr1\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2.5.2-3+deb13u0+dhi2\n\n" +
+		"Package: tzdata\nStatus: install ok installed\nArchitecture: all\nVersion: 2026f-0+deb13u1+dhi0\n\n" +
+		"Package: multi\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n\n" +
+		"Package: multi\nStatus: install ok installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: noarch\nStatus: install ok installed\nVersion: 3\n\n" +
+		"Package: cfgonly\nStatus: deinstall ok config-files\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: halfinst\nStatus: install ok half-installed\nArchitecture: arm64\nVersion: 2\n\n" +
+		"Package: nostatus\nArchitecture: arm64\nVersion: 2\n"
+
+	tests := []struct {
+		name     string
+		records  []statusDirTestRecord
+		wantKept []string
+	}{
+		{
+			name: "removes a record and its md5sums when the same package and architecture has another version",
+			records: []statusDirTestRecord{
+				{name: "libc6", contents: "Package: libc6\nArchitecture: arm64\nVersion: 2.41-12+deb13u6+dhi0\n", md5sums: true},
+			},
+		},
+		{
+			name: "keeps current records, unknown packages and other architectures",
+			records: []statusDirTestRecord{
+				{name: "libexpat1", contents: "Package: libexpat1\nArchitecture: arm64\nVersion: 2.9.0-1~deb13u1+dhi5\n", md5sums: true},
+				{name: "base-files", contents: "Package: base-files\nArchitecture: arm64\nVersion: 13.8\n", md5sums: true},
+				{name: "libc6:amd64", contents: "Package: libc6\nArchitecture: amd64\nVersion: 2.41-12+deb13u6+dhi0\n"},
+			},
+			wantKept: []string{
+				"libexpat1", "libexpat1.md5sums", "base-files", "base-files.md5sums", "libc6:amd64",
+			},
+		},
+		{
+			name: "multi-arch: a name:arch record is judged against its own architecture",
+			records: []statusDirTestRecord{
+				{name: "multi:amd64", contents: "Package: multi\nArchitecture: amd64\nVersion: 1\n", md5sums: true},
+				{name: "multi:arm64", contents: "Package: multi\nArchitecture: arm64\nVersion: 1\n", md5sums: true},
+			},
+			wantKept: []string{"multi:amd64", "multi:amd64.md5sums"},
+		},
+		{
+			name: "architecture all",
+			records: []statusDirTestRecord{
+				{name: "tzdata", contents: "Package: tzdata\nArchitecture: all\nVersion: 2026e-0+deb13u1+dhi0\n", md5sums: true},
+			},
+		},
+		{
+			name: "records without an architecture are compared by package name",
+			records: []statusDirTestRecord{
+				{name: "libattr1", contents: "Package: libattr1\nVersion: 2.5.2-3+deb13u0+dhi1"},
+				{name: "noarch", contents: "Package: noarch\nVersion: 3\n"},
+			},
+			wantKept: []string{"noarch"},
+		},
+		{
+			name: "keeps records when status lists the other version but it is not installed",
+			records: []statusDirTestRecord{
+				{name: "cfgonly", contents: "Package: cfgonly\nArchitecture: arm64\nVersion: 1\n", md5sums: true},
+				{name: "halfinst", contents: "Package: halfinst\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "nostatus", contents: "Package: nostatus\nArchitecture: arm64\nVersion: 1\n"},
+			},
+			wantKept: []string{"cfgonly", "cfgonly.md5sums", "halfinst", "nostatus"},
+		},
+		{
+			name: "a name:arch record without Architecture uses the architecture from its name",
+			records: []statusDirTestRecord{
+				{name: "libc6:amd64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+				{name: "libc6:arm64", contents: "Package: libc6\nVersion: 1\n", md5sums: true},
+			},
+			wantKept: []string{"libc6:amd64", "libc6:amd64.md5sums"},
+		},
+		{
+			name: "skips file names that are not plain package names",
+			records: []statusDirTestRecord{
+				{name: "Libc6", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6%3aarm64", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: ".hidden", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6:arm64:x", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libc6\tx", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+			},
+			wantKept: []string{"Libc6", "libc6%3aarm64", ".hidden", "libc6:arm64:x", "libc6\tx"},
+		},
+		{
+			name: "skips records whose package differs from the file name or that hold several paragraphs",
+			records: []statusDirTestRecord{
+				{name: "libattr1", contents: "Package: libc6\nArchitecture: arm64\nVersion: 1\n"},
+				{name: "libexpat1", contents: "Package: libexpat1\nArchitecture: arm64\nVersion: 1\n\nPackage: other\nVersion: 1\n"},
+			},
+			wantKept: []string{"libattr1", "libexpat1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dpkgLib := writePruneStatusdFixture(t, status, tt.records)
+			env := map[string]string{"DPKG_LIB": dpkgLib}
+			runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), env)
+			assert.ElementsMatch(t, tt.wantKept, pruneStatusdRecords(t, dpkgLib))
+
+			// Running again changes nothing.
+			output := runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), env)
+			assert.Empty(t, string(output))
+		})
+	}
+
+	t.Run("does nothing without status.d or status", func(t *testing.T) {
+		dpkgLib := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dpkgLib, "status"), []byte(status), 0o600))
+		assert.Empty(t, string(runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": dpkgLib})))
+
+		emptyLib := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(emptyLib, "status.d"), 0o700))
+		assert.Empty(t, string(runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": emptyLib})))
+	})
+}
+
+// TestPruneStaleStatusdScriptRemovesDHIDuplicates replays the layout reported
+// for Docker Hardened Images dev images: after apt upgraded eight packages,
+// /var/lib/dpkg/status carried the new version while status.d kept the old one,
+// so every package was reported twice.
+func TestPruneStaleStatusdScriptRemovesDHIDuplicates(t *testing.T) {
+	type pkg struct{ name, oldVersion, newVersion string }
+	packages := []pkg{
+		{"libattr1", "2.5.2-3+deb13u0+dhi1", "2.5.2-3+deb13u0+dhi2"},
+		{"libc-bin", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc-dev-bin", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc6", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libc6-dev", "2.41-12+deb13u6+dhi0", "2.41-12+deb13u6+dhi1"},
+		{"libexpat1", "2.9.0-1~deb13u1+dhi5", "2.9.0-1~deb13u1+dhi6"},
+		{"libexpat1-dev", "2.9.0-1~deb13u1+dhi5", "2.9.0-1~deb13u1+dhi6"},
+		{"libsqlite3-0", "3.46.1-7+deb13u2+dhi6", "3.46.1-7+deb13u2+dhi7"},
+	}
+	const untouched = "base-files"
+
+	var status strings.Builder
+	var records []statusDirTestRecord
+	for _, p := range packages {
+		fmt.Fprintf(&status, "Package: %s\nStatus: install ok installed\nArchitecture: arm64\nVersion: %s\n\n", p.name, p.newVersion)
+		records = append(records, statusDirTestRecord{
+			name:     p.name,
+			contents: fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: arm64\n", p.name, p.oldVersion),
+			md5sums:  true,
+		})
+	}
+	status.WriteString("Package: " + untouched + "\nStatus: install ok installed\nArchitecture: arm64\nVersion: 13.8+deb13u8+dhi0\n")
+	records = append(records, statusDirTestRecord{
+		name:     untouched,
+		contents: "Package: " + untouched + "\nVersion: 13.8+deb13u8+dhi0\nArchitecture: arm64\n",
+		md5sums:  true,
+	})
+
+	dpkgLib := writePruneStatusdFixture(t, status.String(), records)
+
+	// Same package reported by both inventories with different versions.
+	duplicates := func() int {
+		statusVersions := map[string]string{untouched: "13.8+deb13u8+dhi0"}
+		for _, p := range packages {
+			statusVersions[p.name] = p.newVersion
+		}
+		count := 0
+		for _, name := range pruneStatusdRecords(t, dpkgLib) {
+			if strings.HasSuffix(name, ".md5sums") {
+				continue
+			}
+			contents, err := os.ReadFile(filepath.Join(dpkgLib, "status.d", name))
+			require.NoError(t, err)
+			recordName, recordVersion, err := parseStatusDirectoryPackage(contents)
+			require.NoError(t, err)
+			if version, ok := statusVersions[recordName]; ok && version != recordVersion {
+				count++
+			}
+		}
+		return count
+	}
+
+	require.Equal(t, len(packages), duplicates())
+	runEmbeddedShellScript(t, []byte(pruneStaleStatusdScript), map[string]string{"DPKG_LIB": dpkgLib})
+	assert.Zero(t, duplicates())
+	assert.ElementsMatch(t, []string{untouched, untouched + ".md5sums"}, pruneStatusdRecords(t, dpkgLib))
 }
 
 func TestUpdateCACertificatesShim(t *testing.T) {
