@@ -422,6 +422,12 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	if v := strings.TrimSpace(bi.BuildSettings["GOARM64"]); v != "" && (goarch == "" || goarch == "arm64") {
 		buildInfo.BuildArgs["GOARM64"] = v
 	}
+	if v := strings.TrimSpace(bi.BuildSettings["GOPPC64"]); v != "" && (goarch == "ppc64le" || goarch == "ppc64") {
+		buildInfo.BuildArgs["GOPPC64"] = v
+	}
+	if v := strings.TrimSpace(bi.BuildSettings["GORISCV64"]); v != "" && goarch == "riscv64" {
+		buildInfo.BuildArgs["GORISCV64"] = v
+	}
 	if v := strings.TrimSpace(bi.BuildSettings["GOEXPERIMENT"]); v != "" {
 		buildInfo.BuildArgs["GOEXPERIMENT"] = v
 	}

@@ -147,3 +147,17 @@ func TestGoCompilerPolicyAndArchitecture(t *testing.T) {
 	candidate.BuildSettings = nil
 	require.ErrorContains(t, verifyGoBuildParity(original, &candidate, "patch"), "missing build settings")
 }
+
+func TestGoArchitectureLevels(t *testing.T) {
+	for _, tc := range []struct{ key, implicit, explicit string }{
+		{"GOPPC64", "power8", "power9"},
+		{"GORISCV64", "rva20u64", "rva22u64"},
+	} {
+		def := map[string]string{tc.key: tc.implicit}
+		nonDefault := map[string]string{tc.key: tc.explicit}
+		require.Empty(t, DiffGoBuildSettings(nil, def))
+		require.Empty(t, DiffGoBuildSettings(def, nil))
+		require.Len(t, DiffGoBuildSettings(nonDefault, def), 1)
+		require.Len(t, DiffGoBuildSettings(nonDefault, nil), 1)
+	}
+}

@@ -529,11 +529,12 @@ func TestConvertAndConstructBuildCommand_PreservesAndValidatesBuildSettings(t *t
 			GoVersion:  "go1.23.1",
 			ModulePath: "example.com/app",
 			BuildSettings: map[string]string{
-				"CGO_ENABLED":  "0",
-				"GOOS":         "linux",
-				"GOARCH":       "amd64",
-				"GOAMD64":      "v2",
-				"GOARM64":      "v8.2", // mismatched arch — must not be forwarded
+				"CGO_ENABLED": "0",
+				"GOOS":        "linux",
+				"GOARCH":      "amd64",
+				"GOAMD64":     "v2",
+				"GOARM64":     "v8.2", // mismatched arch — must not be forwarded
+				"GOPPC64":     "power9", "GORISCV64": "rva22u64",
 				"GOEXPERIMENT": "boringcrypto,rangefunc",
 				"-buildmode":   "pie",
 			},
@@ -552,15 +553,21 @@ func TestConvertAndConstructBuildCommand_PreservesAndValidatesBuildSettings(t *t
 		assert.Contains(t, cmd, "GOEXPERIMENT=boringcrypto,rangefunc")
 		assert.Contains(t, cmd, "-buildmode=pie")
 		assert.NotContains(t, cmd, "GOARM64=")
+		assert.NotContains(t, cmd, "GOPPC64=")
+		assert.NotContains(t, cmd, "GORISCV64=")
 	})
 
-	t.Run("forwards GO386, GOARM, and GOARM64 for matching architectures", func(t *testing.T) {
+	t.Run("forwards settings for matching architectures", func(t *testing.T) {
 		cases := []struct {
 			arch, key, val string
 		}{
 			{"386", "GO386", "softfloat"},
 			{"arm", "GOARM", "7,softfloat"},
 			{"arm64", "GOARM64", "v8.2,lse,crypto"},
+			{"ppc64le", "GOPPC64", "power9"},
+			{"ppc64", "GOPPC64", "power10"},
+			{"riscv64", "GORISCV64", "rva22u64"},
+			{"riscv64", "GORISCV64", "rva23u64"},
 		}
 		for _, tc := range cases {
 			bi := &BinaryInfo{
@@ -586,6 +593,8 @@ func TestConvertAndConstructBuildCommand_PreservesAndValidatesBuildSettings(t *t
 			{"GOAMD64", "v2;id"},
 			{"GO386", "sse2$(whoami)"},
 			{"GOARM", "7,weird"},
+			{"GOPPC64", "power11"},
+			{"GORISCV64", "rva21u64"},
 			{"GOARM64", "v8.2;rm -rf /"},
 			{"GOEXPERIMENT", "boringcrypto;touch /tmp/pwn"},
 		} {
