@@ -42,6 +42,8 @@ func TestOriginPreflightIntegrity(t *testing.T) {
 	defer server.Close()
 	repo := strings.TrimPrefix(server.URL, "http://") + "/copa-1678-preflight"
 	t.Logf("Origin preflight test registry: %s", repo)
+	// Originals share the input's repository: one in another repository that
+	// is not publicly readable is discarded rather than recovered.
 	application := map[string]string{specs.AnnotationBaseImageName: "example.com/application-base:stable", specs.AnnotationBaseImageDigest: digest.FromString("application B").String()}
 	images := map[string]v1.Image{}
 	for _, arch := range []string{originAMD64, "386"} {
@@ -53,7 +55,7 @@ func TestOriginPreflightIntegrity(t *testing.T) {
 		image, err = mutate.ConfigFile(image, cfg)
 		require.NoError(t, err)
 		images[arch] = mutate.MediaType(image, v1types.OCIManifestSchema1)
-		require.NoError(t, remote.Write(originTestReference(t, repo+"-base:"+arch), images[arch], remote.WithContext(ctx)))
+		require.NoError(t, remote.Write(originTestReference(t, repo+":base-"+arch), images[arch], remote.WithContext(ctx)))
 	}
 	t.Run("local-manifest", func(t *testing.T) {
 		for _, scenario := range []string{sourceOriginValid, sourceOriginPartial, "contradictory"} {
@@ -63,7 +65,7 @@ func TestOriginPreflightIntegrity(t *testing.T) {
 					annotations[types.AnnotationPatchOriginKind] = types.PatchOriginImage
 				}
 				if scenario == "contradictory" {
-					annotations[types.AnnotationPatchOriginName] = repo + "-base:amd64"
+					annotations[types.AnnotationPatchOriginName] = repo + ":base-amd64"
 					annotations[types.AnnotationPatchOriginDigest] = digest.FromString("contradictory origin").String()
 				}
 				image := originAnnotatedImage(t, images[originAMD64], annotations)
@@ -131,10 +133,10 @@ func TestOriginPreflightIntegrity(t *testing.T) {
 						if arch == originAMD64 && scenario != sourceOriginValid {
 							cfg, err := image.ConfigFile()
 							require.NoError(t, err)
-							cfg.Config.Labels["BaseImage"] = repo + "-base:" + arch
+							cfg.Config.Labels["BaseImage"] = repo + ":base-" + arch
 							cfg.Config.Labels[types.AnnotationPatchOriginKind] = types.PatchOriginImage
 							if scenario != sourceOriginPartial {
-								cfg.Config.Labels[types.AnnotationPatchOriginName] = repo + "-base:" + arch
+								cfg.Config.Labels[types.AnnotationPatchOriginName] = repo + ":base-" + arch
 								cfg.Config.Labels[types.AnnotationPatchOriginDigest] = digest.FromString("unavailable original").String()
 							}
 							if scenario == sourceOriginRepository {

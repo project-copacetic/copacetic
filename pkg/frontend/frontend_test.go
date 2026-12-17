@@ -3,6 +3,7 @@ package frontend
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,6 +11,8 @@ import (
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
 // Note: Build() and buildMultiarch() tests are covered by e2e tests in test/e2e/frontend/
@@ -326,4 +329,29 @@ func TestPlatformNormalization(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestPlatformReport(t *testing.T) {
+	reports := []types.PatchPlatform{
+		{Platform: ocispecs.Platform{OS: "linux", Architecture: "amd64"}, ReportFile: "/reports/scan-a.json"},
+		{Platform: ocispecs.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, ReportFile: "/reports/scan-b.json"},
+	}
+	// The report is found by the platform it describes, not its file name.
+	for _, tc := range []struct {
+		platform ocispecs.Platform
+		want     string
+	}{
+		{ocispecs.Platform{OS: "linux", Architecture: "amd64"}, "/reports/scan-a.json"},
+		{ocispecs.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, "/reports/scan-b.json"},
+		{ocispecs.Platform{OS: "linux", Architecture: "arm", Variant: "v6"}, ""},
+		{ocispecs.Platform{OS: "linux", Architecture: "arm64"}, ""},
+	} {
+		report, err := platformReport(reports, &tc.platform)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, report, platforms.Format(tc.platform))
+	}
+
+	duplicate := append(slices.Clone(reports), types.PatchPlatform{Platform: ocispecs.Platform{OS: "linux", Architecture: "amd64"}, ReportFile: "/reports/linux-amd64.json"})
+	_, err := platformReport(duplicate, &ocispecs.Platform{OS: "linux", Architecture: "amd64"})
+	require.ErrorContains(t, err, "both describe platform linux/amd64")
 }

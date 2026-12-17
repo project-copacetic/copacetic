@@ -794,6 +794,9 @@ type multiPlatformSource struct {
 	// local and baseLocal read each locally named source's archive at most
 	// once for the operation, bound to its captured root digest.
 	local, baseLocal localSource
+	// baseRead reads Base's children. It is nil unless Base came from another
+	// repository, which is then read the same anonymous way it was resolved.
+	baseRead indexMetadataReader
 }
 
 func captureMultiPlatformSource(ctx context.Context, image string) (*multiPlatformSource, error) {
@@ -844,14 +847,33 @@ func captureIndexSourceWithAccess(ctx context.Context, current *buildkit.ImageSo
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRecordedIndexOrigin, err)
 	}
-	base, err := access.resolve(ctx, pinned)
+	// The recorded index comes from annotations anyone who can push the index
+	// chooses. Read it with the caller's authority only in the index's own
+	// repository, and anonymously from its registry anywhere else.
+	anonymous := !sameOriginRepository(recorded.Name, current.Name)
+	resolve := access.resolve
+	if anonymous {
+		resolve = resolveImageSourceAnonymously
+	}
+	base, err := resolve(ctx, pinned)
 	if err != nil {
+		if anonymous && errors.Is(err, buildkit.ErrAnonymousLookup) && ctx.Err() == nil {
+			// Claim no common origin and recover none, as for an index whose
+			// origin was deliberately omitted. The recorded target is not logged.
+			log.Warnf("Not using the recorded original index of %s: it is in another repository that is not publicly readable", current.Name)
+			return source, nil
+		}
 		return nil, fmt.Errorf("%w: resolve %s: %w", errRecordedIndexOrigin, pinned, &indexLookupError{error: err, source: current})
 	}
 	if base == nil || base.Index == nil || base.Descriptor.Digest != recorded.Digest {
 		return nil, fmt.Errorf("%w: %s did not resolve to the recorded index", errRecordedIndexOrigin, pinned)
 	}
-	source.Base, source.baseLocal = base, newLocalSource(base.Name, base.Descriptor.Digest)
+	source.Base = base
+	if anonymous {
+		source.baseRead = readIndexChildMetadataAnonymously
+	} else {
+		source.baseLocal = newLocalSource(base.Name, base.Descriptor.Digest)
+	}
 	source.IndexLineage = recorded
 	if err := validateRecordedIndexChildrenWithReader(ctx, source, access.readMetadata); err != nil {
 		var lookup *indexLookupError
@@ -960,7 +982,7 @@ func commonBaseIndexLineage(ctx context.Context, source *multiPlatformSource, it
 			continue
 		}
 		if item.PatchedDesc.Digest == expected.Digest {
-			if !unpatchedIndexChild(ctx, source.baseLocal, source.Base, expected) {
+			if !unpatchedIndexChild(ctx, source.baseLocal, source.Base, expected, source.baseRead) {
 				log.Debugf("Omitting index source lineage: unchanged platform %s has unverified original ancestry", buildkit.FormatPlatform(*item.PatchedDesc.Platform))
 				return nil
 			}
@@ -1053,10 +1075,5 @@ func buildPatchingPlan(opts *types.Options, platforms []types.PatchPlatform) tui
 }
 
 func sameOriginRepository(left, right string) bool {
-	a, err := reference.ParseNormalizedNamed(left)
-	if err != nil {
-		return false
-	}
-	b, err := reference.ParseNormalizedNamed(right)
-	return err == nil && a.Name() == b.Name()
+	return buildkit.SameRepository(left, right)
 }

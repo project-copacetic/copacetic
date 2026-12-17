@@ -38,8 +38,12 @@ const (
 	falseConst          = "false"
 	trueConst           = "true"
 
-	resultQueryFormat = "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"
+	resultQueryFormat = "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 )
+
+// rpmResultManifestPath is where the tooling container writes the installed
+// package versions, outside the image's filesystem.
+const rpmResultManifestPath = "/tmp/copa-rpm-manifest"
 
 type rpmToolPaths map[string]string
 
@@ -257,6 +261,7 @@ func (rm *rpmManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 	// Resolve set of unique packages to update if UpdateManifest provided, else update all
 	var updates unversioned.UpdatePackages
 	var rpmComparer VersionComparer
+	var rejected []string
 	var err error
 
 	if manifest != nil {
@@ -271,9 +276,10 @@ func (rm *rpmManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		if err != nil {
 			return nil, nil, err
 		}
+		rejected = rejectedUpdateNames(manifest.OSUpdates, rpmComparer)
 		if len(updates) == 0 {
 			log.Warn("No update packages were specified to apply")
-			return &rm.config.ImageState, nil, nil
+			return suppliedImageState(rm.config), rejected, nil
 		}
 		log.Debugf("latest unique RPMs: %v", updates)
 	}
@@ -330,7 +336,7 @@ func (rm *rpmManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		}
 	}
 
-	return updatedImageState, errPkgs, nil
+	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
 func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, platform *ocispecs.Platform) error {
@@ -649,22 +655,9 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 
 	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if rm.config.PatchedConfigData != nil {
-		// Diff the base image and pat[]ched image to get previous patches
-		prevPatchDiff := llb.Diff(rm.config.ImageState, rm.config.PatchedImageState)
-
 		// Diff the current image state and new patches. In update-all mode imageStateCurrent is
 		// the check step's state, so the check's marker and metadata cache stay out of the patch.
-		newPatchDiff := llb.Diff(imageStateCurrent, installed)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{rm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultBytes, nil
+		return repatchMerge(rm.config, &imageStateCurrent, &installed), resultBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image. In update-all mode
@@ -840,7 +833,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		rm /tmp/rootfs/var/lib/rpm
 		rm -rf /tmp/rootfs/var/cache/tdnf
 
-		rpm --dbpath /tmp/rpmdb -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > /tmp/rootfs/manifest`
+		rpm --dbpath /tmp/rpmdb -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > /tmp/copa-rpm-manifest`
 
 		pkgStrings := []string{}
 		for _, u := range updates {
@@ -880,7 +873,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		rm /tmp/rootfs/var/lib/rpm
 		rm -rf /tmp/rootfs/var/cache/tdnf
 
-		rpm --dbpath /tmp/rpmdb -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > /tmp/rootfs/manifest`
+		rpm --dbpath /tmp/rpmdb -qa --qf="%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{ARCH}\n" > /tmp/copa-rpm-manifest`
 	}
 
 	errorValidation := falseConst
@@ -888,38 +881,30 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		errorValidation = trueConst
 	}
 
-	downloaded := busyboxCopied.Run(
+	run := busyboxCopied.Run(
 		llb.AddEnv("OS_VERSION", rm.osVersion),
 		llb.AddEnv("IGNORE_ERRORS", errorValidation),
 		buildkit.Sh(downloadCmd),
 		llb.WithProxy(utils.GetProxy()),
 		llb.AddMount("/tmp/rpmdb", rpmdb),
-	).AddMount("/tmp/rootfs", rm.config.ImageState)
+	)
+	downloaded := run.AddMount("/tmp/rootfs", *suppliedImageState(rm.config))
 
-	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &downloaded, "/manifest")
+	toolingRoot := run.Root()
+	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	withoutManifest := downloaded.File(llb.Rm("/manifest"))
-	diffBase := llb.Diff(rm.config.ImageState, withoutManifest)
-	downloaded = llb.Merge([]llb.State{diffBase, withoutManifest})
-
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
+	// If the image has been patched before, the updates were installed into the
+	// supplied image, so its earlier updates are kept and are not overwritten by
+	// the original's files.
 	if rm.config.PatchedConfigData != nil {
-		// Diff the base image and patched image to get previous patches
-		prevPatchDiff := llb.Diff(rm.config.ImageState, rm.config.PatchedImageState)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, downloaded})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{rm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultBytes, nil
+		return repatchMerge(rm.config, &rm.config.PatchedImageState, &downloaded), resultBytes, nil
 	}
+
+	diffBase := llb.Diff(rm.config.ImageState, downloaded)
+	downloaded = llb.Merge([]llb.State{diffBase, downloaded})
 
 	// Diff unpacked packages layers from previous and merge with target
 	diff := llb.Diff(rm.config.ImageState, downloaded)
@@ -959,7 +944,6 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	}
 
 	chrootDir := "/tmp/rootfs"
-	manifestFile := "/tmp/manifest"
 
 	// If specific updates provided, parse into pkg names, else will update all
 	if updates != nil {
@@ -988,7 +972,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
                 zypper --installroot "${COPA_CHROOT_DIR}" clean --all
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/zypp/* "${COPA_CHROOT_DIR}"/var/log/zypp/*
                 rm -rf "${COPA_CHROOT_DIR}"/var/tmp/* "${COPA_CHROOT_DIR}"/usr/share/doc/packages/*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
+                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
 	`
 	} else {
 		zypperCmd = `
@@ -1004,7 +988,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
                 zypper --installroot "${COPA_CHROOT_DIR}" clean --all
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/zypp/* "${COPA_CHROOT_DIR}"/var/log/zypp/*
                 rm -rf "${COPA_CHROOT_DIR}"/var/tmp/* "${COPA_CHROOT_DIR}"/usr/share/doc/packages/*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
+                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
 	`
 	}
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
@@ -1012,7 +996,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	run := toolingBase.Run(
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
-		llb.AddEnv("COPA_MANIFEST_FILE", filepath.Join(chrootDir, manifestFile)),
+		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
 		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
 		buildkit.Sh(zypperCmd),
 		llb.WithProxy(utils.GetProxy()),
@@ -1030,35 +1014,21 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 		}
 	}
 
-	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &downloaded, manifestFile)
+	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Remove the manifest file from the patched image
-	patchedState := downloaded.File(llb.Rm(manifestFile))
-
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if rm.config.PatchedConfigData != nil {
-		// Diff the base image and patched image to get previous patches
-		prevPatchDiff := llb.Diff(rm.config.ImageState, rm.config.PatchedImageState)
-
-		// Diff the base image and new patches
-		newPatchDiff := llb.Diff(rm.config.ImageState, patchedState)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{rm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultBytes, nil
+		// The updates were installed into the supplied image, which already
+		// holds the previous patch. Reapplying a diff from the original on top
+		// of that patch would restore files the new update removed; the caller
+		// squashes the re-patch into one layer.
+		return &downloaded, resultBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(rm.config.ImageState, patchedState)
+	patchDiff := llb.Diff(rm.config.ImageState, downloaded)
 	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
 
 	return &patchMerge, resultBytes, nil
@@ -1096,7 +1066,6 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	}
 
 	chrootDir := "/tmp/rootfs"
-	manifestFile := "/tmp/manifest"
 	reposDir := chrootDir + "/etc/yum.repos.d"
 	if rm.osType == utils.OSTypeFedora {
 		// Fedora 45 moved vendor repository definitions out of /etc.
@@ -1138,7 +1107,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
                     --setopt=reposdir="${COPA_REPOS_DIR}" \
                     clean all 2>/dev/null || true
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
+                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
 	`
 	} else {
 		dnfCmd = `
@@ -1158,7 +1127,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
                     --setopt=reposdir="${COPA_REPOS_DIR}" \
                     clean all 2>/dev/null || true
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
+                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
 	`
 	}
 	dnfCmd = fmt.Sprintf(dnfCmd, pkgs, pkgs)
@@ -1174,7 +1143,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_REPOS_DIR", reposDir),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
-		llb.AddEnv("COPA_MANIFEST_FILE", filepath.Join(chrootDir, manifestFile)),
+		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
 		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
 		buildkit.Sh(dnfCmd),
 		llb.WithProxy(utils.GetProxy()),
@@ -1192,27 +1161,21 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		}
 	}
 
-	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &downloaded, manifestFile)
+	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Remove the manifest file from the patched image
-	patchedState := downloaded.File(llb.Rm(manifestFile))
-
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if rm.config.PatchedConfigData != nil {
-		prevPatchDiff := llb.Diff(rm.config.ImageState, rm.config.PatchedImageState)
-		newPatchDiff := llb.Diff(rm.config.ImageState, patchedState)
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-		completePatchMerge := llb.Merge([]llb.State{rm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultBytes, nil
+		// The updates were installed into the supplied image, which already
+		// holds the previous patch. Reapplying a diff from the original on top
+		// of that patch would restore files the new update removed; the caller
+		// squashes the re-patch into one layer.
+		return &downloaded, resultBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(rm.config.ImageState, patchedState)
+	patchDiff := llb.Diff(rm.config.ImageState, downloaded)
 	patchMerge := llb.Merge([]llb.State{rm.config.ImageState, patchDiff})
 
 	return &patchMerge, resultBytes, nil
@@ -1236,12 +1199,6 @@ func getJSONPackageData(packageInfo map[string]string) ([]byte, error) {
 	}
 
 	return data, nil
-}
-
-// stripRPMEpoch drops a leading epoch from a version string. A report may specify one,
-// but the RPM naming scheme used in the results manifest does not carry it.
-func stripRPMEpoch(version string) string {
-	return version[strings.Index(version, ":")+1:]
 }
 
 func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionComparer, resultsBytes []byte, ignoreErrors bool) ([]string, error) {
@@ -1274,21 +1231,19 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	var errorPkgs []string
 	lineIndex := 0
 	for _, update := range updates {
-		if lineIndex >= len(lines) {
-			if err := absentPackageError(update.Name, stripRPMEpoch(update.InstalledVersion), stripRPMEpoch(update.FixedVersion), cmp); err != nil {
-				log.Error(err)
-				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = multierror.Append(allErrors, err)
-			}
-			continue
+		// An update is absent when no result line is left or the next one is
+		// another package's.
+		var line string
+		if lineIndex < len(lines) {
+			line = lines[lineIndex]
 		}
-		line := lines[lineIndex]
 		nameLen := len(update.Name)
 		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != '\t' {
-			if err := absentPackageError(update.Name, stripRPMEpoch(update.InstalledVersion), stripRPMEpoch(update.FixedVersion), cmp); err != nil {
-				log.Error(err)
+			if withhold, err := absentPackage(update.Name, update.InstalledVersion, update.FixedVersion, cmp); withhold {
 				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = multierror.Append(allErrors, err)
+				if err != nil {
+					allErrors = multierror.Append(allErrors, err)
+				}
 			}
 			continue
 		}
@@ -1303,7 +1258,9 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 			allErrors = multierror.Append(allErrors, err)
 			continue
 		}
-		version := line[nameLen+1 : archIndex]
+		// rpm prints "(none)" for a package without an epoch, which compares
+		// as epoch 0.
+		version := strings.TrimPrefix(line[nameLen+1:archIndex], "(none):")
 
 		if !cmp.IsValid(version) {
 			err := fmt.Errorf("invalid version %s found for package %s", version, update.Name)
@@ -1312,9 +1269,9 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 			allErrors = multierror.Append(allErrors, err)
 			continue
 		}
-		// Strip epoch from update.Version; report may specify it, but RPM naming scheme does not support epochs
-		expectedVersion := stripRPMEpoch(update.FixedVersion)
-		if cmp.LessThan(version, expectedVersion) {
+		// Both versions carry their epochs, which outrank the version: a fix
+		// that raises the epoch is not met by a higher version at a lower one.
+		if cmp.LessThan(version, update.FixedVersion) {
 			err = fmt.Errorf("downloaded package %s version %s lower than required %s for update", update.Name, version, update.FixedVersion)
 			log.Error(err)
 			errorPkgs = append(errorPkgs, update.Name)

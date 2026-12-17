@@ -61,21 +61,19 @@ func validatePacmanPackageVersions(updates unversioned.UpdatePackages, cmp Versi
 	var allErrors []error
 
 	for _, update := range updates {
-		if lineIndex >= len(lines) {
-			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
-				log.Error(err)
-				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = append(allErrors, err)
-			}
-			continue
+		// An update is absent when no result line is left or the next one is
+		// another package's.
+		var line string
+		if lineIndex < len(lines) {
+			line = lines[lineIndex]
 		}
-		line := lines[lineIndex]
 		nameLen := len(update.Name)
 		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != ' ' {
-			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
-				log.Error(err)
+			if withhold, err := absentPackage(update.Name, update.InstalledVersion, update.FixedVersion, cmp); withhold {
 				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = append(allErrors, err)
+				if err != nil {
+					allErrors = append(allErrors, err)
+				}
 			}
 			continue
 		}
@@ -124,9 +122,10 @@ func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversion
 		return nil, nil, err
 	}
 
+	rejected := rejectedUpdateNames(manifest.OSUpdates, pacmanComparer)
 	if len(updates) == 0 {
 		log.Warn("No update packages were specified to apply")
-		return &pm.config.ImageState, nil, nil
+		return suppliedImageState(pm.config), rejected, nil
 	}
 	log.Debugf("latest unique pacman packages: %v", updates)
 
@@ -140,7 +139,7 @@ func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversion
 		return nil, nil, err
 	}
 
-	return updatedImageState, errPkgs, nil
+	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
 func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversioned.UpdatePackages, ignoreErrors bool) (*llb.State, []byte, error) {
@@ -233,12 +232,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 	}
 
 	if pm.config.PatchedConfigData != nil {
-		prevPatchDiff := llb.Diff(pm.config.ImageState, pm.config.PatchedImageState)
-		newPatchDiff := llb.Diff(pacmanUpdated, pacmanInstalled)
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-		completePatchMerge := llb.Merge([]llb.State{pm.config.ImageState, squashedPatch})
-		return &completePatchMerge, resultManifestBytes, nil
+		return repatchMerge(pm.config, &pacmanUpdated, &pacmanInstalled), resultManifestBytes, nil
 	}
 
 	patchDiff := llb.Diff(pacmanUpdated, pacmanInstalled)
