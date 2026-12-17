@@ -1221,7 +1221,7 @@ func populateValidatedManifest(
 		errored[e] = struct{}{}
 	}
 	for _, u := range updates.OSUpdates {
-		if _, bad := errored[u.Name]; !bad {
+		if _, bad := errored[u.Name]; u.FixedVersion != "" && !bad {
 			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
 		}
 	}

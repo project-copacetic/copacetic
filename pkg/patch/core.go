@@ -517,12 +517,12 @@ func addResultAnnotations(result *gwclient.Result, annotations map[string]string
 	}
 }
 
-// getValidatedUpdates extracts validated updates (excluding errored packages).
+// getValidatedUpdates excludes unattempted and errored OS updates.
 func getValidatedUpdates(updates *unversioned.UpdateManifest, errPkgs []string) []unversioned.UpdatePackage {
 	var validatedUpdates []unversioned.UpdatePackage
 	if updates != nil {
 		for _, update := range updates.OSUpdates {
-			if !slices.Contains(errPkgs, update.Name) {
+			if update.FixedVersion != "" && !slices.Contains(errPkgs, update.Name) {
 				validatedUpdates = append(validatedUpdates, update)
 			}
 		}
