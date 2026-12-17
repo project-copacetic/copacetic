@@ -519,3 +519,33 @@ func TestNewPatchCmdDryRun_EndToEndCLI(t *testing.T) {
 		assert.ErrorContains(t, cmd.Execute(), "--dry-run cannot be used with --chart")
 	})
 }
+
+func TestDryRunGoToolchainIndependentOfLibraryLevel(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	file := filepath.Join(t.TempDir(), "stdlib.json")
+	const input = `{"SchemaVersion":2,"Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[
+ {"Target":"bin/app","Class":"lang-pkgs","Type":"gobinary","Vulnerabilities":[
+ {"VulnerabilityID":"TEST-1","PkgName":"stdlib","InstalledVersion":"v1.23.0","FixedVersion":"v1.24.1"},
+ {"VulnerabilityID":"TEST-2","PkgName":"example.org/lib","InstalledVersion":"v1.23.0","FixedVersion":"v1.24.1"}]}]}`
+	require.NoError(t, os.WriteFile(file, []byte(input), 0o600))
+	for _, tc := range []struct {
+		lib                     string
+		flags                   []string
+		stdlibStatus, libStatus string
+	}{
+		{"patch", []string{"--toolchain-patch-level=minor"}, "planned", "skipped"},
+		{"minor", []string{"--toolchain-patch-level=patch"}, "skipped", "planned"},
+		{"minor", nil, "skipped", "planned"},
+		{"patch", []string{"--toolchain-patch-level", "minor"}, "planned", "skipped"},
+	} {
+		cmd := NewPatchCmd()
+		cmd.SetArgs(append([]string{"-i", "example.invalid/app:1", "-r", file, "--dry-run", "--pkg-types=library", "--library-patch-level=" + tc.lib}, tc.flags...))
+		out, err := captureStdout(t, cmd.Execute)
+		require.NoError(t, err)
+		var plan patch.PatchPlan
+		require.NoError(t, json.Unmarshal([]byte(out), &plan))
+		require.Len(t, plan.Entries, 2)
+		require.Equal(t, tc.libStatus, plan.Entries[0].Status)
+		require.Equal(t, tc.stdlibStatus, plan.Entries[1].Status)
+	}
+}

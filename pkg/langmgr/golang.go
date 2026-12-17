@@ -1029,6 +1029,7 @@ func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion s
 			VCS:           make(map[string]string),
 			FileMode:      "0755",
 			FileOwner:     "0:0",
+			Synthetic:     true,
 		})
 	}
 	return binaries
@@ -1124,6 +1125,10 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 		binaryInfo = buildSyntheticBinaryInfo([]string{binaryPath}, gm.goVCSURL, goVersion)[0]
 	}
 	buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(binaryInfo, gm.config.ImageLabels)
+	buildInfo.BaseImage, err = goCompilerImage(binaryInfo.GoVersion, gm.toolchainPatchLevel)
+	if err != nil {
+		return nil, nil, err
+	}
 	modules, stdlib := filterGoPackages(group)
 	requirements := buildBinaryUpdateMap(modules)
 	for name := range requirements {
@@ -1153,6 +1158,9 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 	observed, err := detector.DetectGoBinary(ctx, gm.config.Client, &newState, gm.config.Platform, binaryPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading rebuilt binary: %w", err)
+	}
+	if err := verifyGoBuildParity(binaryInfo, observed, gm.toolchainPatchLevel); err != nil {
+		return nil, nil, err
 	}
 	outcomes, err := verifyBinaryUpdates(group, requirements, binaryInfo, observed)
 	if err != nil {
