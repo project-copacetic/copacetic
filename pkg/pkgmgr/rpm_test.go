@@ -1280,6 +1280,7 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 				}
 				foundMirrors := false
 				foundRepos := false
+				copied := map[string]bool{}
 				for _, call := range mockClient.Calls {
 					if call.Method != "Solve" {
 						continue
@@ -1289,6 +1290,12 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 					for _, raw := range request.Definition.Def {
 						var op pb.Op
 						require.NoError(t, op.Unmarshal(raw))
+						for _, action := range op.GetFile().GetActions() {
+							if cp := action.GetCopy(); cp != nil && strings.HasPrefix(cp.Dest, "/copa-repos") {
+								assert.True(t, cp.FollowSymlink, "materialize .repo links within the target root")
+								copied[cp.Src] = true
+							}
+						}
 						if exec := op.GetExec(); exec != nil {
 							if args := exec.Meta.Args; len(args) >= 7 && args[2] == repoMirrorsScript {
 								assert.Equal(t, []string{"/copa-repos", "rpm", tt.mirrors.rules}, args[4:7])
@@ -1303,6 +1310,9 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 					}
 				}
 				assert.Equal(t, tt.mirrors.rules != "", foundMirrors)
+				if tt.mirrors.rules != "" {
+					assert.Equal(t, map[string]bool{"/etc/yum.repos.d/*.repo": true, "/usr/share/dnf5/repos.d/*.repo": true}, copied)
+				}
 				assert.True(t, foundRepos, "chroot command must use the target's repository directories")
 			}
 

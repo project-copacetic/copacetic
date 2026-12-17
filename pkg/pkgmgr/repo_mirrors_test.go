@@ -103,11 +103,15 @@ proxy=https://packages.microsoft.com
 		"etc/yum.repos.d/redhat.repo": {
 			`[rhel]
 baseurl = https://cdn.redhat.com/content/dist/$releasever/$basearch/os,https://mirrors.example/fallback
+    file:///mnt/fallback
+    ftp://mirrors.example/legacy
     https://mirrors.example/another
 sslverify=1
 `,
 			`[rhel]
 baseurl = https://proxy.example/rhel/content/dist/$releasever/$basearch/os,http://mirror:9000/fallback
+    file:///mnt/fallback
+    ftp://mirrors.example/legacy
     http://mirror:9000/another
 sslverify=1
 `,

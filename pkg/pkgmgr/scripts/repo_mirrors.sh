@@ -22,6 +22,7 @@ lower() { printf %s "$1" | tr ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvw
 rewrite() {
     text=${line#"${line%%[![:space:]]*}"}
     case "$text" in ''|'#'*|';'*) return ;; esac
+    key=${text%%[:=[:space:]]*}
     # Only deb822 URIs and RPM baseurl accept continuation lines.
     case "$format:$text" in
         sources:*)
@@ -42,10 +43,10 @@ rewrite() {
                 esac
                 text=${text#"${text%%[![:space:]]*}"}
             done ;;
-        rpm:[Hh][Tt][Tt][Pp]://*|rpm:[Hh][Tt][Tt][Pp][Ss]://*) [ "$list" = true ] && [ "$text" != "$line" ] || return 0 ;;
+        # Other URI schemes still belong to the list, even though we leave them intact.
+        rpm:"$key"://*) [ "$list" = true ] && [ "$text" != "$line" ] || return 0 ;;
         rpm:*=*|pacman:*=*)
             list=false
-            key=${text%%[=[:space:]]*}
             case "$key" in Server|CacheServer) ;; *[A-Z]*) key=$(lower "$key") ;; esac
             case "$format:$key" in
                 rpm:baseurl) list=true ;;

@@ -898,22 +898,27 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		return nil, nil, err
 	}
 
-	reposRoot := rpmChrootDir
-	if rm.mirrors.rules != "" {
-		// The target may have no shell. Rewrite a copy of its repo files in
-		// tooling, leaving the writable installroot (and re-patch) untouched.
-		reposRoot = "/copa-repos"
-		toolingBase = toolingBase.File(llb.Copy(*suppliedImageState(rm.config), "/", reposRoot, &llb.CopyInfo{
-			IncludePatterns:     []string{"etc/yum.repos.d/*.repo", "usr/share/dnf5/repos.d/*.repo"},
-			CopyDirContentsOnly: true,
-			CreateDestPath:      true,
-		}))
-		toolingBase = toolingBase.Run(rm.mirrors.command(reposRoot), llb.WithCustomName("Configuring temporary DNF repositories")).Root()
-	}
-	reposDir := reposRoot + "/etc/yum.repos.d"
+	repoDirs := []string{"/etc/yum.repos.d"}
 	if rm.osType == utils.OSTypeFedora {
 		// Fedora 45 moved vendor repository definitions out of /etc.
-		reposDir += "," + reposRoot + "/usr/share/dnf5/repos.d"
+		repoDirs = append(repoDirs, "/usr/share/dnf5/repos.d")
+	}
+	reposRoot := rpmChrootDir
+	if rm.mirrors.rules != "" {
+		// Follow each .repo link in the target root, not in the tooling image.
+		// Wildcards need an existing parent even when empty matches are allowed.
+		reposRoot = "/copa-repos"
+		for _, dir := range repoDirs {
+			source := suppliedImageState(rm.config).File(llb.Mkdir(dir, 0o755, llb.WithParents(true)))
+			toolingBase = toolingBase.File(llb.Mkdir(reposRoot+dir, 0o755, llb.WithParents(true)).
+				Copy(source, dir+"/*.repo", reposRoot+dir+"/", &llb.CopyInfo{
+					AllowWildcard: true, AllowEmptyWildcard: true, FollowSymlinks: true,
+				}))
+		}
+		toolingBase = toolingBase.Run(rm.mirrors.command(reposRoot), llb.WithCustomName("Configuring temporary DNF repositories")).Root()
+	}
+	for i, dir := range repoDirs {
+		repoDirs[i] = reposRoot + dir
 	}
 
 	// If specific updates provided, parse into pkg names, else will update all
@@ -984,7 +989,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 
 	run := toolingBase.Run(
 		llb.AddEnv("COPA_CHROOT_DIR", rpmChrootDir),
-		llb.AddEnv("COPA_REPOS_DIR", reposDir),
+		llb.AddEnv("COPA_REPOS_DIR", strings.Join(repoDirs, ",")),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
 		llb.AddEnv("COPA_UPDATES_MARKER", rpmUpdatesMarker),
