@@ -116,7 +116,12 @@ func TestSourceCaptureCompatibility(t *testing.T) {
 				require.NoError(t, err)
 				cfg, err := patched.ConfigFile()
 				require.NoError(t, err)
-				require.Equal(t, hash.String(), cfg.Config.Labels[types.AnnotationPatchOriginDigest])
+				if generation == "p2" && (scenario == "local-alias" || scenario == "qualified-local-alias") {
+					// The original alias is local to Docker and outside the output repository.
+					requireDiscardedOrigin(t, patched)
+				} else {
+					require.Equal(t, hash.String(), cfg.Config.Labels[types.AnnotationPatchOriginDigest])
+				}
 				for key, value := range application {
 					require.Equal(t, value, cfg.Config.Labels[key])
 				}

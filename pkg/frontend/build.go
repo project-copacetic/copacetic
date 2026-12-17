@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/containerd/platforms"
+	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
@@ -130,6 +131,7 @@ func frontendResultAnnotations(configData []byte, managerAnnotations map[string]
 }
 
 func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocispecs.Platform, managerAnnotations map[string]string, lineage *types.SourceLineage) (map[string][]byte, error) {
+	baseConfig := configData
 	if patchedConfigData != nil {
 		merged, err := common.MergeImageRuntimeConfig(configData, patchedConfigData)
 		if err != nil {
@@ -166,7 +168,19 @@ func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocis
 	if err != nil {
 		return nil, err
 	}
+	// Record the layers the patch is built on so a re-patch can find them in
+	// the output itself.
+	configData, err = copabuildkit.WithOriginalChainID(configData, baseConfig)
+	if err != nil {
+		return nil, err
+	}
 
+	return exportMetadata(configData, platform, resultAnnotations), nil
+}
+
+// exportMetadata is the exporter metadata for an image config and its
+// manifest annotations.
+func exportMetadata(configData []byte, platform *ocispecs.Platform, annotations map[string]string) map[string][]byte {
 	configKey := exptypes.ExporterImageConfigKey
 	if platform != nil {
 		configKey += "/" + platforms.Format(*platform)
@@ -174,10 +188,10 @@ func frontendResultMetadata(configData, patchedConfigData []byte, platform *ocis
 	metadata := map[string][]byte{
 		configKey: configData,
 	}
-	for key, value := range resultAnnotations {
+	for key, value := range annotations {
 		metadata[exptypes.AnnotationManifestKey(platform, key)] = []byte(value)
 	}
-	return metadata, nil
+	return metadata
 }
 
 // ensureTempDir makes sure the directory returned by os.TempDir() exists
@@ -265,43 +279,21 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 	if err != nil {
 		return llb.State{}, errors.Wrap(err, "failed to set up buildkit config and package manager")
 	}
+	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
+		return llb.State{}, err
+	}
 
 	// Parse the vulnerability report if provided
 	var um *unversioned.UpdateManifest
-	reportPath := opts.Report
-	if reportPath != "" {
-		// For platform-specific builds, adjust the report path
-		if platform != nil {
-			// Check if the report path is a directory with platform-specific files
-			if fi, err := os.Stat(reportPath); err == nil && fi.IsDir() {
-				// Build platform-specific filename
-				platformFile := fmt.Sprintf("%s-%s", platform.OS, platform.Architecture)
-				if platform.Variant != "" {
-					platformFile = fmt.Sprintf("%s-%s", platformFile, platform.Variant)
-				}
-				platformFile += jsonExt
-
-				specificReportPath := filepath.Join(reportPath, platformFile)
-				// Check if platform-specific report exists
-				if _, err := os.Stat(specificReportPath); err == nil {
-					reportPath = specificReportPath
-				} else {
-					bklog.G(ctx).WithField("component", "copa-frontend").
-						WithField("platform", platformFile).
-						Warn("No report found for platform, skipping patch")
-					return config.ImageState, nil
-				}
-			}
-		}
-
+	if opts.Report != "" {
 		bklog.G(ctx).WithField("component", "copa-frontend").
-			WithField("reportPath", reportPath).
+			WithField("reportPath", opts.Report).
 			Info("About to parse vulnerability report")
 
 		var err error
-		um, err = report.TryParseScanReport(reportPath, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+		um, err = report.TryParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
 		if err != nil {
-			return llb.State{}, errors.Wrapf(err, "failed to parse vulnerability report from path: %s", reportPath)
+			return llb.State{}, errors.Wrapf(err, "failed to parse vulnerability report from path: %s", opts.Report)
 		}
 		targetPlatform := platform
 		if targetPlatform == nil && strings.TrimSpace(um.Metadata.Config.Arch) != "" {
@@ -336,6 +328,98 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 	}
 
 	return patchedState, nil
+}
+
+// keepSuppliedImage returns the image as supplied for platform, including any
+// earlier patch, and exports its config as it was, with the Chisel provenance
+// it records mirrored to the manifest as on any export. Nothing is patched, so
+// no origin the image records is looked up and no patch metadata is added.
+// The image must be for platform: a single-platform image resolves whatever
+// platform is requested.
+func (f *Frontend) keepSuppliedImage(ctx context.Context, opts *types.Options, platform *ocispecs.Platform) (llb.State, error) {
+	config, err := copabuildkit.ReadSuppliedImage(ctx, f.client, opts.Image, platform)
+	if err != nil {
+		return llb.State{}, errors.Wrap(err, "failed to read image to keep as supplied")
+	}
+	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
+		return llb.State{}, err
+	}
+	annotations, err := frontendResultAnnotations(config.ConfigData, nil)
+	if err != nil {
+		return llb.State{}, errors.Wrap(err, "failed to prepare frontend image metadata")
+	}
+	f.client = &resultMetadataClient{
+		Client:   f.client,
+		owner:    f,
+		metadata: exportMetadata(config.ConfigData, platform, annotations),
+	}
+	return config.ImageState, nil
+}
+
+// readFrontendImageRoot reads an image's index through the gateway. Tests
+// replace it.
+var readFrontendImageRoot = copabuildkit.ReadImageRootWithClient
+
+// verifySuppliedPlatform checks that the supplied image is for platform. A
+// single-platform image resolves whatever platform is requested, and so can
+// an index through BuildKit's compatible-platform matching, and the result
+// would otherwise be exported under the requested platform.
+func verifySuppliedPlatform(ctx context.Context, client gwclient.Client, config *copabuildkit.Config, platform *ocispecs.Platform, image string) error {
+	if platform == nil {
+		return nil
+	}
+	supplied := config.ConfigData
+	if config.PatchedConfigData != nil {
+		supplied = config.PatchedConfigData
+	}
+	var declared ocispecs.Platform
+	if err := json.Unmarshal(supplied, &declared); err != nil {
+		return errors.Wrap(err, "failed to parse image config")
+	}
+	if declared.OS == "" || declared.Architecture == "" {
+		return nil
+	}
+	want, got := platforms.Normalize(*platform), platforms.Normalize(declared)
+	mismatch := errors.Errorf("image %s has no %s image; it is %s", image, platforms.Format(want), platforms.Format(got))
+	if want.OS != got.OS || want.Architecture != got.Architecture {
+		return mismatch
+	}
+	// byConfig is the verdict when the normalized variants decide.
+	var byConfig error
+	if want.Variant != got.Variant {
+		byConfig = mismatch
+	}
+	if declared.Variant != "" || want.Variant == "" {
+		return byConfig
+	}
+	// The config omits the variant requested, so its normalized default
+	// cannot tell a v6 image matched for a v7 request from a v7 image. A
+	// manifest descriptor for exactly that platform in the image's index can;
+	// a nested index is matched again by BuildKit, so it cannot. A single
+	// manifest is the image whatever the platform, and keeps the default.
+	unverifiable := func(reason string) error {
+		return errors.Errorf("cannot verify that image %s is %s: its config names no variant and %s", image, platforms.Format(want), reason)
+	}
+	if config.SuppliedImage == "" {
+		return unverifiable("it has no digest")
+	}
+	index, err := readFrontendImageRoot(ctx, client, config.SuppliedImage, platform)
+	switch {
+	case errors.Is(err, copabuildkit.ErrImageRootUnavailable):
+		return unverifiable("this BuildKit cannot read its manifest")
+	case err != nil:
+		return errors.Wrapf(err, "failed to verify the platform of image %s", image)
+	case index == nil:
+		return byConfig
+	}
+	descriptor, err := (&copabuildkit.ImageSource{Index: index}).PlatformDescriptor(platform)
+	switch {
+	case err != nil || descriptor.Platform == nil || platforms.Normalize(*descriptor.Platform).Variant != want.Variant:
+		return mismatch
+	case !v1types.MediaType(descriptor.MediaType).IsImage():
+		return unverifiable("its index names a nested index for that platform")
+	}
+	return nil
 }
 
 func currentFrontendImageState(config *copabuildkit.Config) llb.State {
@@ -377,7 +461,7 @@ func validateFrontendReportPlatform(updates *unversioned.UpdateManifest, targetP
 
 	target := platforms.Normalize(*targetPlatform)
 	if target.OS == "" {
-		target.OS = "linux"
+		target.OS = osLinux
 	}
 	reportPlatform := platforms.Normalize(ocispecs.Platform{
 		OS:           target.OS,
@@ -425,8 +509,10 @@ func installFrontendUpdates(
 		case err != nil:
 			return llb.State{}, false, errors.Wrap(err, "failed to install package updates")
 		default:
+			// Managers return the image unchanged when every update was
+			// rejected and errors are ignored.
+			osUpdated = patchedState.Output() != state.Output()
 			state = *patchedState
-			osUpdated = true
 		}
 	}
 
@@ -472,7 +558,12 @@ func installFrontendUpdates(
 		}
 	}
 
-	return state, osUpdated, nil
+	// A re-patch keeps the original's layers and one layer with every patch.
+	squashed, err := copabuildkit.SafeSquashRepatch(ctx, config.Client, config, &state)
+	if err != nil {
+		return llb.State{}, false, err
+	}
+	return squashed, osUpdated, nil
 }
 
 // extractReportFromContext extracts a report file or directory from the BuildKit context.
@@ -643,10 +734,12 @@ func extractReportDirectory(ctx context.Context, ref gwclient.Reference, reportP
 			entryPath := filepath.Join(reportPath, filepath.Base(entry.GetPath()))
 
 			// Read file (with chunking support for large files)
+			// A report that is present but cannot be read must not look absent,
+			// which would keep its platform unpatched.
 			extractedFile, err := extractReportFile(ctx, ref, entryPath, entry.Size)
 			if err != nil {
-				bklog.G(ctx).WithError(err).WithField("file", entryPath).Warn("Failed to extract report file from directory")
-				continue
+				os.RemoveAll(tmpDir)
+				return "", errors.Wrapf(err, "failed to extract report file %s from directory", entryPath)
 			}
 
 			// Move to the reports directory
@@ -655,9 +748,13 @@ func extractReportDirectory(ctx context.Context, ref gwclient.Reference, reportP
 				// If rename fails, try copy
 				data, readErr := os.ReadFile(extractedFile)
 				if readErr == nil {
-					_ = os.WriteFile(destPath, data, 0o600)
+					readErr = os.WriteFile(destPath, data, 0o600)
 				}
 				os.RemoveAll(filepath.Dir(extractedFile))
+				if readErr != nil {
+					os.RemoveAll(tmpDir)
+					return "", errors.Wrapf(readErr, "failed to store report file %s", entryPath)
+				}
 			}
 		}
 	}

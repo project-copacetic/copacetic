@@ -37,8 +37,14 @@ var selectDPKGUpdatesScript []byte
 //go:embed scripts/probe_dpkg.sh
 var probeDPKGScript []byte
 
+//go:embed scripts/prune_stale_statusd.sh
+var pruneStaleStatusdScript string
+
 //go:embed scripts/finalize_dpkg_status.sh
 var finalizeDPKGStatusScript []byte
+
+//go:embed scripts/update_ca_certificates_shim.sh
+var updateCACertificatesShimScript []byte
 
 const (
 	dpkgLibPath        = "/var/lib/dpkg"
@@ -255,10 +261,11 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	if err != nil {
 		return nil, nil, err
 	}
+	rejected := rejectedUpdateNames(manifest.OSUpdates, debComparer)
 	if len(updates) == 0 {
 		log.Warn("No update packages were specified to apply")
 		state := dm.currentImageState()
-		return &state, nil, nil
+		return &state, rejected, nil
 	}
 
 	var updatedImageState *llb.State
@@ -281,7 +288,7 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 		return nil, nil, err
 	}
 
-	return updatedImageState, errPkgs, nil
+	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
 // stateFileExists solves the state and probes path with StatFile only. Keeping
@@ -1783,6 +1790,17 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		).Root()
 	}
 
+	// apt only updates /var/lib/dpkg/status. Once the upgrade has succeeded, drop
+	// status.d records for packages it just upgraded so scanners do not see both
+	// the old and the new version. The external-tooling paths manage status.d
+	// themselves and are left alone.
+	if !dm.installationMode.usesExternalTools() {
+		aptGetInstalled = aptGetInstalled.Run(
+			buildkit.Sh(pruneStaleStatusdScript),
+			llb.WithCustomName("Removing stale status.d records"),
+		).Root()
+	}
+
 	// Write results.manifest to host for post-patch validation
 	const outputResultsTemplate = `sh -c 'grep "^Package:\|^Architecture:\|^Version:" "%s" >> "%s"'`
 	outputResultsCmd := fmt.Sprintf(outputResultsTemplate, dpkgStatusPath, resultManifest)
@@ -1799,21 +1817,7 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 
 	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if dm.config.PatchedConfigData != nil {
-		// Diff the base image and patched image to get previous patches
-		prevPatchDiff := llb.Diff(dm.config.ImageState, dm.config.PatchedImageState)
-
-		// Diff the base image and new patches
-		newPatchDiff := llb.Diff(aptGetUpdated, aptGetInstalled)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{dm.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultsBytes, nil
+		return repatchMerge(dm.config, &aptGetUpdated, &aptGetInstalled), resultsBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image
@@ -1937,6 +1941,18 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 			File(llb.Mkfile(dpkgUpdatePackagesPath, 0o444, selectedPackageData))
 	}
 
+	// The archive's update-ca-certificates uses openssl rehash for configured
+	// targets. Prepare it in the tooling image before applying target Debconf.
+	if dm.installationMode == dpkgInstallationModeExternalStatusDirectory {
+		updated = updated.Run(
+			buildkit.Sh(`if grep -Eq '^ca-certificates([:=]|$)' `+dpkgUpdatePackagesPath+` && ! command -v openssl >/dev/null; then
+				apt-get -o Acquire::Retries=3 install -y --no-install-recommends openssl
+			fi`),
+			llb.WithProxy(utils.GetProxy()),
+			llb.WithCustomName("Preparing certificate tooling for Debian package updates"),
+		).Root()
+	}
+
 	// Rebuild enough of the temporary dpkg administrative database to run
 	// maintainer scripts. Full-status images already provide complete control
 	// paragraphs, so a minimal administrative tree is sufficient and avoids
@@ -1998,7 +2014,8 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 
 	updated = updated.
 		File(llb.Mkfile("/download.sh", 0o555, aptGetDownloadScript)).
-		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript))
+		File(llb.Mkfile("/finalize_dpkg_status.sh", 0o555, finalizeDPKGStatusScript)).
+		File(llb.Mkfile("/update_ca_certificates_shim.sh", 0o555, updateCACertificatesShimScript))
 
 	// Always base the temporary target root on the currently supplied image. In
 	// particular, a second Copa run must use the already-patched dpkg status and
@@ -2180,7 +2197,10 @@ func validateDebianPackageVersions(
 			if !ok {
 				installedVersion, wasInstalled := installedVersions[identity]
 				if !wasInstalled {
-					log.Warnf("Package %s is not installed, may have been uninstalled during upgrade", identity)
+					// Nothing verifies a fixed version, so the package is not
+					// reported as fixed, but its absence alone is not an error.
+					log.Warnf("Package %s is not installed, may have been uninstalled during upgrade; it is not reported as fixed", identity)
+					errorPkgs = append(errorPkgs, update.Name)
 					continue
 				}
 				// APT does not download an archive for an already-current multiarch

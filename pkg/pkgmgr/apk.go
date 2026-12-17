@@ -72,21 +72,19 @@ func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	var errorPkgs []string
 	lineIndex := 0
 	for _, update := range updates {
-		if lineIndex >= len(lines) {
-			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
-				log.Error(err)
-				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = multierror.Append(allErrors, err)
-			}
-			continue
+		// An update is absent when no result line is left or the next one is
+		// another package's.
+		var line string
+		if lineIndex < len(lines) {
+			line = lines[lineIndex]
 		}
-		line := lines[lineIndex]
 		nameLen := len(update.Name)
 		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != '-' {
-			if err := absentPackageError(update.Name, update.InstalledVersion, update.FixedVersion, cmp); err != nil {
-				log.Error(err)
+			if withhold, err := absentPackage(update.Name, update.InstalledVersion, update.FixedVersion, cmp); withhold {
 				errorPkgs = append(errorPkgs, update.Name)
-				allErrors = multierror.Append(allErrors, err)
+				if err != nil {
+					allErrors = multierror.Append(allErrors, err)
+				}
 			}
 			continue
 		}
@@ -135,9 +133,10 @@ func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 	if err != nil {
 		return nil, nil, err
 	}
+	rejected := rejectedUpdateNames(manifest.OSUpdates, apkComparer)
 	if len(updates) == 0 {
 		log.Warn("No update packages were specified to apply")
-		return &am.config.ImageState, nil, nil
+		return suppliedImageState(am.config), rejected, nil
 	}
 	log.Debugf("latest unique APKs: %v", updates)
 
@@ -152,7 +151,7 @@ func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		return nil, nil, err
 	}
 
-	return updatedImageState, errPkgs, nil
+	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
 // Patch a regular alpine image with:
@@ -252,21 +251,7 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 
 	// If the image has been patched before, diff the base image and patched image to retain previous patches
 	if am.config.PatchedConfigData != nil {
-		// Diff the base image and patched image to get previous patches
-		prevPatchDiff := llb.Diff(am.config.ImageState, am.config.PatchedImageState)
-
-		// Diff the base image and new patches
-		newPatchDiff := llb.Diff(apkUpdated, apkInstalled)
-
-		// Merging these two diffs will discard everything in the filesystem that hasn't changed
-		// Doing llb.Scratch ensures we can keep everything in the filesystem that has not changed
-		combinedPatch := llb.Merge([]llb.State{prevPatchDiff, newPatchDiff})
-		squashedPatch := llb.Scratch().File(llb.Copy(combinedPatch, "/", "/"))
-
-		// Merge previous and new patches into the base image
-		completePatchMerge := llb.Merge([]llb.State{am.config.ImageState, squashedPatch})
-
-		return &completePatchMerge, resultManifestBytes, nil
+		return repatchMerge(am.config, &apkUpdated, &apkInstalled), resultManifestBytes, nil
 	}
 
 	// Diff the installed updates and merge that into the target image

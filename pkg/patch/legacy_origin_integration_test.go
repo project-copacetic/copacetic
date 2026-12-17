@@ -37,6 +37,8 @@ func testLegacyOriginFallback(t *testing.T, ctx context.Context, addr, repo stri
 		require.NoError(t, err)
 		config = config.DeepCopy()
 		config.Config.Labels = withoutSourceLineageAnnotations(config.Config.Labels)
+		// Legacy outputs predate both the origin tuple and the layer fingerprint.
+		delete(config.Config.Labels, types.LabelPatchOriginalChainID)
 		config.Config.Labels["BaseImage"] = repo + ":unavailable-legacy-original"
 		_, err = remote.Get(originTestReference(t, config.Config.Labels["BaseImage"]), remote.WithContext(ctx))
 		require.Error(t, err, "legacy original must be unavailable")

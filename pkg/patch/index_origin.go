@@ -21,6 +21,15 @@ type indexMetadataReader func(ctx context.Context, local localSource, parent, im
 
 var readIndexChildMetadata indexMetadataReader = readImmutableImageMetadata
 
+// Origins recorded in another repository than the image being patched are
+// resolved and read without credentials and without the local image store.
+var (
+	resolveImageSourceAnonymously                         = buildkit.ResolveImageSourceAnonymously
+	readIndexChildMetadataAnonymously indexMetadataReader = func(ctx context.Context, _ localSource, _, image string, _ *specs.Platform) (map[string]string, map[string]string, error) {
+		return buildkit.ReadImageMetadataAnonymously(ctx, image)
+	}
+)
+
 // A recorded parent claim must not contradict any child's recorded origin.
 // This is a preflight: platform patchers may export before final index assembly.
 // Missing child claims remain unverified and may still omit the output tuple.
@@ -180,12 +189,15 @@ func readImmutableImageMetadata(ctx context.Context, shared localSource, parent,
 // Descriptor equality only proves unchanged content. Docker lists can lose
 // index annotations, and legacy children retain their patch marker in config.
 // Unavailable metadata leaves this optional common-origin claim unverified.
-func unpatchedIndexChild(ctx context.Context, local localSource, source *buildkit.ImageSource, child *specs.Descriptor) bool {
+func unpatchedIndexChild(ctx context.Context, local localSource, source *buildkit.ImageSource, child *specs.Descriptor, read indexMetadataReader) bool {
+	if read == nil {
+		read = readIndexChildMetadata
+	}
 	ref, err := platformSourceReference(source, child.Platform)
 	if err != nil {
 		return false
 	}
-	manifest, labels, err := readIndexChildMetadata(ctx, local, source.Name, ref, child.Platform)
+	manifest, labels, err := read(ctx, local, source.Name, ref, child.Platform)
 	if err != nil {
 		return false
 	}
