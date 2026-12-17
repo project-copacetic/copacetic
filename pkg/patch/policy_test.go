@@ -7,6 +7,7 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/types/v1alpha2"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -268,5 +269,32 @@ func TestPreviewSkipsNonNewerGoTargets(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUntitledPluginWarningsKeepAdvisoryContext(t *testing.T) {
+	const input = `{"apiVersion":"v1alpha2","langupdates":[
+ {"type":"python-pkg","name":"demo","installedVersion":"1.0.0","fixedVersion":"1.0.1","vulnerabilityID":"TEST-B","primaryURL":"https://example.org/b","cweIDs":["CWE-347"]},
+ {"type":"python-pkg","name":"demo","installedVersion":"1.0.0","fixedVersion":"1.0.1","vulnerabilityID":"TEST-A","cweIDs":["cwe-347"]},
+ {"type":"python-pkg","name":"demo","installedVersion":"1.0.0","fixedVersion":"1.0.1","vulnerabilityID":"TEST-A","primaryURL":"https://example.org/a","cweIDs":["CWE-347","CWE-347"]}
+ ]}`
+	manifest, err := v1alpha2.ConvertV1alpha2UpdateManifestToUnversionedUpdateManifest([]byte(input))
+	require.NoError(t, err)
+	plan := BuildPatchPlan("", "", manifest, "")
+	var buf bytes.Buffer
+	require.NoError(t, WritePatchPlan(&buf, plan))
+	var decoded PatchPlan
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+	require.Len(t, decoded.Entries, 1)
+	warnings := decoded.Entries[0].BehaviorWarnings
+	require.Len(t, warnings, 2)
+	rendered := tui.RenderBehaviorWarningsBlock(toTUIDryRunEntries(plan.Entries))
+	for i, id := range []string{"TEST-A", "TEST-B"} {
+		ref := []string{"https://example.org/a", "https://example.org/b"}[i]
+		assert.Equal(t, id, warnings[i].AdvisoryID)
+		assert.Equal(t, "CWE-347", warnings[i].CWE)
+		assert.Equal(t, ref, warnings[i].UpstreamReference)
+		assert.Contains(t, rendered, id)
+		assert.Contains(t, rendered, ref)
 	}
 }
