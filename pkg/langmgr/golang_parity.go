@@ -18,6 +18,12 @@ var CriticalGoBuildSettings = []string{
 	"GOOS",
 	"GOARCH",
 	"CGO_ENABLED",
+	// Compare recorded native flags at readback instead of replaying arbitrary
+	// compiler and linker arguments from the original binary.
+	"CGO_CFLAGS",
+	"CGO_CPPFLAGS",
+	"CGO_CXXFLAGS",
+	"CGO_LDFLAGS",
 	"-tags",
 	"-buildmode",
 	"-ldflags",

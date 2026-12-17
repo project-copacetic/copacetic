@@ -161,3 +161,17 @@ func TestGoArchitectureLevels(t *testing.T) {
 		require.Len(t, DiffGoBuildSettings(nonDefault, nil), 1)
 	}
 }
+
+func TestGoParityRejectsCGOFlagDrift(t *testing.T) {
+	for _, key := range []string{"CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+		t.Run(key, func(t *testing.T) {
+			original := &provenance.BinaryInfo{Path: "/app", BuildSettings: map[string]string{"CGO_ENABLED": "1", key: "-fpack-struct=1"}}
+			rebuilt := &provenance.BinaryInfo{BuildSettings: map[string]string{"CGO_ENABLED": "1"}}
+			require.ErrorContains(t, verifyGoBuildParity(original, rebuilt, ""), key)
+			rebuilt.BuildSettings[key] = "-fpack-struct=2"
+			require.ErrorContains(t, verifyGoBuildParity(original, rebuilt, ""), key)
+			rebuilt.BuildSettings[key] = original.BuildSettings[key]
+			require.NoError(t, verifyGoBuildParity(original, rebuilt, ""))
+		})
+	}
+}
