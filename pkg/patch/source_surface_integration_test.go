@@ -15,9 +15,34 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/identity"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/require"
 )
+
+// A fingerprint can identify the base layers even when the original image
+// cannot be read anonymously. Neither surface may claim that origin.
+func requireDiscardedOrigin(t *testing.T, image v1.Image) {
+	t.Helper()
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	manifest, err := image.Manifest()
+	require.NoError(t, err)
+	for _, values := range []map[string]string{cfg.Config.Labels, manifest.Annotations} {
+		require.NotContains(t, values, types.AnnotationPatchOriginKind)
+		require.NotContains(t, values, types.AnnotationPatchOriginName)
+		require.NotContains(t, values, types.AnnotationPatchOriginDigest)
+	}
+
+	// The recorded ChainID must describe a prefix below the patch layer.
+	ids := cfg.RootFS.DiffIDs
+	require.Greater(t, len(ids), 1)
+	prefix := make([]digest.Digest, len(ids)-1)
+	for i := range prefix {
+		prefix[i] = digest.Digest(ids[i].String())
+	}
+	require.Contains(t, identity.ChainIDs(prefix), digest.Digest(cfg.Config.Labels[types.LabelPatchOriginalChainID]))
+}
 
 func testSourceOriginSurfaces(t *testing.T, ctx context.Context, addr, repo string, application map[string]string) {
 	t.Helper()
@@ -37,10 +62,15 @@ func testSourceOriginSurfaces(t *testing.T, ctx context.Context, addr, repo stri
 		bare, err = mutate.ConfigFile(bare, config)
 		require.NoError(t, err)
 		bare = mutate.MediaType(bare, v1types.OCIManifestSchema1)
+		scenarios := []string{
+			"matching", "alias", "same-repo-matching", "same-repo-alias",
+			"descriptor-partial", "descriptor-digest", "descriptor-repository", "manifest-partial", "split",
+		}
 		for _, route := range []string{"single", "multi", "gateway"} {
 			t.Run(route, func(t *testing.T) {
-				for _, scenario := range []string{"matching", "alias", "descriptor-partial", "descriptor-digest", "descriptor-repository", "manifest-partial", "split"} {
-					t.Run(scenario, func(t *testing.T) {
+				for _, name := range scenarios {
+					t.Run(name, func(t *testing.T) {
+						scenario, sameRepo := strings.CutPrefix(name, "same-repo-")
 						descriptorAnnotations := origin.Annotations()
 						manifestAnnotations := origin.Annotations()
 						descriptorAnnotations["com.example.surface-descriptor"] = "preserved"
@@ -62,8 +92,13 @@ func testSourceOriginSurfaces(t *testing.T, ctx context.Context, addr, repo stri
 							delete(manifestAnnotations, types.AnnotationPatchOriginName)
 						}
 						image := originAnnotatedImage(t, bare, manifestAnnotations)
-						input := repo + "-surfaces:" + route + "-" + scenario
-						output := repo + ":surface-output-" + route + "-" + scenario
+						// Keep the output outside the path blocked by the gateway fixture.
+						inputRepo, outputRepo := repo+"-surfaces", repo
+						if sameRepo {
+							inputRepo, outputRepo = repo, repo+"-outputs"
+						}
+						input := inputRepo + ":surface-input-" + route + "-" + name
+						output := outputRepo + ":surface-output-" + route + "-" + name
 						index := mutate.IndexMediaType(mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
 							Add: image, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: originAMD64}, Annotations: descriptorAnnotations},
 						}), v1types.OCIImageIndex)
@@ -103,7 +138,14 @@ func testSourceOriginSurfaces(t *testing.T, ctx context.Context, addr, repo stri
 						require.NoError(t, err)
 						manifest, err := result.Manifest()
 						require.NoError(t, err)
-						require.Equal(t, origin.Digest.String(), manifest.Annotations[types.AnnotationPatchOriginDigest])
+						if sameRepo {
+							require.Equal(t, origin.Digest.String(), manifest.Annotations[types.AnnotationPatchOriginDigest])
+							cfg, err := result.ConfigFile()
+							require.NoError(t, err)
+							require.Equal(t, origin.Digest.String(), cfg.Config.Labels[types.AnnotationPatchOriginDigest])
+						} else {
+							requireDiscardedOrigin(t, result)
+						}
 						require.Equal(t, "preserved", manifest.Annotations["com.example.surface-descriptor"])
 						for key, value := range application {
 							require.Equal(t, value, manifest.Annotations[key])

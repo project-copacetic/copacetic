@@ -16,6 +16,12 @@ const (
 	AnnotationPatchOriginDigest = "sh.copa.patch.origin.digest"
 	PatchOriginImage            = "image-ref"
 	PatchOriginOCI              = "oci-layout"
+
+	// LabelPatchOriginalChainID records, in the config of a patched image, the
+	// OCI ChainID of the layers its patch was built on. A re-patch uses it to
+	// find those layers in the image itself. It identifies layers only, not
+	// where they came from.
+	LabelPatchOriginalChainID = "sh.copa.patch.original.chainid"
 )
 
 // SourceLineage identifies the original non-Copa content selected for a patch.

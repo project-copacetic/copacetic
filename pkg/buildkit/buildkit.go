@@ -30,6 +30,7 @@ import (
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/auth/authprovider"
+	"github.com/moby/buildkit/solver/pb"
 	sourcepolicy "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -59,9 +60,17 @@ type Config struct {
 	// Multi-platform callers use this to avoid treating an index digest as a
 	// child-manifest digest when re-patching older Copa images.
 	SourceLineageValidated bool
-	Platform               *specs.Platform
-	ImageState             llb.State
-	PatchedImageState      llb.State
+	// OriginDiscarded is true when the image records a patch origin that could
+	// not be read with the authority the image carries, so it is patched as
+	// supplied and its recorded origin is neither recovered nor republished.
+	OriginDiscarded bool
+	// SuppliedImage is the image read, pinned to the digest BuildKit resolved
+	// its config from, which may be an index or the selected manifest. It is
+	// empty when no digest was reported.
+	SuppliedImage     string
+	Platform          *specs.Platform
+	ImageState        llb.State
+	PatchedImageState llb.State
 	// ImageLabels contains OCI labels from the image config (e.g. org.opencontainers.image.*).
 	ImageLabels map[string]string
 }
@@ -413,6 +422,11 @@ func InitializeBuildkitConfigWithSource(
 	if err != nil {
 		return nil, fmt.Errorf("parse resolved image reference: %w", err)
 	}
+	if userImageDigest.Validate() == nil {
+		if config.SuppliedImage, err = resolvedImageReference(selected.String(), userImageDigest); err != nil {
+			return nil, err
+		}
+	}
 	// A source policy may select another repository or tag. Use that source
 	// for content and lineage, without mistaking ordinary name normalization
 	// for a conversion that replaces the caller's BaseImage locator.
@@ -421,7 +435,8 @@ func InitializeBuildkitConfigWithSource(
 	}
 
 	var baseImage string
-	config.ConfigData, config.PatchedConfigData, baseImage, config.SourceLineage, config.SourceLineageValidated, err = updateImageConfigData(
+	var outcome imageConfigOutcome
+	config.ConfigData, config.PatchedConfigData, baseImage, config.SourceLineage, config.SourceLineageValidated, err = resolveImageConfigData(
 		ctx,
 		resolver,
 		configData,
@@ -429,10 +444,16 @@ func InitializeBuildkitConfigWithSource(
 		baseImageLocator,
 		userImageDigest,
 		platform,
+		func() bool {
+			caps := c.BuildOpts().LLBCaps
+			return caps.Supports(pb.CapSourceImageLayerLimit) == nil
+		},
+		&outcome,
 	)
 	if err != nil {
 		return nil, err
 	}
+	config.OriginDiscarded = outcome.originDiscarded
 
 	// Load the target image state with the resolved image config in case environment variable settings
 	// are necessary for running apps in the target image for updates
@@ -444,16 +465,27 @@ func InitializeBuildkitConfigWithSource(
 		imageOpts = append(imageOpts, llb.Platform(*platform))
 	}
 	baseSource := baseImage
-	if config.SourceLineage.Valid() {
+	switch {
+	case outcome.baseLayers > 0:
+		// The original is a prefix of the image being patched, read at the
+		// digest its config was resolved from.
+		baseSource = config.SuppliedImage
+		imageOpts = append(imageOpts, llb.WithLayerLimit(outcome.baseLayers))
+	case config.SourceLineage.Valid():
 		baseSource, err = resolvedImageReference(baseImage, config.SourceLineage.Digest)
 		if err != nil {
 			return nil, err
 		}
+	case baseImage == selected.String() && config.SuppliedImage != "":
+		// An image patched as supplied without an origin is read at that
+		// digest too, as every other source is.
+		baseSource = config.SuppliedImage
 	}
 	config.ImageState, err = llb.Image(baseSource, imageOpts...).WithImageConfig(config.ConfigData)
 	if err != nil {
 		return nil, err
 	}
+	config.ImageState = withRequestedVariant(&config.ImageState, config.ConfigData, platform)
 
 	// Only set PatchedImageState if the user supplied a patched image
 	// BaseImage identifies a Copa patch. Application-owned OCI base annotations
@@ -474,6 +506,7 @@ func InitializeBuildkitConfigWithSource(
 		if err != nil {
 			return nil, err
 		}
+		config.PatchedImageState = withRequestedVariant(&config.PatchedImageState, config.PatchedConfigData, platform)
 	}
 
 	config.Client = c
@@ -483,6 +516,56 @@ func InitializeBuildkitConfigWithSource(
 	config.ImageLabels = extractLabelsFromConfig(configData)
 
 	return &config, nil
+}
+
+// withRequestedVariant gives a state whose config names no variant the
+// requested one. WithImageConfig sets a state's platform from its config, so
+// package managers would otherwise assume the default variant, such as armhf
+// for a requested linux/arm/v6. The caller verifies the requested platform.
+func withRequestedVariant(state *llb.State, configData []byte, requested *specs.Platform) llb.State {
+	var declared specs.Platform
+	if requested == nil || json.Unmarshal(configData, &declared) != nil || declared.Variant != "" || declared.OS == "" || declared.Architecture == "" {
+		return *state
+	}
+	want, got := platforms.Normalize(*requested), platforms.Normalize(declared)
+	if want.Variant == "" || want.OS != got.OS || want.Architecture != got.Architecture {
+		return *state
+	}
+	declared.Variant = want.Variant
+	return state.Platform(declared)
+}
+
+// ReadSuppliedImage reads userImage for platform as it is, pinned to the
+// digest its config was resolved from, without looking up any image its
+// metadata records. It is for exporting the image unchanged.
+func ReadSuppliedImage(ctx context.Context, c gwclient.Client, userImage string, platform *specs.Platform) (*Config, error) {
+	resolver := &gatewayImageResolver{ImageMetaResolver: sourceresolver.NewImageMetaResolver(c), client: c}
+	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: llb.ResolveModePreferLocal.String()}}
+	resolved, dgst, configData, err := resolver.ResolveImageConfig(ctx, userImage, resolveOpt)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := reference.ParseNormalizedNamed(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("parse resolved image reference: %w", err)
+	}
+	// The image is exported as the config read, so it is read at that digest.
+	if dgst.Validate() != nil {
+		return nil, fmt.Errorf("BuildKit reported no digest for image %s", userImage)
+	}
+	source, err := resolvedImageReference(selected.String(), dgst)
+	if err != nil {
+		return nil, err
+	}
+	config := &Config{ImageName: userImage, Platform: platform, ConfigData: configData, Client: c, SuppliedImage: source}
+	imageOpts := []llb.ImageOption{llb.ResolveModePreferLocal, llb.WithMetaResolver(resolver)}
+	if platform != nil {
+		imageOpts = append(imageOpts, llb.Platform(*platform))
+	}
+	if config.ImageState, err = llb.Image(source, imageOpts...).WithImageConfig(configData); err != nil {
+		return nil, err
+	}
+	return config, nil
 }
 
 // initializeOCISourceConfig reads the image from an OCI layout source. The
@@ -1133,6 +1216,34 @@ func updateImageConfigData(
 	imageDigest digest.Digest,
 	platform *specs.Platform,
 ) ([]byte, []byte, string, *types.SourceLineage, bool, error) {
+	return resolveImageConfigData(ctx, c, configData, image, locator, imageDigest, platform, nil, &imageConfigOutcome{})
+}
+
+// imageConfigOutcome reports how resolveImageConfigData selected the original.
+type imageConfigOutcome struct {
+	// originDiscarded is true when the image records a patch origin that could
+	// not be read with the authority the image carries.
+	originDiscarded bool
+	// baseLayers, when positive, means the original is the first baseLayers
+	// layers of the patched image itself.
+	baseLayers int
+}
+
+// resolveImageConfigData is updateImageConfigData that can also read the
+// original from the image's own layers and reports how it selected it in
+// outcome. layerLimit reports whether the builder can read a prefix of an
+// image's layers; it is called only when such a prefix would be used.
+func resolveImageConfigData(
+	ctx context.Context,
+	c sourceresolver.ImageMetaResolver,
+	configData []byte,
+	image string,
+	locator string,
+	imageDigest digest.Digest,
+	platform *specs.Platform,
+	layerLimit func() bool,
+	outcome *imageConfigOutcome,
+) ([]byte, []byte, string, *types.SourceLineage, bool, error) {
 	document, err := parseImageConfigLabels(configData)
 	if err != nil {
 		return nil, nil, "", nil, false, err
@@ -1154,6 +1265,11 @@ func updateImageConfigData(
 	if baseImage == "" {
 		return userImageConfig, nil, image, newSourceLineage(image, imageDigest), false, nil
 	}
+	// BaseImage and the origin labels come from the image being patched, so
+	// anyone who can push it chooses them. Resolve them only with the authority
+	// that pushing the image already implies.
+	labels := newLabelResolver(c, image, configData)
+	trusted := labels.trusts(baseImage)
 	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{
 		ResolveMode: llb.ResolveModePreferLocal.String(), Platform: platform,
 	}}
@@ -1169,15 +1285,68 @@ func updateImageConfigData(
 		}
 		return supplied, nil, image, newSourceLineage(image, imageDigest), false, nil
 	}
+	// ownLayers reports whether the original can be read as a prefix of the
+	// image's own layers, at the digest the image was resolved from.
+	ownLayers := func() bool { return imageDigest.Validate() == nil && layerLimit != nil && layerLimit() }
+	// The recorded fingerprint finds that prefix with no lookup, so it also
+	// holds when a tag the image names has moved. A prefix that cannot be
+	// described is not used.
+	var fingerprintBase []byte
+	if n := fingerprintedPrefix(configData, document.labels[types.LabelPatchOriginalChainID]); n > 0 && ownLayers() {
+		fingerprintBase, _ = prefixConfig(configData, n)
+	}
+	// repatchFromFingerprint re-patches from the fingerprinted prefix. The
+	// fingerprint identifies layers, not where they came from, so no origin
+	// is claimed for them.
+	repatchFromFingerprint := func(discardOrigin bool) ([]byte, []byte, string, *types.SourceLineage, bool, error) {
+		switch kind, layersErr := classifyPatchLayers(configData, fingerprintBase); kind {
+		case patchLayersDerived:
+			return patchAsSupplied(layersErr)
+		case patchLayersNotOnBase:
+			return nil, nil, "", nil, false, fmt.Errorf("fingerprinted layers are not a prefix of the image: %w", layersErr)
+		}
+		prefixDocument, err := parseImageConfigLabels(fingerprintBase)
+		if err != nil {
+			return nil, nil, "", nil, false, err
+		}
+		prefix, err := imageConfigWithBaseImage(prefixDocument, baseImage)
+		if err != nil {
+			return nil, nil, "", nil, false, err
+		}
+		// The layers read are those the prefix config describes when decoded.
+		var prefixLayers imageLayersConfig
+		if err := json.Unmarshal(fingerprintBase, &prefixLayers); err != nil {
+			return nil, nil, "", nil, false, err
+		}
+		outcome.baseLayers = len(prefixLayers.RootFS.DiffIDs)
+		outcome.originDiscarded = discardOrigin
+		return prefix, userImageConfig, baseImage, nil, false, nil
+	}
 	var baseConfig, baseWithLabels []byte
+	// source is the reference the original is read from; labels keep baseImage.
+	source := baseImage
 	if hasOrigin {
 		// Keep the recorded BaseImage locator for the output label. Reads of the
 		// recovered original are pinned to its recorded digest by the caller.
-		_, _, baseConfig, err = resolveRecordedOrigin(ctx, c, baseImage, recorded, resolveOpt)
+		_, _, baseConfig, err = resolveRecordedOrigin(ctx, labels, baseImage, recorded, resolveOpt)
 		if err != nil {
 			// A sibling failure may cancel recovery without invalidating the origin.
 			if contextErr := ctx.Err(); contextErr != nil {
 				return nil, nil, "", nil, false, contextErr
+			}
+			// An origin in another repository that is not public cannot be
+			// recovered without authority the image does not carry. Keep the
+			// image's own layers and claim no origin, as for a legacy image whose
+			// BaseImage cannot be resolved. The label target is not logged.
+			if !trusted && errors.Is(err, ErrAnonymousLookup) {
+				if fingerprintBase != nil {
+					log.Warnf("Re-patching %s from its fingerprinted layers: its recorded patch origin is in another repository that is not publicly readable, so no origin is recorded", image)
+					return repatchFromFingerprint(true)
+				}
+				log.Warnf("Patching %s as supplied: its recorded patch origin is in another repository that is not publicly readable. Its BaseImage and patch origin labels are replaced", image)
+				outcome.originDiscarded = true
+				current, marshalErr := imageConfigWithBaseImage(document, locator)
+				return current, nil, image, nil, false, marshalErr
 			}
 			return nil, nil, "", nil, false, fmt.Errorf("%w: cannot recover recorded patch origin; restore the original image before re-patching: %w", ErrOriginIntegrity, err)
 		}
@@ -1219,10 +1388,30 @@ func updateImageConfigData(
 			current, marshalErr := document.marshal()
 			return current, nil, image, nil, false, marshalErr
 		}
-		_, _, baseConfig, err = c.ResolveImageConfig(ctx, baseImage, resolveOpt)
+		// BaseImage is a mutable locator, which may now name the image being
+		// patched itself. A fingerprinted original needs no lookup.
+		if fingerprintBase != nil {
+			return repatchFromFingerprint(false)
+		}
+		var resolved digest.Digest
+		_, resolved, baseConfig, err = labels.ResolveImageConfig(ctx, baseImage, resolveOpt)
 		if err != nil {
+			if contextErr := ctx.Err(); contextErr != nil {
+				return nil, nil, "", nil, false, contextErr
+			}
+			if !trusted {
+				log.Warnf("BaseImage of %s is in another repository that is not publicly readable. Falling back to current image without verified patch origin", image)
+				return useCurrentImage()
+			}
 			log.Warnf("Failed to resolve legacy BaseImage %s: %v. Falling back to current image %s without verified patch origin", baseImage, err, image)
 			return useCurrentImage()
+		}
+		if !trusted {
+			// Build from exactly the public content that was resolved, never from
+			// a same-named image in the local store or a tag that has since moved.
+			if source, err = resolvedImageReference(baseImage, resolved); err != nil {
+				return nil, nil, "", nil, false, err
+			}
 		}
 		// The locator may now name an image for another platform, and a
 		// single-platform manifest resolves whatever platform is requested.
@@ -1250,7 +1439,16 @@ func updateImageConfigData(
 			return nil, nil, "", nil, false, err
 		}
 	}
-	return baseWithLabels, userImageConfig, baseImage, recorded, hasOrigin, nil
+	// An original in another repository was read anonymously by Copa, which
+	// the builder may not be able to do. Its layers were checked to start the
+	// image's own, so read them from the image, which the builder reads anyway.
+	if !trusted && ownLayers() {
+		var original imageLayersConfig
+		if json.Unmarshal(baseConfig, &original) == nil && len(original.RootFS.DiffIDs) > 0 {
+			outcome.baseLayers = len(original.RootFS.DiffIDs)
+		}
+	}
+	return baseWithLabels, userImageConfig, source, recorded, hasOrigin, nil
 }
 
 // verifyRecoveredOriginPlatform rejects a recovered origin built for a different
@@ -1298,9 +1496,13 @@ func verifyBasePlatform(inputConfig, baseConfig []byte, requested *specs.Platfor
 	}
 	// A requested platform may omit identity details such as a Windows
 	// os.version, so compare only the fields that select a root filesystem.
+	// When neither config names a variant, normalization would supply one
+	// that neither image declares; the base is held to the patched image's
+	// identity, whose variant the caller selected or verifies.
 	if requested != nil {
 		want, got := platforms.Normalize(*requested), platforms.Normalize(base)
-		if want.OS != got.OS || want.Architecture != got.Architecture || want.Variant != got.Variant {
+		variantUnknown := inputDeclared && input.Variant == "" && base.Variant == ""
+		if want.OS != got.OS || want.Architecture != got.Architecture || (!variantUnknown && want.Variant != got.Variant) {
 			return fmt.Errorf("%s platform %s does not match requested platform %s",
 				subject, platforms.FormatAll(base), platforms.FormatAll(*requested))
 		}
