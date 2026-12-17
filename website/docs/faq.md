@@ -142,17 +142,31 @@ After scanning the patched image, if you’re still seeing vulnerabilities that 
 
 ## Can I replace the package repositories in the image with my own?
 
-For Debian and Ubuntu, use `copa patch --apt-mirror HOST=URL` once per repository host:
+Use `copa patch --repo-mirror HOST=URL` once per OS package repository host. For example:
 
 ```shell
 copa patch -i debian:bookworm-slim -t patched \
-  --apt-mirror deb.debian.org=https://mirror.example.com \
-  --apt-mirror security.debian.org=https://security-mirror.example.com
+  --repo-mirror deb.debian.org=https://mirror.example.com \
+  --repo-mirror security.debian.org=https://security-mirror.example.com
+
+copa patch -i mcr.microsoft.com/azurelinux/base/core:3.0 -t patched \
+  --repo-mirror packages.microsoft.com=https://mirror.example.com/microsoft
 ```
 
-Copa substitutes the exact host (including any explicit port) in HTTP and HTTPS sources in `/etc/apt/sources.list` and `sources.list.d/*.list` or `*.sources`. It appends the original repository path to the mirror URL. For example, `deb.debian.org=https://mirror.example.com/cache` routes `http://deb.debian.org/debian-security` to `https://mirror.example.com/cache/debian-security`. If both archives use `deb.debian.org`, that one rule covers both.
+Copa matches the exact HTTP or HTTPS host, including any explicit port, and appends the original repository path to the mirror URL. For example, `deb.debian.org=https://mirror.example.com/cache` routes `http://deb.debian.org/debian-security` to `https://mirror.example.com/cache/debian-security`. If both archives use `deb.debian.org`, one rule covers both.
 
-The mappings apply to APT in both the target and Copa's tooling images during patching. They do not change the saved repository configuration or APT signature checks. Use an HTTP or HTTPS base URL without credentials, query parameters or fragments. For HTTPS, both images running APT must trust the mirror's certificate. Unmatched repositories, other package managers and native Chisel archives are unaffected.
+The rules apply during patching to the target and any OS tooling images. They do not replace the image's saved repository configuration. For example, a Red Hat UBI image may need a rule for `cdn-ubi.redhat.com` and another for `packages.microsoft.com` for the tooling image.
+
+| Package manager | Repository settings Copa rewrites |
+| --- | --- |
+| APT (Debian, Ubuntu) | `sources.list`, plus `.list` and deb822 `.sources` files in `/etc/apt/sources.list.d` |
+| DNF, microdnf, TDNF, YUM and Zypper (Azure Linux, Red Hat, Fedora, SUSE and others) | `baseurl`, `mirrorlist` and `metalink` in standard `.repo` files, including Fedora's `/usr/share/dnf5/repos.d` |
+| APK (Alpine) | `/etc/apk/repositories` and `repositories.d/*.list` |
+| Pacman (Arch Linux) | `Server` and `CacheServer` in `/etc/pacman.conf` and mirror lists or `.conf` files in `/etc/pacman.d` |
+
+Use a trusted HTTP or HTTPS base URL without credentials, query parameters or fragments. Existing repository authentication and signature settings are unchanged. For HTTPS, each image running the package manager must trust the mirror certificate.
+
+This is not a network allowlist. Unmatched hosts, signing key URLs and URLs returned by mirror lists or metalinks are not rewritten. Language registries and native Chisel archives are outside the scope of this flag.
 
 ### Replacing the tooling image
 

@@ -25,6 +25,7 @@ import (
 )
 
 const (
+	rpmTool             = "rpm"
 	rpmToolsFile        = "rpmTools"
 	rpmDBFile           = "rpmDB"
 	rpmLibPath          = "/var/lib/rpm"
@@ -48,6 +49,7 @@ const rpmResultManifestPath = "/tmp/copa-rpm-manifest"
 type rpmToolPaths map[string]string
 
 type rpmManager struct {
+	mirrors        repoMirrors
 	config         *buildkit.Config
 	workingFolder  string
 	rpmTools       rpmToolPaths
@@ -365,9 +367,9 @@ func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, plat
 		return err
 	}
 
-	packageManagers := []string{"tdnf", "dnf", "microdnf", "yum", "rpm"}
+	packageManagers := []string{"tdnf", "dnf", "microdnf", "yum", rpmTool}
 
-	toolsInstalled := toolingBase.Run(
+	toolsInstalled := rm.mirrors.apply(&toolingBase).Run(
 		llb.Shlex(installToolsCmd),
 		llb.WithProxy(utils.GetProxy()),
 		llb.WithCustomName("Installing package management tools"),
@@ -462,7 +464,7 @@ func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, plat
 			rm.isMissingTools = true
 			return nil
 		}
-		if rpmTools["rpm"] == "" {
+		if rpmTools[rpmTool] == "" {
 			log.Warn("image does not have the rpm tool; will use chroot-based patching via tooling image")
 			rm.isMissingTools = true
 			return nil
@@ -546,10 +548,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 
 	pkgs := ""
 
-	imageStateCurrent := rm.config.ImageState
-	if rm.config.PatchedConfigData != nil {
-		imageStateCurrent = rm.config.PatchedImageState
-	}
+	imageStateCurrent := rm.mirrors.apply(suppliedImageState(rm.config))
 
 	// If specific updates provided, parse into pkg names, else will update all
 	if updates != nil {
@@ -571,7 +570,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		}
 		if updates == nil {
 			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache --refresh -y; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, dnfTooling, checkUpdateTemplate)
+			stateWithCheck, err := rm.checkForUpgrades(ctx, &imageStateCurrent, dnfTooling, checkUpdateTemplate)
 			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
@@ -588,7 +587,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	case rm.rpmTools["yum"] != "":
 		if updates == nil {
 			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache fast; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, rm.rpmTools["yum"], checkUpdateTemplate)
+			stateWithCheck, err := rm.checkForUpgrades(ctx, &imageStateCurrent, rm.rpmTools["yum"], checkUpdateTemplate)
 			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
@@ -606,7 +605,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			checkUpdateTemplate := `sh -c "%[1]s install dnf -y; dnf clean all && dnf makecache --refresh -y;  dnf check-update -y; if [ $? -ne 0 ]; then echo >> /updates.txt; fi;"`
 			// The check installs dnf, so the upgrade can't run on top of it without
 			// leaving dnf in the patch layer.
-			if _, err := rm.checkForUpgrades(ctx, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
+			if _, err := rm.checkForUpgrades(ctx, &imageStateCurrent, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 				}
@@ -671,12 +670,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 
 // checkForUpgrades runs the check command and returns its state, which still
 // holds the repository metadata cache and the updates marker.
-func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdateTemplate string) (llb.State, error) {
-	imageStateCurrent := rm.config.ImageState
-	if rm.config.PatchedConfigData != nil {
-		imageStateCurrent = rm.config.PatchedImageState
-	}
-
+func (rm *rpmManager) checkForUpgrades(ctx context.Context, imageStateCurrent *llb.State, toolPath, checkUpdateTemplate string) (llb.State, error) {
 	checkUpdate := fmt.Sprintf(checkUpdateTemplate, toolPath)
 	stateWithCheck := imageStateCurrent.Run(
 		llb.Shlex(checkUpdate),
@@ -724,7 +718,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	}
 
 	// Install busybox. This should reuse the layer cached from probeRPMStatus.
-	toolsInstalled := toolingBase.Run(llb.Shlex(installToolsCmd), llb.WithProxy(utils.GetProxy())).Root()
+	toolsInstalled := rm.mirrors.apply(&toolingBase).Run(llb.Shlex(installToolsCmd), llb.WithProxy(utils.GetProxy())).Root()
 	busyboxCopied := toolsInstalled.Dir(downloadPath).Run(llb.Shlex("cp /usr/sbin/busybox .")).Root()
 
 	// Retrieve all package info from image to be patched.
@@ -993,7 +987,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	}
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
 
-	run := toolingBase.Run(
+	run := rm.mirrors.apply(&toolingBase).Run(
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
@@ -1066,10 +1060,22 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	}
 
 	chrootDir := "/tmp/rootfs"
-	reposDir := chrootDir + "/etc/yum.repos.d"
+	reposRoot := chrootDir
+	if rm.mirrors.rules != "" {
+		// The target may have no shell. Rewrite a copy of its repo files in
+		// tooling, leaving the writable installroot (and re-patch) untouched.
+		reposRoot = "/copa-repos"
+		toolingBase = toolingBase.File(llb.Copy(imageStateCurrent, "/", reposRoot, &llb.CopyInfo{
+			IncludePatterns:     []string{"etc/yum.repos.d/*.repo", "usr/share/dnf5/repos.d/*.repo"},
+			CopyDirContentsOnly: true,
+			CreateDestPath:      true,
+		}))
+		toolingBase = rm.mirrors.applyAt(&toolingBase, reposRoot)
+	}
+	reposDir := reposRoot + "/etc/yum.repos.d"
 	if rm.osType == utils.OSTypeFedora {
 		// Fedora 45 moved vendor repository definitions out of /etc.
-		reposDir += "," + chrootDir + "/usr/share/dnf5/repos.d"
+		reposDir += "," + reposRoot + "/usr/share/dnf5/repos.d"
 	}
 
 	// If specific updates provided, parse into pkg names, else will update all

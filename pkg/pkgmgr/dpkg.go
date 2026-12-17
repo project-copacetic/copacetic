@@ -92,6 +92,7 @@ const (
 var requiredDPKGTools = []string{"apt-get", "apt-mark", "dpkg", "sh", "grep", "tee"}
 
 type dpkgManager struct {
+	mirrors                repoMirrors
 	config                 *buildkit.Config
 	workingFolder          string
 	installationMode       dpkgInstallationMode
@@ -106,7 +107,6 @@ type dpkgManager struct {
 	targetDPKGArchitecture string
 	missingDPKGTools       []string
 	chiselRelease          string
-	aptMirrors             []string
 	chiselAnnotations      map[string]string
 }
 
@@ -451,7 +451,7 @@ func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, pl
 		llb.Platform(*platform),
 		llb.ResolveModeDefault,
 	)
-	updated := dm.withAPTMirrors(&toolingBase).Run(
+	updated := dm.mirrors.apply(&toolingBase).Run(
 		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
@@ -1703,12 +1703,7 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 //
 // Images with neither (i.e. Google Debian Distroless) should be patched with unpackAndMergeUpdates.
 func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.UpdatePackages, ignoreErrors bool) (*llb.State, []byte, error) {
-	imageStateCurrent := dm.config.ImageState
-	if dm.config.PatchedConfigData != nil {
-		imageStateCurrent = dm.config.PatchedImageState
-	}
-
-	aptGetUpdated := dm.withAPTMirrors(&imageStateCurrent).Run(
+	aptGetUpdated := dm.mirrors.apply(suppliedImageState(dm.config)).Run(
 		llb.Shlex("apt-get -o Acquire::Retries=3 update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
@@ -1887,7 +1882,7 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 		// lifecycle-package payloads are removed after the script-free install.
 		toolingSetupCommand += " && apt-get -o Acquire::Retries=3 install -y busybox-static"
 	}
-	updated := dm.withAPTMirrors(&toolingBase).Run(
+	updated := dm.mirrors.apply(&toolingBase).Run(
 		buildkit.Sh(toolingSetupCommand),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,

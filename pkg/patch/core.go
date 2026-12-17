@@ -54,7 +54,7 @@ type Options struct {
 	WorkingFolder string
 	IgnoreError   bool
 	ChiselRelease string
-	APTMirrors    []string
+	RepoMirrors   []string
 
 	// Optional error channel for patch command integration
 	ErrorChannel chan error
@@ -574,7 +574,7 @@ func explicitNativeChiselOS(
 // setupPackageManager creates and configures the appropriate package manager
 // based on the image's operating system.
 func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildkit.Config, opts *Options) (pkgmgr.PackageManager, error) {
-	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, APTMirrors: opts.APTMirrors}
+	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, RepoMirrors: opts.RepoMirrors}
 	if opts.Updates == nil {
 		osType, osVersion, explicitNative, err := explicitNativeChiselOS(ctx, c, config, opts.ChiselRelease)
 		if err != nil {

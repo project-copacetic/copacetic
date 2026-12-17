@@ -46,7 +46,7 @@ type PackageManager interface {
 // package manager.
 type PackageManagerOptions struct {
 	ChiselRelease string
-	APTMirrors    []string
+	RepoMirrors   []string
 }
 
 // PackageManagerMetadata is an optional interface implemented by package
@@ -85,35 +85,32 @@ func GetPackageManager(osType string, osVersion string, config *buildkit.Config,
 // manager-specific settings while preserving the original constructor for
 // existing callers.
 func GetPackageManagerWithOptions(osType string, osVersion string, config *buildkit.Config, workingFolder string, managerOptions PackageManagerOptions) (PackageManager, error) {
+	rules, err := parseRepoMirrors(managerOptions.RepoMirrors)
+	if err != nil {
+		return nil, err
+	}
 	canonicalOSType := utils.CanonicalOSType(osType)
 	switch canonicalOSType {
 	case utils.OSTypeAlpine:
 		return &apkManager{
+			mirrors:       repoMirrors{format: "apk", rules: rules},
 			config:        config,
 			workingFolder: workingFolder,
 		}, nil
 	case utils.OSTypeDebian, utils.OSTypeUbuntu:
-		if err := ValidateAPTMirrors(managerOptions.APTMirrors); err != nil {
-			return nil, err
-		}
 		return &dpkgManager{
+			mirrors:       repoMirrors{format: "apt", rules: rules},
 			config:        config,
 			workingFolder: workingFolder,
 			osVersion:     osVersion,
 			osType:        canonicalOSType,
 			chiselRelease: managerOptions.ChiselRelease,
-			aptMirrors:    managerOptions.APTMirrors,
 		}, nil
 	case utils.OSTypeCBLMariner, utils.OSTypeAzureLinux, utils.OSTypeCentOS, utils.OSTypeOracle, utils.OSTypeRedHat,
-		utils.OSTypeRocky, utils.OSTypeFedora, utils.OSTypeAmazon, utils.OSTypeAlma, utils.OSTypeAlmaLinux:
+		utils.OSTypeRocky, utils.OSTypeFedora, utils.OSTypeAmazon, utils.OSTypeAlma, utils.OSTypeAlmaLinux,
+		utils.OSTypeSLES, utils.OSTypeOpenSUSELeap, utils.OSTypeOpenSUSETW:
 		return &rpmManager{
-			config:        config,
-			workingFolder: workingFolder,
-			osType:        canonicalOSType,
-			osVersion:     osVersion,
-		}, nil
-	case utils.OSTypeSLES, utils.OSTypeOpenSUSELeap, utils.OSTypeOpenSUSETW:
-		return &rpmManager{
+			mirrors:       repoMirrors{format: "rpm", rules: rules},
 			config:        config,
 			workingFolder: workingFolder,
 			osType:        canonicalOSType,
@@ -121,6 +118,7 @@ func GetPackageManagerWithOptions(osType string, osVersion string, config *build
 		}, nil
 	case utils.OSTypeArchLinux:
 		return &pacmanManager{
+			mirrors:       repoMirrors{format: "pacman", rules: rules},
 			config:        config,
 			workingFolder: workingFolder,
 		}, nil

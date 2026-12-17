@@ -17,6 +17,7 @@ import (
 )
 
 type apkManager struct {
+	mirrors       repoMirrors
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -164,12 +165,7 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	imageStateCurrent := am.config.ImageState
-	if am.config.PatchedConfigData != nil {
-		imageStateCurrent = am.config.PatchedImageState
-	}
-
-	apkUpdated := imageStateCurrent.Run(
+	apkUpdated := am.mirrors.apply(suppliedImageState(am.config)).Run(
 		llb.Shlex("apk update"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,

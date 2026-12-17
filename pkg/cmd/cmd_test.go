@@ -120,7 +120,7 @@ func TestNewPatchCmdChiselReleaseFlag(t *testing.T) {
 	assert.Equal(t, "ubuntu-24.04", flag.Value.String())
 }
 
-func TestNewPatchCmdAPTMirrors(t *testing.T) {
+func TestNewPatchCmdRepoMirrors(t *testing.T) {
 	original := patchImage
 	t.Cleanup(func() { patchImage = original })
 	var got *types.Options
@@ -134,16 +134,16 @@ func TestNewPatchCmdAPTMirrors(t *testing.T) {
 		security = "security.debian.org=http://mirror.example.com:8080"
 	)
 	cmd := NewPatchCmd()
-	cmd.SetArgs([]string{"-i", "debian:bookworm", "--apt-mirror", archive, "--apt-mirror", security})
+	cmd.SetArgs([]string{"-i", "debian:bookworm", "--repo-mirror", archive, "--repo-mirror", security})
 	require.NoError(t, cmd.Execute())
 	require.NotNil(t, got)
-	assert.Equal(t, []string{archive, security}, got.APTMirrors)
+	assert.Equal(t, []string{archive, security}, got.RepoMirrors)
 
 	got = nil
 	cmd = NewPatchCmd()
-	cmd.SetArgs([]string{"-i", "debian:bookworm", "--apt-mirror", "deb.debian.org=https://user:private@mirror.example.com"})
+	cmd.SetArgs([]string{"-i", "debian:bookworm", "--repo-mirror", "deb.debian.org=https://user:private@mirror.example.com"})
 	err := cmd.Execute()
-	require.ErrorContains(t, err, "--apt-mirror")
+	require.ErrorContains(t, err, "--repo-mirror")
 	assert.NotContains(t, err.Error(), "private")
 	assert.Nil(t, got)
 }

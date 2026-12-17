@@ -17,6 +17,7 @@ import (
 )
 
 type pacmanManager struct {
+	mirrors       repoMirrors
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -149,12 +150,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		}
 	}
 
-	imageStateCurrent := pm.config.ImageState
-	if pm.config.PatchedConfigData != nil {
-		imageStateCurrent = pm.config.PatchedImageState
-	}
-
-	pacmanUpdated := imageStateCurrent.Run(
+	pacmanUpdated := pm.mirrors.apply(suppliedImageState(pm.config)).Run(
 		llb.Shlex("/usr/bin/pacman -Sy"),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,

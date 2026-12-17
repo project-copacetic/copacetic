@@ -1111,6 +1111,7 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 	tests := []struct {
 		name           string
 		osType         string
+		mirrors        repoMirrors
 		updates        unversioned.UpdatePackages
 		mockSetup      func(reference *mocks.MockReference)
 		toolImage      string
@@ -1142,6 +1143,16 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 			updates:        unversioned.UpdatePackages{{Name: "package1", FixedVersion: "1.2.3"}},
 			toolImage:      "fedora:45",
 			expectedResult: []byte("package1\t1.2.3\tx86_64\n"),
+		},
+		{
+			name:      "dnf chroot - mirrors use a copy of the Fedora target repositories",
+			osType:    utils.OSTypeFedora,
+			mirrors:   repoMirrors{format: "rpm", rules: "mirrors.example=https://mirror.example"},
+			toolImage: "fedora:45",
+			mockSetup: func(mr *mocks.MockReference) {
+				mr.On("ReadFile", mock.Anything, mock.Anything).Return([]byte(""), nil)
+			},
+			expectedResult: []byte(""),
 		},
 		{
 			name: "dnf chroot - Successful update all packages",
@@ -1235,6 +1246,7 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 			rm := &rpmManager{
 				config:         cfg,
 				isMissingTools: true,
+				mirrors:        tt.mirrors,
 				osType:         utils.OSTypeRedHat,
 				osVersion:      "9.3",
 			}
@@ -1265,6 +1277,10 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 				if rm.osType == utils.OSTypeFedora {
 					expectedRepos += ",/tmp/rootfs/usr/share/dnf5/repos.d"
 				}
+				if tt.mirrors.rules != "" {
+					expectedRepos = strings.ReplaceAll(expectedRepos, "/tmp/rootfs", "/copa-repos")
+				}
+				foundMirrors := false
 				foundRepos := false
 				for _, call := range mockClient.Calls {
 					if call.Method != "Solve" {
@@ -1277,6 +1293,10 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 						require.NoError(t, op.Unmarshal(raw))
 						if exec := op.GetExec(); exec != nil {
 							for _, env := range exec.Meta.Env {
+								if env == "COPA_REPO_MIRRORS="+tt.mirrors.rules {
+									assert.Equal(t, "/copa-repos", exec.Meta.Cwd)
+									foundMirrors = true
+								}
 								if env == expectedRepos {
 									foundRepos = true
 								}
@@ -1284,6 +1304,7 @@ func Test_dnfChrootInstallUpdates(t *testing.T) {
 						}
 					}
 				}
+				assert.Equal(t, tt.mirrors.rules != "", foundMirrors)
 				assert.True(t, foundRepos, "chroot command must use the target's repository directories")
 			}
 

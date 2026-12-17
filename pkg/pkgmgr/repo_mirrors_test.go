@@ -1,0 +1,209 @@
+package pkgmgr
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/moby/buildkit/client/llb"
+	gwclient "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/moby/buildkit/solver/pb"
+	"github.com/opencontainers/go-digest"
+	"github.com/project-copacetic/copacetic/mocks"
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+func TestValidateRepoMirrors(t *testing.T) {
+	require.NoError(t, ValidateRepoMirrors(nil))
+	require.NoError(t, ValidateRepoMirrors([]string{"deb.debian.org:80=http://127.0.0.1:8080/deb-cache/"}))
+	for _, rule := range []string{
+		"", "deb.debian.org", "=https://mirror", "deb.debian.org=", "*.debian.org=https://mirror",
+		"https://deb.debian.org=https://mirror", "deb.debian.org/debian=https://mirror",
+		"deb.debian.org=file:///tmp", "deb.debian.org=https:///path", "deb.debian.org=https://mirror:65536",
+		"deb.debian.org=https://mirror?q=1", "deb.debian.org=https://mirror#frag",
+		"deb.debian.org=https://mirror/a b", "deb.debian.org=https://mirror/$(id)",
+		"deb.debian.org=https://mirror\nother.example=https://elsewhere",
+	} {
+		assert.ErrorContains(t, ValidateRepoMirrors([]string{rule}), "--repo-mirror", rule)
+	}
+	assert.ErrorContains(t, ValidateRepoMirrors([]string{"deb.debian.org=https://one", "DEB.DEBIAN.ORG=https://two"}), "duplicate")
+}
+
+func TestAPTMirrorSources(t *testing.T) {
+	const untouched = `# deb http://deb.debian.org/debian stable main
+deb http://deb.debian.org.example/debian stable main
+deb http://deb.debian.org:8080/debian stable main
+deb http://other.example/deb.debian.org stable main
+deb file:/mnt/debian stable main
+`
+	checkMirrorSources(t, "apt", []string{
+		"DEB.DEBIAN.ORG=https://mirror.example/cache/", "security.debian.org=http://deb.debian.org:8080",
+	}, map[string]mirrorFixture{
+		"etc/apt/sources.list": {
+			untouched + "  deb [arch=amd64 signed-by=/keys/archive.gpg] http://DEB.DEBIAN.ORG/debian stable main # http://deb.debian.org\n",
+			untouched + "  deb [arch=amd64 signed-by=/keys/archive.gpg] https://mirror.example/cache/debian stable main # http://deb.debian.org\n",
+		},
+		"etc/apt/sources.list.d/security.list": {
+			"deb-src https://security.debian.org/debian-security stable-security main\n",
+			"deb-src http://deb.debian.org:8080/debian-security stable-security main\n",
+		},
+		"etc/apt/sources.list.d/debian.sources": {
+			"Types: deb\nuRiS: http://deb.debian.org/debian  http://other.example/debian\n\thttps://deb.debian.org/debian-security\nSigned-By: /keys/deb.debian.org.gpg\n",
+			"Types: deb\nuRiS: https://mirror.example/cache/debian  http://other.example/debian\n\thttps://mirror.example/cache/debian-security\nSigned-By: /keys/deb.debian.org.gpg\n",
+		},
+		"etc/apt/sources.list.d/backup.list.save": {"deb http://deb.debian.org/debian stable main", "deb http://deb.debian.org/debian stable main"},
+	})
+}
+
+func TestRPMMirrorSources(t *testing.T) {
+	const original = `[azurelinux]
+baseurl=https://packages.microsoft.com/azurelinux/$releasever/prod/base/$basearch/
+gpgkey=https://packages.microsoft.com/keys/microsoft.asc
+gpgcheck=1
+#baseurl=https://packages.microsoft.com/disabled
+proxy=https://packages.microsoft.com
+`
+	checkMirrorSources(t, "rpm", []string{
+		"packages.microsoft.com=https://proxy.example/azl",
+		"cdn.redhat.com=https://proxy.example/rhel",
+		"mirrors.example=http://mirror:9000",
+	}, map[string]mirrorFixture{
+		"etc/yum.repos.d/azurelinux.repo": {original, strings.Replace(original, "https://packages.microsoft.com", "https://proxy.example/azl", 1)},
+		"etc/yum.repos.d/redhat.repo": {
+			`[rhel]
+baseurl = https://cdn.redhat.com/content/dist/$releasever/$basearch/os,https://mirrors.example/fallback
+    https://mirrors.example/another
+sslverify=1
+`,
+			`[rhel]
+baseurl = https://proxy.example/rhel/content/dist/$releasever/$basearch/os,http://mirror:9000/fallback
+    http://mirror:9000/another
+sslverify=1
+`,
+		},
+		"usr/share/dnf5/repos.d/fedora.repo": {
+			"metalink=https://mirrors.example/metalink?repo=fedora-$releasever&arch=$basearch\n",
+			"metalink=http://mirror:9000/metalink?repo=fedora-$releasever&arch=$basearch\n",
+		},
+		"etc/zypp/repos.d/oss.repo": {
+			"mirrorlist=https://mirrors.example/oss\n", "mirrorlist=http://mirror:9000/oss\n",
+		},
+	})
+}
+
+func TestAPKAndPacmanMirrorSources(t *testing.T) {
+	rules := []string{"repo.example=https://mirror.example"}
+	checkMirrorSources(t, "apk", rules, map[string]mirrorFixture{
+		"etc/apk/repositories":             {"@edge http://repo.example/edge/main\n", "@edge https://mirror.example/edge/main\n"},
+		"etc/apk/repositories.d/main.list": {"v3 https://repo.example/v3/main\n", "v3 https://mirror.example/v3/main\n"},
+		"lib/apk/repositories.d/distro.list": {
+			"set distro_mirror=https://repo.example/alpine\n${distro_mirror}/edge/main\n",
+			"set distro_mirror=https://mirror.example/alpine\n${distro_mirror}/edge/main\n",
+		},
+	})
+	checkMirrorSources(t, "pacman", rules, map[string]mirrorFixture{
+		"etc/pacman.d/mirrorlist": {"Server = https://repo.example/$repo/os/$arch\n", "Server = https://mirror.example/$repo/os/$arch\n"},
+		"etc/pacman.conf":         {"CacheServer=http://repo.example/os\n", "CacheServer=https://mirror.example/os\n"},
+	})
+}
+
+type mirrorFixture struct{ before, after string }
+
+func checkMirrorSources(t *testing.T, format string, rules []string, files map[string]mirrorFixture) {
+	t.Helper()
+	root := t.TempDir()
+	for name, data := range files {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(data.before), 0o600))
+	}
+	parsed, err := parseRepoMirrors(rules)
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "COPA_REPO_FORMAT="+format, "COPA_REPO_MIRRORS="+parsed)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	for name, data := range files {
+		got, err := os.ReadFile(filepath.Join(root, name))
+		require.NoError(t, err)
+		assert.Equal(t, data.after, string(got), name)
+	}
+}
+
+func TestRepoMirrorsOutsidePatchDiff(t *testing.T) {
+	for _, tc := range []struct{ distro, format, refresh string }{
+		{"debian", "apt", "apt-get"},
+		{"ubuntu", "apt", "apt-get"},
+		{"alpine", "apk", "apk update"},
+		{"archlinux", "pacman", "pacman -Sy"},
+		{"azurelinux", "rpm", "tdnf makecache"},
+		{"redhat", "rpm", ""},
+	} {
+		t.Run(tc.distro, func(t *testing.T) {
+			const rule = "repo.example=https://mirror.example"
+			client, ref := &mocks.MockGWClient{}, &mocks.MockReference{}
+			result := gwclient.NewResult()
+			result.SetRef(ref)
+			client.On("Solve", mock.Anything, mock.Anything).Return(result, nil)
+			ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte(nil), nil)
+			cfg := &buildkit.Config{Client: client, ImageState: llb.Image("example.com/target:1")}
+			manager, err := GetPackageManagerWithOptions(tc.distro, "", cfg, "", PackageManagerOptions{RepoMirrors: []string{rule}})
+			require.NoError(t, err)
+			updates := unversioned.UpdatePackages{{Name: "curl"}}
+			var state *llb.State
+			switch m := manager.(type) {
+			case *dpkgManager:
+				state, _, err = m.installUpdates(t.Context(), updates, false)
+			case *apkManager:
+				state, _, err = m.upgradePackages(t.Context(), updates, false)
+			case *pacmanManager:
+				state, _, err = m.upgradePackages(t.Context(), updates, false)
+			case *rpmManager:
+				m.rpmTools = rpmToolPaths{"microdnf": "/usr/bin/microdnf"}
+				if tc.distro == "azurelinux" {
+					m.rpmTools = rpmToolPaths{"tdnf": "/usr/bin/tdnf"}
+					updates = nil // comprehensive patches refresh before upgrading
+				}
+				state, _, err = m.installUpdates(t.Context(), updates, false)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, state)
+			def, err := state.Marshal(t.Context())
+			require.NoError(t, err)
+			// The export merges the original image with a diff starting AFTER the
+			// mirror rewrite and index refresh, not with the working filesystem.
+			ops := map[string]*pb.Op{}
+			var diff, merge *pb.Op
+			for _, raw := range def.Def {
+				op := &pb.Op{}
+				require.NoError(t, op.Unmarshal(raw))
+				ops[digest.FromBytes(raw).String()] = op
+				if op.GetDiff() != nil {
+					diff = op
+				}
+				if op.GetMerge() != nil {
+					merge = op
+				}
+			}
+			require.NotNil(t, merge)
+			assert.NotNil(t, ops[merge.Inputs[0].Digest].GetSource())
+			require.NotNil(t, diff)
+			lower := ops[diff.Inputs[diff.GetDiff().Lower.Input].Digest]
+			if tc.refresh != "" {
+				require.Contains(t, strings.Join(lower.GetExec().GetMeta().GetArgs(), " "), tc.refresh)
+				lower = ops[lower.Inputs[0].Digest]
+			}
+			mirrors := lower.GetExec().GetMeta()
+			require.Contains(t, mirrors.GetEnv(), "COPA_REPO_MIRRORS="+rule)
+			assert.Contains(t, mirrors.GetEnv(), "COPA_REPO_FORMAT="+tc.format)
+			assert.Equal(t, "/", mirrors.GetCwd())
+		})
+	}
+}

@@ -56,7 +56,7 @@ type patchArgs struct {
 	exitOnEOL           bool
 	configFile          string
 	chiselRelease       string
-	aptMirrors          []string
+	repoMirrors         []string
 	chartRegistry       string
 	chartName           string
 	chartVersion        string
@@ -76,7 +76,7 @@ copa patch -i example.com/acme/app:1.0 --input-oci-layout ./input-layout --oci-d
 copa patch --config copa-bulk-config.yaml --push (Bulk Image Patching)
 copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/stakater/charts --chart-registry oci://ghcr.io/myorg/charts --push (Single Chart Patching)`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := pkgmgr.ValidateAPTMirrors(ua.aptMirrors); err != nil {
+			if err := pkgmgr.ValidateRepoMirrors(ua.repoMirrors); err != nil {
 				return err
 			}
 			// Validate library patch level
@@ -136,7 +136,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				ExitOnEOL:           ua.exitOnEOL,
 				ConfigFile:          ua.configFile,
 				ChiselRelease:       ua.chiselRelease,
-				APTMirrors:          ua.aptMirrors,
+				RepoMirrors:         ua.repoMirrors,
 				ChartRegistry:       ua.chartRegistry,
 				ChartName:           ua.chartName,
 				ChartVersion:        ua.chartVersion,
@@ -211,8 +211,8 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 	flags.StringVarP(&ua.report, "report", "r", "", "Vulnerability report file or directory of reports")
 	flags.StringVarP(&ua.patchedTag, "tag", "t", "", "Tag for the patched image")
 	flags.StringVar(&ua.chiselRelease, "chisel-release", "", "Chisel release name, local directory, or pinned HTTPS Git URL override")
-	flags.StringArrayVar(&ua.aptMirrors, "apt-mirror", nil,
-		"Redirect an APT repository host during patching, e.g. deb.debian.org=https://mirror.example.com (repeatable; preserves repository paths)")
+	flags.StringArrayVar(&ua.repoMirrors, "repo-mirror", nil,
+		"Redirect an OS package repository host during patching, e.g. deb.debian.org=https://mirror.example.com (repeatable; preserves repository paths)")
 	flags.StringVarP(&ua.suffix, "tag-suffix", "", "patched",
 		"Suffix for the patched image (if no explicit --tag provided)")
 	flags.StringVarP(&ua.workingFolder, "working-folder", "w", "", "Working folder, defaults to system temp folder")

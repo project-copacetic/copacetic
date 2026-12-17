@@ -134,7 +134,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	}
 	toolchainPatchLevel := opts.ToolchainPatchLevel
 	goVCSURL := opts.GoVCSURL
-	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, APTMirrors: opts.APTMirrors}
+	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, RepoMirrors: opts.RepoMirrors}
 
 	if reportFile == "" && output != "" {
 		log.Warn("No vulnerability report was provided, so no VEX output will be generated.")
@@ -1114,7 +1114,7 @@ func executePatchBuild(
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
 			ChiselRelease:        managerOptions.ChiselRelease,
-			APTMirrors:           managerOptions.APTMirrors,
+			RepoMirrors:          managerOptions.RepoMirrors,
 			OCISource:            source,
 		}
 
