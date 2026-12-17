@@ -1,6 +1,7 @@
 package langmgr
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -2444,4 +2445,56 @@ func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, proofs)
 	}
+}
+
+// Serve build information before and after each per-path BuildKit solve.
+type binaryProofGateway struct {
+	gwclient.Client
+	outputs []string
+}
+
+func (g *binaryProofGateway) Solve(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
+	if len(g.outputs) == 0 {
+		return nil, fmt.Errorf("unexpected solve")
+	}
+	r := gwclient.NewResult()
+	r.SetRef(&fakeGatewayReference{reads: new(int), files: map[string][]byte{"/copa-detect/binaries.txt": []byte(g.outputs[0])}})
+	g.outputs = g.outputs[1:]
+	return r, nil
+}
+
+func TestOnlyVerifiedGoBinaryCandidatesArePromoted(t *testing.T) {
+	info := func(path, version string) string {
+		return fmt.Sprintf(`=== BINARY: /bin/%s ===
+/target/bin/%s: go1.25.2
+ path github.com/example/app
+ mod github.com/example/app (devel)
+ dep example.org/module %s
+ build GOOS=linux
+ build GOARCH=amd64
+ build CGO_ENABLED=0
+ build vcs.revision=0123456789012345678901234567890123456789
+`, path, path, version)
+	}
+	gateway := &binaryProofGateway{outputs: []string{info("a", "v1.1.0"), info("a", "v1.1.2"), info("b", "v1.2.0"), info("b", "v1.2.0")}}
+	gm := golangManager{config: &buildkit.Config{Client: gateway}}
+	in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+		{Name: "example.org/module", Type: utils.GoBinary, PkgPath: "bin/a", InstalledVersion: "v1.1.0", FixedVersion: "v1.1.1"},
+		{Name: "example.org/module", Type: utils.GoBinary, PkgPath: "bin/b", InstalledVersion: "v1.2.0", FixedVersion: "v1.2.1"},
+	}}
+	state := llb.Scratch()
+	result, failed, err := gm.InstallUpdates(t.Context(), &state, in, true)
+	require.NoError(t, err)
+	require.Empty(t, gateway.outputs)
+	require.Equal(t, []string{"example.org/module"}, failed)
+	proof, types := TargetOutcomesFromManager(&gm)
+	require.Equal(t, []string{utils.GoBinary}, types)
+	require.Len(t, proof, 1)
+	require.Equal(t, "bin/a", proof[0].PkgPath)
+	require.Equal(t, "v1.1.2", proof[0].ObservedVersion)
+	def, err := result.Marshal(t.Context())
+	require.NoError(t, err)
+	graph := string(bytes.Join(def.Def, nil))
+	require.Contains(t, graph, "example.org/module@v1.1.1")
+	require.NotContains(t, graph, "example.org/module@v1.2.1")
 }
