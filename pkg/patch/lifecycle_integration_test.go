@@ -98,7 +98,7 @@ func TestLifecycleCLI(t *testing.T) {
 			require.NoError(t, json.Unmarshal(encoded, &doc))
 			require.Len(t, doc.Results, 1)
 			r := doc.Results[0]
-			require.Equal(t, "complete", r.Inspection, string(encoded))
+			require.Equal(t, lifecycle.Complete, r.Inspection, string(encoded))
 			require.Equal(t, desc.Digest.String(), r.Digest)
 			require.Equal(t, lifecycle.EOL, r.OSStatus())
 			require.Contains(t, string(encoded), "/srv/.hidden/abc123")

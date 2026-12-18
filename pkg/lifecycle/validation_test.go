@@ -14,7 +14,7 @@ func TestProviderValidatesPerIDAndScope(t *testing.T) {
 		{ID: "a", Scope: Upstream, Status: EOL},
 		{ID: "a", Scope: Upstream, Status: Supported},
 		{ID: "a", Scope: Upstream, Status: EOL},
-		{ID: "b", Scope: DistributionOwner, Status: EOL, EOLDate: "2027-02-29"},
+		{ID: "b", Scope: DistributionScope, Status: EOL, EOLDate: "2027-02-29"},
 		{ID: "b", Scope: Vendor, Status: "expired"},
 		{ID: "c", Scope: "local", Status: Supported},
 		{ID: "d", Scope: Upstream, Status: EOL},
@@ -29,7 +29,7 @@ func TestProviderValidatesPerIDAndScope(t *testing.T) {
 			{ID: "extra", Reason: "not requested"},
 		}}, nil
 	})
-	p := &Providers{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
+	p := &Run{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
 	var batch Batch
 	for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
 		batch.Components = append(batch.Components, Component{ID: id, Name: id})
@@ -38,7 +38,7 @@ func TestProviderValidatesPerIDAndScope(t *testing.T) {
 	var got []string
 	for _, f := range r.Findings {
 		require.Equal(t, "policy", f.Source)
-		got = append(got, f.ID+":"+f.Scope+":"+f.Status+":"+f.EOLDate)
+		got = append(got, f.ID+":"+string(f.Scope)+":"+string(f.Status)+":"+f.EOLDate)
 	}
 	require.ElementsMatch(t, []string{
 		"a:vendor:supported:2028-02-29", "a:upstream:unknown:",
@@ -58,7 +58,7 @@ func TestProviderRejectsUnsupportedBuiltinVersion(t *testing.T) {
 	impl := lookupFunc(func(context.Context, Batch) (LookupResult, error) {
 		return LookupResult{APIVersion: "v2", Findings: []Finding{{ID: "a", Scope: Vendor, Status: EOL}}}, nil
 	})
-	p := &Providers{selected: []*cachedProvider{newCachedProvider(endOfLifeName, impl)}}
+	p := &Run{selected: []*cachedProvider{newCachedProvider(endOfLifeName, impl)}}
 	r := p.Lookup(t.Context(), Batch{Components: []Component{{ID: "a"}}})
 	require.Len(t, r.Findings, 1)
 	require.Equal(t, Unknown, r.Findings[0].Status)

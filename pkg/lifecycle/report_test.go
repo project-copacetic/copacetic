@@ -26,7 +26,7 @@ func TestLifecycleReportPreservesSourcesAndCountsInstallations(t *testing.T) {
 		{ID: "c4", Type: OSPackage, Name: "nginx", Version: "1.0"},
 	}
 	r.Findings = []Finding{
-		{ID: "c1", Status: Supported, Source: "mirror", Scope: DistributionOwner},
+		{ID: "c1", Status: Supported, Source: "mirror", Scope: DistributionScope},
 		{ID: "c2", Status: EOL, Source: "mirror", Scope: Upstream},
 		{ID: "c3", Status: EOL, Source: "mirror", Scope: Upstream},
 		{ID: "c3", Status: EOL, Source: "another", Scope: Upstream},
@@ -84,7 +84,7 @@ func TestLifecycleReportStableAcrossConcurrentJobs(t *testing.T) {
 func TestLifecycleCanonicalDistributionRetainsMirrorAlias(t *testing.T) {
 	for _, tt := range []struct{ alias, canonical string }{{"rhel", "redhat"}, {"alma", "almalinux"}} {
 		r := NewResult("sample", "linux/amd64")
-		r.Assess(t.Context(), new(Providers), []Component{{Type: OS, Name: tt.alias, Version: "9.3"}})
+		r.Assess(t.Context(), new(Run), []Component{{Type: OS, Name: tt.alias, Version: "9.3"}})
 		require.Equal(t, tt.canonical, r.Components[0].Name)
 		require.Equal(t, eolRoute{tt.alias, "9"}, eolRoutes(&r.Components[0], true)[0])
 	}

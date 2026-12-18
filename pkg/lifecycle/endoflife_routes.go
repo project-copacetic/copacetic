@@ -1,12 +1,16 @@
 package lifecycle
 
 import (
+	"cmp"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 const (
+	debianID    = "debian"
 	rhelID      = "rhel"
+	marinerID   = "cbl-mariner"
 	almaLinuxID = "almalinux"
 )
 
@@ -16,6 +20,7 @@ var (
 	eolNumeric      = regexp.MustCompile(`^[0-9]{1,8}(\.[0-9]{1,8}){0,5}$`)
 	goRelease       = regexp.MustCompile(`^(?:go|v)?([0-9]+\.[0-9]+)(?:\.[0-9]+)?(?:[-+ ][a-z0-9():_.,+ -]+)?$`)
 	goSuffixVersion = regexp.MustCompile(`[-+ ].*[0-9]+\.[0-9]+`)
+	legacySegment   = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
 )
 
 var debianCycles = map[string]string{
@@ -24,98 +29,95 @@ var debianCycles = map[string]string{
 	"jessie": "8", "stretch": "9", "buster": "10", "bullseye": "11", "bookworm": "12", "trixie": "13", "forky": "14",
 }
 
-// Only fixed products and numeric cycles may become URL segments. A mirror's
-// first route follows pkg/utils/eol.go, including its version granularity.
-func eolRoutes(c *Component, mirror bool) []eolRoute {
-	name, version := strings.ToLower(c.Name), strings.ToLower(strings.TrimSpace(c.Version))
-	if mirror && c.legacyOS != "" {
-		name = c.legacyOS
-	}
-	switch {
-	case c.Type == OS && name == "debian":
-		if cycle, ok := debianCycles[version]; ok {
-			version = cycle
-		}
-	case c.Type == OS && name == "ubuntu":
-		version = strings.TrimSpace(strings.TrimSuffix(version, "lts"))
-	case c.Type == Runtime && name == "go":
-		// Accept toolchain vendor/build suffixes, but never a development
-		// snapshot or multiple competing version numbers.
+// Only these products are sent by the lifecycle provider. Empty aliases keep
+// the input name; 0 keeps the full version. CheckEOSL uses the legacy column.
+var eolProducts = map[string]struct {
+	kind               Kind
+	legacy, canonical  string
+	legacyParts, parts int
+}{
+	debianID:        {OS, "", "", 1, 1},
+	"ubuntu":        {OS, "", "", 2, 2},
+	"alpine":        {OS, "", "alpine-linux", 2, 2},
+	"centos":        {OS, "", "", 1, 1},
+	rhelID:          {OS, "", "", 1, 1},
+	"redhat":        {OS, "", rhelID, 0, 1},
+	"rocky":         {OS, "", "rocky-linux", 1, 1},
+	"alma":          {OS, "", almaLinuxID, 1, 1},
+	almaLinuxID:     {OS, "", "", 0, 1},
+	"fedora":        {OS, "", "", 0, 1},
+	"oracle":        {OS, "", "oracle-linux", 0, 1},
+	"amazon":        {OS, "amazon-linux", "amazon-linux", 0, 0},
+	"mariner":       {OS, marinerID, marinerID, 1, 1},
+	marinerID:       {OS, "", "", 1, 1},
+	"azurelinux":    {OS, "azure-linux", "azure-linux", 1, 1},
+	"opensuse-leap": {OS, "", "opensuse", 0, 2},
+	"sles":          {OS, "", "", 0, 2},
+	"go":            {Runtime, "", "", 2, 2},
+	"python":        {Runtime, "", "", 2, 2},
+	"dotnet":        {Runtime, "", "", 1, 1},
+	"nodejs":        {Runtime, "", "", 1, 1},
+}
+
+func releaseVersion(name, version string) string {
+	switch name {
+	case debianID:
+		return cmp.Or(debianCycles[version], version)
+	case "ubuntu":
+		return strings.TrimSpace(strings.TrimSuffix(version, "lts"))
+	case "go":
+		// Allow vendor suffixes, but not snapshots or competing versions.
 		m := goRelease.FindStringSubmatch(version)
 		if m == nil || strings.Contains(version, "devel") || goSuffixVersion.MatchString(version) {
-			return nil
+			return ""
 		}
-		version = m[1]
-	case c.Type == Runtime:
+		return m[1]
+	default:
+		return version
+	}
+}
+
+func productRoutes(kind Kind, name, version string) (legacy, canonical eolRoute) {
+	spec, known := eolProducts[name]
+	if !known || spec.kind != kind {
+		return eolRoute{name, version}, eolRoute{}
+	}
+	version = releaseVersion(name, version)
+	if kind == Runtime {
 		version = strings.TrimPrefix(version, "v")
 	}
+	parts := strings.SplitN(version, ".", 3)
+	major := parts[0]
+	if name == "amazon" && slices.Contains([]string{"2", "2023"}, major) {
+		spec.parts = 1
+	}
+	if (name == "dotnet" && slices.Contains([]string{"1", "2", "3"}, major)) || (name == "nodejs" && major == "0") {
+		spec.parts, spec.legacyParts = 2, 2
+	}
+	cycles := [...]string{version, major, strings.Join(parts[:min(2, len(parts))], ".")}
+	legacy = eolRoute{cmp.Or(spec.legacy, name), cycles[spec.legacyParts]}
 	if !eolNumeric.MatchString(version) {
-		return nil
-	}
-	major, rest, hasMinor := strings.Cut(version, ".")
-	minor, _, _ := strings.Cut(rest, ".")
-	series := major + "." + minor
-	if c.Type == Runtime {
-		switch name {
-		case "go", "python":
-		case "dotnet":
-			// .NET Core 1-3 used major.minor, .NET 5+ uses major.
-			if major != "1" && major != "2" && major != "3" {
-				return []eolRoute{{name, major}}
-			}
-		case "nodejs":
-			if major != "0" {
-				return []eolRoute{{name, major}}
-			}
-		default:
-			return nil
+		// Legacy callers also use distro suffixes and unmapped Debian codenames.
+		// Never truncate an unsafe value into a valid-looking URL segment.
+		if !legacySegment.MatchString(version) || (name == debianID && strings.IndexAny(version, "0123456789") != 0) {
+			legacy.cycle = version
 		}
-		if !hasMinor {
-			return nil
-		}
-		return []eolRoute{{name, series}}
+		return legacy, eolRoute{}
 	}
+	if kind == Runtime && len(parts) < spec.parts {
+		return eolRoute{}, eolRoute{}
+	}
+	canonical = eolRoute{cmp.Or(spec.canonical, name), cycles[spec.parts]}
+	return legacy, canonical
+}
 
-	legacy, canonical := eolRoute{name, version}, eolRoute{name, major}
-	switch name {
-	case "alpine", "ubuntu":
-		if hasMinor {
-			legacy.cycle = series
-		}
-		canonical.cycle = legacy.cycle
-		if name == "alpine" {
-			canonical.product = "alpine-linux"
-		}
-	case "debian", "centos", rhelID:
-		legacy = canonical
-	case "redhat":
-		canonical.product = rhelID
-	case "rocky":
-		legacy.cycle, canonical.product = major, "rocky-linux"
-	case "alma":
-		legacy.cycle, canonical.product = major, almaLinuxID
-	case almaLinuxID, "fedora":
-	case "oracle":
-		canonical.product = "oracle-linux"
-	case "amazon":
-		legacy.product, canonical.product = "amazon-linux", "amazon-linux"
-		if major != "2" && major != "2023" {
-			canonical.cycle = version
-		}
-	case "mariner", "cbl-mariner":
-		canonical.product = "cbl-mariner"
-		legacy = canonical
-	case "azurelinux":
-		canonical.product = "azure-linux"
-		legacy = canonical
-	case "opensuse-leap", "sles":
-		if hasMinor {
-			canonical.cycle = series
-		}
-		if name == "opensuse-leap" {
-			canonical.product = "opensuse"
-		}
-	default:
+func eolRoutes(c *Component, mirror bool) []eolRoute {
+	name := strings.ToLower(c.Name)
+	if mirror {
+		name = cmp.Or(c.legacyOS, name)
+	}
+	legacy, canonical := productRoutes(c.Type, name, strings.ToLower(strings.TrimSpace(c.Version)))
+	if canonical.product == "" {
 		return nil
 	}
 	if mirror && legacy != canonical {

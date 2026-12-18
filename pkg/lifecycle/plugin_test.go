@@ -42,12 +42,12 @@ JSON`)
 	old := log.StandardLogger().Out
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(old) })
-	p, err := NewProviders([]string{"policy,policy"}, "", false)
+	p, err := NewRun([]string{"policy,policy"}, "", false)
 	require.NoError(t, err)
 	batch := Batch{
 		Platform: "linux/amd64", Distribution: &Distribution{ID: "os", Version: "2"},
 		Components: []Component{
-			{ID: "c1", Type: Library, Name: "x", Version: "1", Ecosystem: "npm", PURL: "pkg:npm/x@1", Owner: Vendor, Paths: []string{"/secret"}, Evidence: "local file", Private: true},
+			{ID: "c1", Type: Library, Name: "x", Version: "1", Ecosystem: "npm", PURL: "pkg:npm/x@1", Owner: DistributionOwner, Paths: []string{"/secret"}, Evidence: "local file", Private: true},
 			{ID: "c2", Type: Library, Name: "y", Version: "2"},
 			{ID: "c3", Type: Runtime, Name: "z", Version: "3"},
 		},
@@ -57,7 +57,7 @@ JSON`)
 	got, err := os.ReadFile(input)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"apiVersion":"v1alpha1","platform":"linux/amd64","distribution":{"id":"os","version":"2"},"components":[
-		{"id":"c1","type":"library","name":"x","version":"1","ecosystem":"npm","purl":"pkg:npm/x@1","owner":"vendor"},
+		{"id":"c1","type":"library","name":"x","version":"1","ecosystem":"npm","purl":"pkg:npm/x@1","owner":"distribution"},
 		{"id":"c2","type":"library","name":"y","version":"2"},
 		{"id":"c3","type":"runtime","name":"z","version":"3"}
 	]}`, string(got))
@@ -88,7 +88,7 @@ func TestPluginBatchFailureIsolation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lifecyclePlugin(t, "broken", "cat >/dev/null\n"+tc.script)
-			p, err := NewProviders([]string{"broken,valid"}, "", false)
+			p, err := NewRun([]string{"broken,valid"}, "", false)
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 			defer cancel()
@@ -108,12 +108,55 @@ func TestPluginBatchFailureIsolation(t *testing.T) {
 	}
 }
 
+func TestPluginBufferDrainsPastLimit(t *testing.T) {
+	out := &pluginBuffer{limit: 8 << 10}
+	data := bytes.Repeat([]byte("x"), 2*out.limit)
+	for range 2 {
+		n, err := out.Write(data)
+		require.NoError(t, err)
+		require.Equal(t, len(data), n)
+		require.Equal(t, data[:out.limit], out.data)
+	}
+}
+
 func TestPluginStderrIsBounded(t *testing.T) {
-	out := &pluginBuffer{limit: pluginStderrLimit}
-	data := strings.Repeat("x", 2*pluginStderrLimit)
-	n, err := out.Write([]byte(data))
+	lifecyclePlugin(t, "noisy", `cat >/dev/null
+head -c 262144 /dev/zero | tr '\000' x >&2
+echo discarded >&2
+echo '{"apiVersion":"v1alpha1","findings":null}'`)
+	var logs bytes.Buffer
+	old := log.StandardLogger().Out
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(old) })
+	out, err := plugin("noisy").Lookup(t.Context(), Batch{})
 	require.NoError(t, err)
-	require.Equal(t, len(data), n)
-	require.Equal(t, pluginStderrLimit, out.buf.Len())
-	require.True(t, out.truncated)
+	require.Equal(t, APIVersion, out.APIVersion)
+	require.Contains(t, logs.String(), strings.Repeat("x", 8<<10))
+	require.NotContains(t, logs.String(), strings.Repeat("x", 8<<10+1))
+	require.NotContains(t, logs.String(), "discarded")
+}
+
+func TestPluginStdoutLimit(t *testing.T) {
+	// A complete JSON object followed by whitespace must still respect the limit.
+	lifecyclePlugin(t, "exact", `cat >/dev/null
+printf '%-4194304s' '{"apiVersion":"v1alpha1"}'`)
+	_, err := plugin("exact").Lookup(t.Context(), Batch{})
+	require.NoError(t, err)
+	lifecyclePlugin(t, "extra", "copa-lifecycle-exact; printf ' '")
+	_, err = plugin("extra").Lookup(t.Context(), Batch{})
+	require.ErrorContains(t, err, "size limit")
+}
+
+func TestPluginRecordIsolationAndLimits(t *testing.T) {
+	r, err := decodePluginOutput([]byte(`{"apiVersion":"v1alpha1","errors":[
+		{"id":"bad","reason":false}, {"id":"good","reason":"a\nb` + strings.Repeat("x", 1024) + `"}]}`))
+	require.NoError(t, err)
+	require.Equal(t, []ComponentError{
+		{ID: "bad", Reason: "invalid lifecycle component error"},
+		{ID: "good", Reason: "a b" + strings.Repeat("x", 1021) + "…"},
+	}, r.Errors)
+	for _, field := range []string{"findings", "errors"} {
+		_, err := decodePluginOutput([]byte(`{"apiVersion":"v1alpha1","` + field + `":[` + strings.Repeat("0,", 100_000) + `0]}`))
+		require.ErrorContains(t, err, "too many")
+	}
 }

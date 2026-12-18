@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -28,34 +27,31 @@ const (
 	workerDeadlineEnv = "COPA_LIFECYCLE_WORKER_DEADLINE"
 )
 
-// Worker runs only as a separate invocation in an isolated BuildKit exec. It
-// never receives provider configuration, credentials, or the patch report.
+// Worker runs only Copa, with the input mounted read-only at /target.
 func Worker() error {
-	inv, err := workerInventory("/target")
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile("/out"+workerResult, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	return errors.Join(json.NewEncoder(f).Encode(inv), f.Close())
+	return runWorker("/target", "/out"+workerResult)
 }
 
-// Stop the walk before BuildKit cancels the exec so the worker can encode
-// completed observations and return them along with the interruption gap.
-func workerInventory(root string) (Inventory, error) {
+func runWorker(root, result string) error {
 	ctx := context.Background()
 	if raw := os.Getenv(workerDeadlineEnv); raw != "" {
 		deadline, err := time.Parse(time.RFC3339Nano, raw)
 		if err != nil {
-			return Inventory{}, err
+			return err
 		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	return ScanRoot(ctx, root)
+	inv, err := ScanRoot(ctx, root)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(result, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(json.NewEncoder(f).Encode(inv), f.Close())
 }
 
 // workerFS exposes just the running executable, not its parent directory.
@@ -125,12 +121,9 @@ func scanWorker(ctx context.Context, c gw.Client, target *llb.State, cutoff time
 	if err != nil {
 		return Inventory{}, err
 	}
-	if st.Size <= 0 || st.Size > 64<<20 {
-		return Inventory{}, fmt.Errorf("invalid inventory size: %d", st.Size)
-	}
-	data := make([]byte, st.Size)
-	file := gatewayFile{ctx: ctx, ref: ref, name: workerResult, size: st.Size}
-	if _, err := file.ReadAt(data, 0); err != nil {
+	file := io.NewSectionReader(gatewayFile{ctx, ref, workerResult}, 0, st.Size)
+	data, err := metadataBytes(ctx, file, 64<<20)
+	if err != nil {
 		return Inventory{}, err
 	}
 	var result Inventory
@@ -139,34 +132,32 @@ func scanWorker(ctx context.Context, c gw.Client, target *llb.State, cutoff time
 }
 
 func Scan(ctx context.Context, c gw.Client, target *llb.State, platform *specs.Platform, worker bool, prepared gw.Reference) (Inventory, error) {
-	// Reserve a fifth of the remaining budget for returning the inventory
-	// and checking it. The outer deadline still bounds the entire solve.
+	// End either walk early enough to return and assess partial results.
+	solveCtx := ctx
 	cutoff, limited := ctx.Deadline()
 	if limited {
 		cutoff = cutoff.Add(-time.Until(cutoff) / 5)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, cutoff)
+		defer cancel()
 	}
 	if worker {
-		inv, err := scanWorker(ctx, c, target, cutoff)
+		inv, err := scanWorker(solveCtx, c, target, cutoff)
 		if err == nil {
 			log.Debug("Read lifecycle inventory from BuildKit worker")
 			return inv, nil
 		}
 		log.Debugf("Lifecycle worker unavailable, inspecting via gateway: %v", err)
 	}
-	if limited {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, cutoff)
-		defer cancel()
-	}
 	if err := ctx.Err(); err != nil {
 		return Inventory{}, err
 	}
-	if prepared != nil {
-		return ScanGateway(ctx, prepared), nil
+	if prepared == nil {
+		var err error
+		prepared, err = Resolve(ctx, c, target, platform)
+		if err != nil {
+			return Inventory{}, err
+		}
 	}
-	ref, err := Resolve(ctx, c, target, platform)
-	if err != nil {
-		return Inventory{}, err
-	}
-	return ScanGateway(ctx, ref), nil
+	return ScanGateway(ctx, prepared), nil
 }

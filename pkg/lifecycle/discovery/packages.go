@@ -2,9 +2,9 @@ package discovery
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"path"
 	"regexp"
@@ -26,8 +26,7 @@ var (
 	osName           = regexp.MustCompile(`^[a-zA-Z0-9_+][a-zA-Z0-9_.+@-]*$`)
 	osVersion        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:_~^%-]*$`)
 	runtimeVersion   = regexp.MustCompile(`^(?:\d+:)?(\d+\.\d+(?:\.\d+)?)(?:$|[-+~_])`)
-	pythonPackage    = regexp.MustCompile(`^python(?:[23](?:\.\d+)?)?(?:-minimal)?$`)
-	nodePackage      = regexp.MustCompile(`^nodejs(?:\d+|-current|-lts)?$`)
+	runtimePackage   = regexp.MustCompile(`^(?:(python)(?:[23](?:\.\d+)?)?(?:-minimal)?|(nodejs)(?:\d+|-current|-lts)?)$`)
 	debChecksum      = regexp.MustCompile(`^[a-fA-F0-9]{32}  `)
 	errPackageRecord = errors.New("malformed package metadata")
 )
@@ -44,21 +43,13 @@ func (m *metadata) osPackage(file, source, ecosystem, name, version string) erro
 }
 
 func packageRuntime(pkg *Component) (Component, bool) {
-	var name string
-	switch {
-	case pythonPackage.MatchString(pkg.Name):
-		name = pythonRuntime
-	case nodePackage.MatchString(pkg.Name):
-		name = nodeRuntime
-	default:
-		return Component{}, false
-	}
+	name := runtimePackage.FindStringSubmatch(pkg.Name)
 	version := runtimeVersion.FindStringSubmatch(pkg.Version)
-	if version == nil {
+	if name == nil || version == nil {
 		return Component{}, false
 	}
 	return Component{
-		Type: lifecycle.Runtime, Owner: lifecycle.DistributionOwner, Name: name, Version: version[1],
+		Type: lifecycle.Runtime, Owner: lifecycle.DistributionOwner, Name: cmp.Or(name[1], name[2]), Version: version[1],
 		Paths: pkg.Paths, Evidence: pkg.Evidence + ": " + pkg.Name,
 	}, true
 }
@@ -101,181 +92,148 @@ func (m *metadata) chisel(ctx context.Context, file string, r io.Reader) error {
 	return nil
 }
 
-// A damaged record shouldn't hide the other installed packages in the same
-// database. Empty lines end records; also flush the final record at EOF.
-func packageLines(ctx context.Context, r *io.SectionReader, visit func(string) error) error {
+// Scan one nonempty line at a time. Stanza readers consume through the next
+// blank line. Keep good records even if another record is damaged.
+func packageRecords(ctx context.Context, r *io.SectionReader, visit func(*bufio.Scanner) error) error {
 	if r.Size() > maxPackageDB {
 		return errMetadataLimit
 	}
 	s := bufio.NewScanner(r)
 	s.Buffer(make([]byte, min(r.Size(), 1<<20)), 1<<20)
 	var gap error
-	for s.Scan() {
-		if err := ctx.Err(); err != nil {
+	for s.Scan() && ctx.Err() == nil {
+		if len(s.Bytes()) == 0 {
+			continue
+		}
+		if err := visit(s); errors.Is(err, errPackageRecord) {
+			gap = err
+		} else if err != nil {
 			return err
 		}
-		if err := visit(s.Text()); err != nil {
-			if !errors.Is(err, errPackageRecord) {
-				return err
-			}
-			gap = err
-		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := s.Err(); err != nil {
-		return fmt.Errorf("read package metadata: %w", err)
-	}
-	if err := visit(""); err != nil {
-		return err
-	}
-	return gap
+	return cmp.Or(ctx.Err(), s.Err(), gap)
 }
 
 func (m *metadata) dpkg(ctx context.Context, file string, r *io.SectionReader) error {
 	dir, base := path.Split(file)
-	checksum := strings.HasSuffix(base, ".md5sums")
-	if checksum || strings.HasSuffix(base, ".list") {
-		pkg := strings.TrimSuffix(base, path.Ext(base))
-		return packageLines(ctx, r, func(line string) error {
-			if line == "" || line == "/." {
-				return nil
-			}
-			if checksum {
-				if !debChecksum.MatchString(line) {
-					return errPackageRecord
-				}
-				line = "/" + line[34:]
-			}
-			if !metadataPath(line) {
-				return errPackageRecord
-			}
-			if err := m.reserve(80 + len(line)); err != nil {
-				return err
-			}
-			m.debFiles[pkg] = append(m.debFiles[pkg], line)
-			return nil
-		})
+	ext := path.Ext(base)
+	if ext == ".list" || ext == ".md5sums" {
+		return m.dpkgList(ctx, r, strings.TrimSuffix(base, ext), ext == ".md5sums")
 	}
 	if dir == dpkgInfo {
 		return nil
 	}
-	var name, version, arch, status string
-	var seen, invalid bool
-	return packageLines(ctx, r, func(line string) error {
-		if line == "" {
-			if !seen {
-				return nil
-			}
-			defer func() { name, version, arch, status, seen, invalid = "", "", "", "", false, false }()
-			if invalid || name == "" {
+	return packageRecords(ctx, r, func(s *bufio.Scanner) error {
+		var name, version, arch, status string
+		fields := map[string]*string{"package": &name, "version": &version, "architecture": &arch, "status": &status}
+		if err := stanza(ctx, s, fields, nil); err != nil {
+			return err
+		}
+		// Distroless status.d files frequently omit Status.
+		if status == "" && dir == dpkgStatusDir {
+			status = "install ok installed"
+		}
+		parts := strings.Fields(status)
+		if name == "" || len(parts) != 3 {
+			return errPackageRecord
+		}
+		if parts[1] != "ok" || parts[2] != "installed" {
+			return nil
+		}
+		if err := m.osPackage(file, "dpkg status", purl.TypeDebian, name, version); err != nil {
+			return err
+		}
+		m.installedDeb[name] = true
+		if arch != "" {
+			m.installedDeb[name+":"+arch] = true
+		}
+		return nil
+	})
+}
+
+func (m *metadata) dpkgList(ctx context.Context, r *io.SectionReader, pkg string, checksum bool) error {
+	return packageRecords(ctx, r, func(s *bufio.Scanner) error {
+		line := s.Text()
+		if line == "/." {
+			return nil
+		}
+		if checksum {
+			if !debChecksum.MatchString(line) {
 				return errPackageRecord
 			}
-			// Distroless status.d control files frequently omit Status.
-			if status != "" || dir != dpkgStatusDir {
-				fields := strings.Fields(status)
-				if len(fields) != 3 {
-					return errPackageRecord
-				}
-				if fields[2] != "installed" || fields[1] != "ok" {
-					return nil
-				}
-			}
-			if err := m.osPackage(file, "dpkg status", purl.TypeDebian, name, version); err != nil {
-				return err
-			}
-			m.installedDeb[name] = true
-			if arch != "" {
-				m.installedDeb[name+":"+arch] = true
-			}
-			return nil
+			line = "/" + line[34:]
 		}
-		seen = true
-		if line[0] == ' ' || line[0] == '\t' {
-			return nil // continuation (typically Description)
+		if !metadataPath(line) {
+			return errPackageRecord
 		}
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			invalid = true
-			return nil
+		if err := m.reserve(80 + len(line)); err != nil {
+			return err
 		}
-		var field *string
-		switch {
-		case strings.EqualFold(key, "Package"):
-			field = &name
-		case strings.EqualFold(key, "Version"):
-			field = &version
-		case strings.EqualFold(key, "Status"):
-			field = &status
-		case strings.EqualFold(key, "Architecture"):
-			field = &arch
-		default:
-			return nil
-		}
-		value = strings.TrimSpace(value)
-		if *field != "" || len(value) == 0 || len(value) > maxMetadataField {
-			invalid = true
-		} else {
-			*field = strings.Clone(value)
-		}
+		m.debFiles[pkg] = append(m.debFiles[pkg], line)
 		return nil
 	})
 }
 
 func (m *metadata) apk(ctx context.Context, file string, r *io.SectionReader) error {
-	var name, version, dir string
-	var seen, invalid bool
-	var files []string
-	return packageLines(ctx, r, func(line string) error {
-		if line == "" {
-			if !seen {
-				return nil
-			}
-			defer func() { name, version, dir, files, seen, invalid = "", "", "", nil, false, false }()
-			if invalid {
-				return errPackageRecord
-			}
-			if err := m.osPackage(file, "APK installed", purl.TypeApk, name, version); err != nil {
-				return err
-			}
-			for _, filename := range files {
-				m.owned[filename] = name
+	return packageRecords(ctx, r, func(s *bufio.Scanner) error {
+		var name, version, dir string
+		var files []string
+		var gap error // A bad path doesn't invalidate the package.
+		pathField := func(key, value string) error {
+			switch key {
+			case "F":
+				dir = "/" + strings.TrimPrefix(value, "/")
+				if !metadataPath(dir) {
+					dir, gap = "", errPackageRecord
+				}
+			case "R":
+				filename := strings.TrimSuffix(dir, "/") + "/" + value
+				if dir == "" || value == "" || strings.Contains(value, "/") || !metadataPath(filename) {
+					gap = errPackageRecord
+				} else {
+					return m.keepPath(&files, filename, 80)
+				}
 			}
 			return nil
 		}
-		seen = true
-		if len(line) < 2 || line[1] != ':' {
-			invalid = true
-			return nil
+		if err := stanza(ctx, s, map[string]*string{"P": &name, "V": &version}, pathField); err != nil {
+			return err
 		}
-		value := line[2:]
-		switch line[0] {
-		case 'P':
-			invalid = invalid || name != "" || value == ""
-			name = value
-		case 'V':
-			invalid = invalid || version != "" || value == ""
-			version = value
-		case 'F':
-			dir = "/" + strings.TrimPrefix(value, "/")
-			if !metadataPath(dir) {
-				dir = ""
-				return errPackageRecord
-			}
-		case 'R':
-			if dir == "" || value == "" || value == "." || value == ".." || strings.ContainsAny(value, "/\x00\r\n") {
-				return errPackageRecord
-			}
-			filename := path.Join(dir, value)
-			if !metadataPath(filename) {
-				return errPackageRecord
-			}
-			if err := m.reserve(80 + len(filename)); err != nil {
-				return err
-			}
-			files = append(files, filename)
+		if err := m.osPackage(file, "APK installed", purl.TypeApk, name, version); err != nil {
+			return err
 		}
-		return nil
+		for _, filename := range files {
+			m.owned[filename] = name
+		}
+		return gap
 	})
+}
+
+// Both formats separate key:value records with blank lines. Only retain the
+// requested fields. Always consume a malformed stanza up to its delimiter.
+func stanza(ctx context.Context, s *bufio.Scanner, fields map[string]*string, apk func(string, string) error) error {
+	var invalid error
+	for more := true; more && ctx.Err() == nil; more = s.Scan() && len(s.Bytes()) > 0 {
+		line := s.Text()
+		key, value, ok := strings.Cut(line, ":")
+		if apk == nil {
+			if line[0] == ' ' || line[0] == '\t' {
+				continue // Description continuation.
+			}
+			key, value = strings.ToLower(key), strings.TrimSpace(value)
+		}
+		dst := fields[key]
+		switch {
+		case !ok, apk != nil && len(key) != 1,
+			dst != nil && (*dst != "" || value == "" || len(value) > maxMetadataField):
+			invalid = errPackageRecord
+		case dst != nil:
+			*dst = strings.Clone(value)
+		case apk != nil:
+			if err := apk(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	return cmp.Or(ctx.Err(), s.Err(), invalid)
 }

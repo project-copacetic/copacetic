@@ -2,11 +2,13 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,8 +16,7 @@ import (
 
 func depsFixture(t *testing.T, fn providerTransport) LifecycleProvider {
 	t.Helper()
-	p, ok := newDepsDev().(*depsDevProvider)
-	require.True(t, ok)
+	p := newDepsDev()
 	p.client.Transport = fn
 	return p
 }
@@ -98,6 +99,9 @@ func TestDepsDevNoPrivateOrUnresolvedRequests(t *testing.T) {
 		{Type: Library, Ecosystem: "npm", Name: "lib", Version: "1.0.0", Private: true},
 		{Type: Library, Ecosystem: "pypi", Name: "lib", Version: "1.0", PURL: "pkg:pypi/lib@1.0?repository_url=secret"},
 		{Type: Library, Ecosystem: "maven", Name: "org.demo/lib", Version: "1.0", PURL: "pkg:maven/org.other/lib@1.0"},
+		{Type: Library, Ecosystem: "maven", Name: "org.demo/lib", Version: "1.0", PURL: "pkg:maven/org.demo%2Flib@1.0"},
+		{Type: Library, Ecosystem: "cargo", Name: "demo", Version: "1.0.0", PURL: "pkg:cargo/demo@1.0.0?vcs_url=secret"},
+		{Type: Library, Ecosystem: "rubygems", Name: "demo", Version: "1.0", PURL: "pkg:gem/demo@1.0?download_url=secret"},
 	}
 	for _, tc := range []struct{ ecosystem, name, version string }{
 		{"deb", "lib", "1.2.3"},
@@ -186,9 +190,13 @@ func TestDepsDevPrivateCopySuppressesCoordinate(t *testing.T) {
 	copies := []Component{
 		{ID: "public", Type: Library, Ecosystem: "pypi", Name: "my-demo", Version: "1.0.0"},
 		{ID: "equivalent", Type: Library, Ecosystem: "pypi", Name: "my-demo", Version: "1.0"},
+		{ID: "go", Type: Library, Ecosystem: "go", Name: "example.org/Lib", Version: "v1.0.0"},
+		{ID: "gem", Type: Library, Ecosystem: "gem", Name: "demo", Version: "2.0"},
 		{ID: "direct", Type: Library, Ecosystem: "pypi", Name: "My_Demo", Version: "1.0.0", Private: true},
+		{ID: "module", Type: Library, Ecosystem: "GOLANG", Name: "example.org/lib", Version: "v1.1.0", Private: true},
+		{ID: "ruby", Type: Library, Ecosystem: "RubyGems", Name: "Demo", Version: "1.0", Private: true},
 	}
-	for _, batch := range [][]Component{copies, copies[:1]} {
+	for _, batch := range [][]Component{copies, copies[:4]} {
 		out, err := p.Lookup(t.Context(), Batch{Components: batch})
 		require.NoError(t, err)
 		require.Len(t, out.Findings, len(batch))
@@ -201,20 +209,72 @@ func TestDepsDevPrivateCopySuppressesCoordinate(t *testing.T) {
 
 func TestDepsDevGoPrivacySettings(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "goenv")
-	require.NoError(t, os.WriteFile(file, []byte("GOPRIVATE=example.org/team\nGONOSUMDB=example.com/*\n"), 0o600))
-	t.Setenv("GOENV", file)
-	t.Setenv("GOPRIVATE", "")
+	policy := "GOPRIVATE=example.org/team\r\nGONOSUMDB=example.com/*\nGONOPROXY=example.net/other\n"
+	require.NoError(t, os.WriteFile(file, []byte(policy), 0o600))
 	t.Setenv("GONOPROXY", "")
 	t.Setenv("GONOSUMDB", "")
-	p := depsFixture(t, func(*http.Request) *http.Response { t.Fatal("sent module covered by go env -w"); return nil })
-	result, err := p.Lookup(t.Context(), Batch{Components: []Component{
-		{ID: "a", Type: Library, Ecosystem: "golang", Name: "example.org/team/demo", Version: "v1.0.0"},
-		{ID: "b", Type: Library, Ecosystem: "golang", Name: "example.com/lib", Version: "v1.0.0"},
-	}})
+	batch := Batch{Components: []Component{
+		{ID: "a", Type: Library, Ecosystem: "go", Name: "example.org/Team/demo", Version: "v1.0.0"},
+		{ID: "b", Type: Library, Ecosystem: "golang", Name: "example.org/team/demo", Version: "v1.0.0"},
+		{ID: "c", Type: Library, Ecosystem: "golang", Name: "example.com/lib", Version: "v1.0.0"},
+		{ID: "d", Type: Library, Ecosystem: "go", Name: "example.net/other", Version: "v1.0.0"},
+	}}
+	for _, tc := range []struct{ file, private, want string }{
+		{file, "", ""}, // A second installation can't expose the policy-covered module.
+		{file, "example.net/other", "example.org/Team/demo,example.org/team/demo"},
+		{"off", "example.net/other", "example.org/Team/demo,example.org/team/demo,example.com/lib"},
+		{t.TempDir(), "", ""}, // Fail closed for non-regular policy files.
+	} {
+		t.Setenv("GOENV", tc.file)
+		t.Setenv("GOPRIVATE", tc.private)
+		var sent []string
+		p := depsFixture(t, func(r *http.Request) *http.Response {
+			require.NotEmpty(t, tc.want, "sent a private Go module")
+			var b struct{ Requests []depsRequest }
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+			for _, req := range b.Requests {
+				sent = append(sent, req.Key.Name)
+			}
+			return providerReply(404, "")
+		})
+		out, err := p.Lookup(t.Context(), batch)
+		require.NoError(t, err)
+		require.Empty(t, out.Errors)
+		require.Len(t, out.Findings, len(batch.Components))
+		require.Equal(t, tc.want, strings.Join(sent, ","))
+	}
+}
+
+func TestDepsDevBatchesAndDuplicateAnswers(t *testing.T) {
+	var components []Component
+	for i := range 501 {
+		name := fmt.Sprintf("lib%d", i)
+		components = append(components, Component{ID: name, Type: Library, Ecosystem: "npm", Name: name, Version: "1.0.0"})
+	}
+	components = append(components, Component{ID: "copy", Type: Library, Ecosystem: "npm", Name: "lib0", Version: "1.0.0"})
+	const first = `{"request":{"versionKey":{"system":"NPM","name":"lib0","version":"1.0.0"}},"version":{"isDeprecated":true,"deprecatedReason":"old"}}`
+	const last = `{"request":{"versionKey":{"system":"NPM","name":"lib500","version":"1.0.0"}},"version":{"isDeprecated":true}}`
+	var sizes []int
+	p := depsFixture(t, func(r *http.Request) *http.Response {
+		var b struct{ Requests []json.RawMessage }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+		sizes = append(sizes, len(b.Requests))
+		switch len(sizes) {
+		case 1:
+			return providerReply(200, `{"responses":[`+first+`,`+last+`],"nextPageToken":"two"}`)
+		case 2:
+			return providerReply(200, `{"responses":[`+first+`],"nextPageToken":"two"}`)
+		default:
+			return providerReply(404, "")
+		}
+	})
+	out, err := p.Lookup(t.Context(), Batch{Components: components})
 	require.NoError(t, err)
-	require.Len(t, result.Findings, 2)
-	t.Setenv("GOPRIVATE", "example.net/other")
-	require.Equal(t, "example.net/other,example.com/*", goPrivacyPatterns())
-	t.Setenv("GOENV", "off")
-	require.Equal(t, "example.net/other", goPrivacyPatterns())
+	require.Equal(t, []int{500, 500, 1}, sizes)
+	require.Len(t, out.Errors, 499)
+	require.Equal(t, "invalid deps.dev pagination", out.Errors[0].Reason)
+	require.Len(t, out.Findings, 3)
+	for i, id := range []string{"lib0", "copy", "lib500"} {
+		require.Equal(t, Finding{ID: id, Source: depsDevName, Scope: Upstream, Status: Unknown}, out.Findings[i])
+	}
 }

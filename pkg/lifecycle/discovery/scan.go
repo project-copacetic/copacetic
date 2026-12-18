@@ -1,7 +1,9 @@
+// Package discovery inventories an image without executing its contents.
 package discovery
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,149 +12,247 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
 	gw "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/tonistiigi/fsutil"
+
 	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 )
 
-// All formats are probed from bytes, never from a command in the input image.
-// Keep the binary cache separate from the per-installation metadata pass.
-type scanner struct {
-	inv          Inventory
-	meta         metadata
-	binaries     map[[sha256.Size]byte][]Component
-	detectors    []BinaryDetector
-	buffer       []byte
-	unidentified []string
+type Component = lifecycle.Component
+
+type BinaryDetector interface {
+	Detect(ctx context.Context, r io.ReaderAt, size int64) ([]Component, error)
 }
 
-func newScanner() *scanner {
-	return &scanner{binaries: make(map[[sha256.Size]byte][]Component), detectors: []BinaryDetector{GoDetector{}, DotnetDetector{}, &interpreterDetector{}}}
+type Inventory struct {
+	Components []Component `json:"components"`
+	Gaps       []string    `json:"gaps"`
 }
 
-func (s *scanner) gap(name string, err error) {
-	if len(s.inv.Gaps) < 100 {
-		s.inv.Gaps = append(s.inv.Gaps, fmt.Sprintf("%s: %v", name, err))
-	} else if len(s.inv.Gaps) == 100 {
-		s.inv.Gaps = append(s.inv.Gaps, "Additional inspection gaps omitted.")
+// Per-walk evidence. Only the binary probes are keyed by content, not path.
+type metadata struct {
+	Inventory
+	retained                    int
+	owned                       map[string]string
+	installedDeb, directPython  map[string]bool
+	debFiles                    map[string][]string
+	frameworks                  map[string]int
+	nodeLaunchers, unidentified []string
+	binaries                    map[[sha256.Size]byte][]Component
+	detectors                   []BinaryDetector
+	buffer, window              []byte
+}
+
+func (m *metadata) gap(name string, err error) {
+	switch {
+	case err == nil:
+		return
+	case len(m.Gaps) < 100:
+		m.Gaps = append(m.Gaps, fmt.Sprintf("%s: %v", name, err))
+	case len(m.Gaps) == 100:
+		m.Gaps = append(m.Gaps, "Additional inspection gaps omitted.")
 	}
 }
 
-func (s *scanner) finish(err error) Inventory {
+// The same immutable walk serves both mounts and gateway references.
+type tree interface {
+	entries(string) ([]fs.DirEntry, error)
+	open(string) (reader, error)
+}
+type reader interface {
+	io.ReaderAt
+	io.Closer
+}
+type (
+	mount   struct{ *os.Root }
+	gateway struct {
+		ctx context.Context
+		ref gw.Reference
+	}
+)
+
+func (m mount) entries(dir string) ([]fs.DirEntry, error) {
+	return fs.ReadDir(m.FS(), path.Clean(dir[1:]))
+}
+func (m mount) open(name string) (reader, error)   { return m.Open(name[1:]) }
+func (g gateway) open(name string) (reader, error) { return gatewayFile{g.ctx, g.ref, name}, nil }
+func (gatewayFile) Close() error                   { return nil }
+
+func ScanRoot(ctx context.Context, dir string) (Inventory, error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		s.gap("/", err)
+		return Inventory{}, err
 	}
-	s.meta.finish(&s.inv)
-	// File lists and installed package records can follow the binaries.
-	// Diagnostic slots go to read and parse errors before unknown programs.
-	slices.Sort(s.unidentified)
-	for _, name := range s.unidentified {
-		if _, owned := s.meta.owned[name]; !owned {
-			s.gap(name, fmt.Errorf("unidentified executable"))
+	defer root.Close()
+	return walk(ctx, mount{root}), nil
+}
+
+func ScanGateway(ctx context.Context, ref gw.Reference) Inventory {
+	return walk(ctx, gateway{ctx, ref})
+}
+
+func (g gateway) entries(dir string) ([]fs.DirEntry, error) {
+	stats, err := g.ref.ReadDir(g.ctx, gw.ReadDirRequest{Path: dir})
+	entries := make([]fs.DirEntry, 0, len(stats))
+	for _, st := range stats {
+		if g.ctx.Err() != nil {
+			break
+		}
+		e := &fsutil.StatInfo{Stat: st}
+		if fs.ValidPath(e.Name()) && e.Name() != "." {
+			entries = append(entries, fs.FileInfoToDirEntry(e))
 		}
 	}
-	s.inv.Components = combineRuntimeManifests(s.inv.Components)
-	return s.inv
+	return entries, err
 }
 
-func (s *scanner) unknownExecutable(name string) {
-	if err := s.meta.reserve(16 + len(name)); err != nil {
-		s.gap(name, err)
-		return
-	}
-	s.unidentified = append(s.unidentified, name)
-}
-
-func (s *scanner) add(name string, components []Component) {
-	for _, c := range components {
-		c.Paths = []string{name}
-		if c.Name == pythonRuntime && c.Type == lifecycle.Runtime && c.Version == "" {
-			match := pythonInterpreter.FindStringSubmatch(path.Base(name))
-			if match == nil {
-				s.gap(name, fmt.Errorf("missing Python interpreter version"))
-				continue
+func walk(ctx context.Context, im tree) Inventory {
+	var m metadata
+	dirs := []string{"/"}
+	for len(dirs) > 0 && ctx.Err() == nil {
+		dir := dirs[len(dirs)-1]
+		dirs = dirs[:len(dirs)-1]
+		entries, err := im.entries(dir)
+		m.gap(dir, err)
+		for _, e := range entries {
+			if ctx.Err() != nil {
+				break
 			}
-			c.Version = match[1]
-		}
-		if c.Name == nodeRuntime && c.Type == lifecycle.Runtime && c.Version == "" {
-			if err := s.meta.reserve(64 + len(name)); err != nil {
-				s.gap(name, err)
-				return
+			name := path.Join(dir, e.Name())
+			switch {
+			case e.IsDir():
+				dirs = append(dirs, name)
+			case e.Type().IsRegular(): // Never follow symlinks or open devices.
+				m.gap(name, m.scan(ctx, im, name, e))
 			}
-			s.meta.nodeLaunchers = append(s.meta.nodeLaunchers, name)
-			continue
-		}
-		if err := s.meta.add(&c); err != nil {
-			s.gap(name, err)
-			return
 		}
 	}
+	m.gap("/", ctx.Err())
+	return m.result()
 }
 
-func (s *scanner) inspect(ctx context.Context, name string, mode fs.FileMode, size int64, r io.ReaderAt) {
-	if size <= 0 {
-		return
+func (m *metadata) scan(ctx context.Context, im tree, name string, e fs.DirEntry) error {
+	st, err := e.Info()
+	if err != nil || st.Size() <= 0 {
+		return err
 	}
-	header := make([]byte, min(64, size))
-	if _, err := r.ReadAt(header, 0); err != nil {
-		s.gap(name, err)
-		return
+	r, err := im.open(name)
+	if err != nil {
+		return err
 	}
-	if err := s.meta.inspect(ctx, name, r, size); err != nil {
-		s.gap(name, err)
-	}
-	candidate, executable := binaryHeader(header)
-	if !candidate && (strings.HasSuffix(name, dotnetDeps) || strings.HasSuffix(name, dotnetConfig)) {
-		if size > maxDotnetManifest {
-			s.gap(name, fmt.Errorf("manifest exceeds 32 MiB"))
-			return
+	defer r.Close()
+	return m.file(ctx, name, st.Mode(), io.NewSectionReader(r, 0, st.Size()))
+}
+
+// The enclosing SectionReader bounds offsets and lengths to the stat size.
+type gatewayFile struct {
+	ctx  context.Context
+	ref  gw.Reference
+	name string
+}
+
+func (f gatewayFile) ReadAt(b []byte, off int64) (int, error) {
+	n := 0
+	for chunk := range slices.Chunk(b, 1<<20) {
+		if err := f.ctx.Err(); err != nil {
+			return n, err
 		}
-		data := make([]byte, size)
-		if _, err := r.ReadAt(data, 0); err != nil {
-			s.gap(name, err)
-			return
+		if off < 0 || int64(int(off)) != off {
+			return n, fs.ErrInvalid
 		}
-		components, err := dotnetManifest(name, data)
+		part, err := f.ref.ReadFile(f.ctx, gw.ReadRequest{Filename: f.name, Range: &gw.FileRange{Offset: int(off), Length: len(chunk)}})
 		if err != nil {
-			s.gap(name, err)
+			return n, err
 		}
-		s.add(name, components)
-	}
-	if !candidate {
-		if mode.Perm()&0o111 != 0 && !bytes.HasPrefix(header, []byte("#!")) && bytes.IndexByte(header, 0) >= 0 {
-			s.unknownExecutable(name)
+		if len(part) != len(chunk) {
+			return n, io.ErrUnexpectedEOF
 		}
-		return
+		n += copy(chunk, part)
+		off += int64(len(part))
 	}
-	// A shared object can carry Go build information, but isn't a .NET
-	// apphost or an interpreter. Don't transfer the whole object to find out.
-	var components []Component
-	var err error
-	if executable {
-		components, err = s.detect(ctx, r, size)
-	} else {
-		components, err = (GoDetector{}).Detect(ctx, r, size)
-	}
-	if err != nil {
-		s.gap(name, err)
-	} else if len(components) == 0 && executable {
-		s.unknownExecutable(name)
-	}
-	s.add(name, components)
+	return n, nil
 }
 
-// A shared library can have execute permissions too. An ELF executable or PIE
-// normally has an entry point; do not report every .so as an unknown program.
-func binaryHeader(h []byte) (candidate, executable bool) {
+func metadataBytes(ctx context.Context, r *io.SectionReader, limit int64) ([]byte, error) {
+	if r.Size() < 0 || r.Size() > limit {
+		return nil, errMetadataLimit
+	}
+	data := make([]byte, r.Size())
+	for chunk := range slices.Chunk(data, 1<<20) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(r, chunk); err != nil {
+			return nil, err
+		}
+	}
+	return data, ctx.Err()
+}
+
+// A file can supply both path evidence (e.g. an installed framework DLL) and binary evidence.
+func (m *metadata) file(ctx context.Context, name string, mode fs.FileMode, r *io.SectionReader) error {
+	h := make([]byte, min(64, r.Size()))
+	if _, err := r.ReadAt(h, 0); err != nil {
+		return err
+	}
+	m.gap(name, m.inspect(ctx, name, r, r.Size()))
+	var found []Component
+	var err error
+	switch kind := binaryHeader(h); kind {
+	case elfProgram, otherProgram:
+		found, err = m.detect(ctx, r, kind)
+		if err == nil && len(found) == 0 {
+			return m.keepPath(&m.unidentified, name, 16)
+		}
+	case sharedObject:
+		found, err = (GoDetector{}).Detect(ctx, r, r.Size())
+	case ordinaryFile:
+		if !strings.HasSuffix(name, dotnetDeps) && !strings.HasSuffix(name, dotnetConfig) {
+			if mode&0o111 != 0 && !bytes.HasPrefix(h, []byte("#!")) && bytes.IndexByte(h, 0) >= 0 {
+				return m.keepPath(&m.unidentified, name, 16)
+			}
+			return nil
+		}
+		data, readErr := metadataBytes(ctx, r, maxDotnetManifest)
+		if readErr != nil {
+			return readErr
+		}
+		found, err = dotnetManifest(name, data)
+	}
+	m.gap(name, err)
+	for _, c := range found {
+		c.Paths = []string{name}
+		if err := m.add(&c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type binaryKind uint8
+
+const (
+	ordinaryFile binaryKind = iota
+	sharedObject
+	elfProgram
+	otherProgram
+)
+
+// A shared library can have execute permission. Look for ET_EXEC or a PIE entry point.
+func binaryHeader(h []byte) binaryKind {
 	if len(h) < 4 {
-		return false, false
+		return ordinaryFile
 	}
 	switch binary.BigEndian.Uint32(h) {
-	case 0x7f454c46:
+	case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe: // Mach-O
+		return otherProgram
+	case 0x7f454c46: // ELF
 		if len(h) < 32 {
-			return true, true
+			return otherProgram
 		}
 		var order binary.ByteOrder = binary.LittleEndian
 		if h[5] == 2 {
@@ -162,164 +262,125 @@ func binaryHeader(h []byte) (candidate, executable bool) {
 		if h[4] == 1 {
 			entry = uint64(order.Uint32(h[24:]))
 		}
-		return true, order.Uint16(h[16:]) == 2 || entry != 0
-	case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe:
-		return true, true
-	default:
-		return string(h[:2]) == "MZ", true
+		if order.Uint16(h[16:]) == 2 || entry != 0 {
+			return elfProgram
+		}
+		return sharedObject
 	}
+	if string(h[:2]) == "MZ" {
+		return otherProgram
+	}
+	return ordinaryFile
 }
 
-func (s *scanner) detect(ctx context.Context, r io.ReaderAt, size int64) ([]Component, error) {
-	// For small binaries, read once and deduplicate by verified contents.
-	// Large files go directly to bounded format probes; hashing them first
-	// would transfer the entire file, even for a tiny embedded manifest.
-	const maxCachedBinary = 8 << 20
-	if size > maxCachedBinary {
-		return s.probe(ctx, r, size)
+func (m *metadata) detect(ctx context.Context, r *io.SectionReader, kind binaryKind) ([]Component, error) {
+	if m.detectors == nil {
+		m.detectors = []BinaryDetector{GoDetector{}, DotnetDetector{}}
 	}
-	if int64(cap(s.buffer)) < size {
-		s.buffer = make([]byte, size)
+	// Large files go straight to bounded probes, without a full digest read.
+	if r.Size() > 8<<20 {
+		return m.probe(ctx, r, r.Size(), kind)
 	}
-	data := s.buffer[:size]
+	m.buffer = slices.Grow(m.buffer, int(r.Size()))
+	data := m.buffer[:r.Size()]
 	if _, err := r.ReadAt(data, 0); err != nil {
 		return nil, err
 	}
 	key := sha256.Sum256(data)
-	if cached, ok := s.binaries[key]; ok {
+	if cached, ok := m.binaries[key]; ok {
 		return cached, nil
 	}
-	if len(s.binaries) >= 100_000 || len(s.meta.components) >= 100_000 {
+	if max(len(m.binaries), len(m.Components)) >= maxComponents || m.reserve(64) != nil {
 		return nil, errMetadataLimit
 	}
-	if err := s.meta.reserve(64); err != nil {
-		return nil, err
-	}
-	components, err := s.probe(ctx, bytes.NewReader(data), size)
+	found, err := m.probe(ctx, bytes.NewReader(data), r.Size(), kind)
 	if err != nil {
-		return components, err
+		return found, err
 	}
-	// Charge the cache independently of the installations: even if adding
-	// a path fails, this slice lives for the whole walk.
-	for i := range components {
-		if err := s.meta.reserve(componentCost(&components[i])); err != nil {
+	// Charge the cache independently of each installation.
+	for i := range found {
+		if err := m.reserve(componentCost(&found[i])); err != nil {
 			return nil, err
 		}
 	}
-	s.binaries[key] = components
-	return components, nil
+	m.binaries[key] = found
+	return found, nil
 }
 
-func (s *scanner) probe(ctx context.Context, r io.ReaderAt, size int64) ([]Component, error) {
-	for _, detector := range s.detectors {
-		components, err := detector.Detect(ctx, r, size)
-		if err != nil || len(components) > 0 {
-			return components, err
+func (m *metadata) probe(ctx context.Context, r io.ReaderAt, size int64, kind binaryKind) ([]Component, error) {
+	for _, d := range m.detectors {
+		if found, err := d.Detect(ctx, r, size); err != nil || len(found) > 0 {
+			return found, err
 		}
 	}
-	return nil, nil
+	if kind != elfProgram {
+		return nil, nil
+	}
+	if size > maxRuntimeBinary {
+		return nil, errMetadataLimit
+	}
+	// Carry the suffix locally: don't reread remote bytes or mistake a window boundary for EOF.
+	const window, overlap = 1 << 20, 256
+	m.window = slices.Grow(m.window, window+overlap+1)
+	var h interpreterHints
+	for off := int64(0); ctx.Err() == nil; off += window {
+		carry := min(off, overlap)
+		b := m.window[:carry+min(window, size-off)]
+		if _, err := r.ReadAt(b[carry:], off); err != nil {
+			return nil, err
+		}
+		if off+window >= size {
+			h.observe(append(b, 0))
+			break
+		}
+		if h.observe(b) {
+			break
+		}
+		copy(m.window[:overlap], b[len(b)-overlap:])
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c := Component{Type: lifecycle.Runtime}
+	switch {
+	case h.pythonMain:
+		c.Name, c.Version, c.Evidence = pythonRuntime, h.python, "CPython entry point and interpreter series"
+	case h.nodeMain && (h.node != "" || h.libnode):
+		c.Name, c.Version, c.Evidence = nodeRuntime, h.node, "Node.js ELF symbols and release"
+	default:
+		return nil, nil
+	}
+	return []Component{c}, nil
 }
 
-// ScanRoot is the worker-side entry point. WalkDir does not follow symlinks;
-// os.Root additionally confines all file opens to the read-only mount.
-func ScanRoot(ctx context.Context, dir string) (Inventory, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return Inventory{}, err
-	}
-	defer root.Close()
-	s := newScanner()
-	err = fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		name := path.Join("/", rel)
-		if err != nil {
-			s.gap(name, err)
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			s.gap(name, err)
-			return nil
-		}
-		f, err := root.Open(rel)
-		if err != nil {
-			s.gap(name, err)
-			return nil
-		}
-		defer f.Close()
-		s.inspect(ctx, name, info.Mode(), info.Size(), f)
-		return nil
-	})
-	return s.finish(err), nil
+const nodeVersion = `(\d{1,4}\.\d{1,4}\.\d{1,4})`
+
+var (
+	pythonEntry  = regexp.MustCompile(`Py_(?:Bytes)?Main\x00`)
+	pythonSeries = regexp.MustCompile(`(?:python|Python )([23]\.\d{1,3})(?:[dmut]*\.so|[dmut]*\x00|/|\.\d+)`)
+	nodeRelease  = regexp.MustCompile(`https://nodejs\.org/download/release/v` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w+`)
+	nodeBanner   = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
+	nodeSONAME   = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
+)
+
+type interpreterHints struct {
+	python, node                  string
+	pythonMain, nodeMain, libnode bool
 }
 
-// ScanGateway is the shell-free fallback for workers unable to run Copa.
-func ScanGateway(ctx context.Context, ref gw.Reference) Inventory {
-	s := newScanner()
-	dirs := []string{"/"}
-	for len(dirs) > 0 && ctx.Err() == nil {
-		dir := dirs[len(dirs)-1]
-		dirs = dirs[:len(dirs)-1]
-		entries, err := ref.ReadDir(ctx, gw.ReadDirRequest{Path: dir})
-		if err != nil {
-			s.gap(dir, err)
-			continue
-		}
-		for _, entry := range entries {
-			if ctx.Err() != nil {
-				break
-			}
-			base := path.Base(entry.Path)
-			if base == "." || base == ".." || base == "/" {
-				continue
-			}
-			name := path.Join(dir, base)
-			mode := fs.FileMode(entry.Mode)
-			switch {
-			case mode.IsDir():
-				dirs = append(dirs, name)
-			case mode.IsRegular():
-				s.inspect(ctx, name, mode, entry.Size, &gatewayFile{ctx: ctx, ref: ref, name: name, size: entry.Size})
-			}
+func (h *interpreterHints) observe(b []byte) bool {
+	h.pythonMain = h.pythonMain || pythonEntry.Match(b)
+	h.nodeMain = h.nodeMain || bytes.Contains(b, []byte("_ZN4node5StartEi")) || bytes.Contains(b, []byte("node_module_register\x00"))
+	h.libnode = h.libnode || nodeSONAME.Match(b)
+	if bytes.Contains(b, []byte(pythonRuntime)) || bytes.Contains(b, []byte("Python ")) {
+		if match := pythonSeries.FindSubmatch(b); match != nil {
+			h.python = cmp.Or(h.python, string(match[1]))
 		}
 	}
-	return s.finish(ctx.Err())
-}
-
-type gatewayFile struct {
-	ctx  context.Context
-	ref  gw.Reference
-	name string
-	size int64
-}
-
-func (f *gatewayFile) ReadAt(b []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, fs.ErrInvalid
+	if match := nodeRelease.FindSubmatch(b); match != nil && bytes.Equal(match[1], match[2]) {
+		h.node = string(match[1])
+	} else if match := nodeBanner.FindSubmatch(b); match != nil {
+		h.node = cmp.Or(h.node, string(match[1]))
 	}
-	n := 0
-	for n < len(b) {
-		if err := f.ctx.Err(); err != nil {
-			return n, err
-		}
-		if off >= f.size || int64(int(off)) != off {
-			return n, io.EOF
-		}
-		length := min(int64(len(b)-n), f.size-off, 1<<20)
-		part, err := f.ref.ReadFile(f.ctx, gw.ReadRequest{Filename: f.name, Range: &gw.FileRange{Offset: int(off), Length: int(length)}})
-		if err != nil {
-			return n, err
-		}
-		if int64(len(part)) != length {
-			return n, io.ErrUnexpectedEOF
-		}
-		n += copy(b[n:], part)
-		off += length
-	}
-	return n, nil
+	return h.pythonMain && h.python != "" || h.nodeMain && h.node != ""
 }

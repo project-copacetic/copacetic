@@ -2,324 +2,157 @@ package utils
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
-func newEOLAPIMockServer(handler http.HandlerFunc) *httptest.Server {
-	return httptest.NewServer(handler)
+func useEOLServer(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	base := GetEOLAPIBaseURL()
+	t.Cleanup(func() { SetEOLAPIBaseURL(base) })
+	SetEOLAPIBaseURL(server.URL + "/products/")
 }
 
 func TestCheckEOSL(t *testing.T) {
-	originalBaseURL := apiBaseURL
-	originalHTTPClient := httpClient
-	originalRetryTimeout := retryTimeout
-	defer func() {
-		apiBaseURL = originalBaseURL
-		httpClient = originalHTTPClient
-		retryTimeout = originalRetryTimeout
-	}()
-
-	tests := []struct {
-		name              string
-		osType            string
-		osVersion         string
-		mockAPIResponse   interface{}
-		mockAPIStatusCode int
-		wantIsEOL         bool
-		wantEOLDate       string
-		expectError       bool
+	for _, tt := range []struct {
+		name    string
+		status  int
+		product EOLProductInfo
+		eol     bool
+		date    string
 	}{
-		{
-			name:      "EOL (Debian Stretch)",
-			osType:    OSTypeDebian,
-			osVersion: "stretch",
-			mockAPIResponse: EOLAPIResponse{
-				Result: EOLProductInfo{IsEOL: true, EOLDate: "2022-06-30", IsMaintained: false},
-			},
-			mockAPIStatusCode: http.StatusOK,
-			wantIsEOL:         true,
-			wantEOLDate:       "2022-06-30",
-			expectError:       false,
-		},
-		{
-			name:      "Non-EOL (Debian Bullseye)",
-			osType:    OSTypeDebian,
-			osVersion: "11",
-			mockAPIResponse: EOLAPIResponse{
-				Result: EOLProductInfo{IsEOL: false, EOLDate: "2026-07-01", IsMaintained: true},
-			},
-			mockAPIStatusCode: http.StatusOK,
-			wantIsEOL:         false,
-			wantEOLDate:       "2026-07-01",
-			expectError:       false,
-		},
-		{
-			name:              "OS Not Found in API",
-			osType:            OSTypeCBLMariner,
-			osVersion:         "5.0",
-			mockAPIResponse:   nil,
-			mockAPIStatusCode: http.StatusNotFound,
-			wantIsEOL:         false,
-			wantEOLDate:       "Not in EOL DB",
-			expectError:       false,
-		},
-		{
-			name:              "API Rate Limited - No Retry (Short Timeout)",
-			osType:            OSTypeUbuntu,
-			osVersion:         "22.04",
-			mockAPIResponse:   nil,
-			mockAPIStatusCode: http.StatusTooManyRequests,
-			wantIsEOL:         false,
-			wantEOLDate:       "API Rate Limited",
-			expectError:       true,
-		},
-	}
-
-	for _, tt := range tests {
+		{"EOL", 200, EOLProductInfo{IsEOL: true, EOLDate: "2022-06-30"}, true, "2022-06-30"},
+		{"maintained", 200, EOLProductInfo{IsMaintained: true, EOLDate: "2026-07-01"}, false, "2026-07-01"},
+		{"unmaintained", 200, EOLProductInfo{}, true, "Unknown"},
+		{"EOL despite maintenance", 200, EOLProductInfo{IsEOL: true, IsMaintained: true, EOLDate: "NULL"}, true, "Unknown"},
+		{"no alias fallback", 404, EOLProductInfo{}, false, "Not in EOL DB"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			server := newEOLAPIMockServer(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tt.mockAPIStatusCode)
-				if tt.mockAPIStatusCode == http.StatusOK && tt.mockAPIResponse != nil {
-					if eolResp, ok := tt.mockAPIResponse.(EOLAPIResponse); ok {
-						err := json.NewEncoder(w).Encode(eolResp)
-						if err != nil {
-							_ = err
-						}
-					}
+			useEOLServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/products/alpine/releases/3.18" || r.UserAgent() != "copacetic" {
+					t.Errorf("unexpected request: %s (%s)", r.URL, r.UserAgent())
 				}
+				w.WriteHeader(tt.status)
+				_ = json.NewEncoder(w).Encode(EOLAPIResponse{Result: tt.product})
 			})
-			defer server.Close()
+			eol, date, err := CheckEOSL(OSTypeAlpine, "3.18.4")
+			require.NoError(t, err)
+			require.Equal(t, tt.eol, eol)
+			require.Equal(t, tt.date, date)
+		})
+	}
+}
 
-			apiBaseURL = strings.TrimSuffix(server.URL, "/")
-			httpClient = server.Client()
+func TestCheckEOSLInvalidInput(t *testing.T) {
+	useEOLServer(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected request to %s", r.URL) })
+	for _, tt := range [][2]string{{"", "1"}, {"debian", ""}} {
+		_, _, err := CheckEOSL(tt[0], tt[1])
+		require.Error(t, err)
+	}
+	for _, tt := range [][2]string{{"debian", " 1"}, {"ubuntu", "LTS"}, {"../debian", "12"}, {"custom", "%2Fsecret"}, {"custom", "1?secret"}, {"alpine", "3.18./secret"}} {
+		eol, date, err := CheckEOSL(tt[0], tt[1])
+		require.NoError(t, err)
+		require.False(t, eol)
+		require.Equal(t, "Normalization Failed", date)
+	}
+}
 
-			// Set a short retry timeout for rate limit tests
-			if strings.Contains(tt.name, "Rate Limited") {
-				retryTimeout = 50 * time.Millisecond
-			}
-
-			gotIsEOL, gotEOLDate, err := CheckEOSL(tt.osType, tt.osVersion)
-
-			if tt.expectError {
-				if err == nil {
-					t.Errorf("CheckEOSL() with osType=%s, osVersion=%s: error = nil, want an error", tt.osType, tt.osVersion)
+func TestCheckEOSLMirrorErrors(t *testing.T) {
+	for _, code := range []int{200, 302, 500} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			useEOLServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/products/debian/releases/12" {
+					t.Errorf("escaped mirror path: %s", r.URL)
 				}
-			} else if err != nil {
-				t.Errorf("CheckEOSL() with osType=%s, osVersion=%s: unexpected error = %v", tt.osType, tt.osVersion, err)
-			}
-
-			if gotIsEOL != tt.wantIsEOL {
-				t.Errorf("CheckEOSL() with osType=%s, osVersion=%s: gotIsEOL = %v, want %v", tt.osType, tt.osVersion, gotIsEOL, tt.wantIsEOL)
-			}
-			if gotEOLDate != tt.wantEOLDate {
-				t.Errorf("CheckEOSL() with osType=%s, osVersion=%s: gotEOLDate = '%s', want '%s'", tt.osType, tt.osVersion, gotEOLDate, tt.wantEOLDate)
-			}
+				w.Header().Set("Location", "/secret")
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, "secret")
+			})
+			_, _, err := CheckEOSL("debian", "12")
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "secret")
+			require.NotContains(t, err.Error(), GetEOLAPIBaseURL())
 		})
 	}
 }
 
-func TestNormalizeOSIdentifierForAPI(t *testing.T) {
-	tests := []struct {
-		osType             string
-		osVersion          string
-		expectedAPIProduct string
-		expectedAPIVersion string
-	}{
-		{"debian", "stretch", "debian", "9"},
-		{"ubuntu", "20.04 LTS", "ubuntu", "20.04"},
-		{"alpine", "3.18.1", "alpine", "3.18"},
-		{"cbl-mariner", "2.0", "cbl-mariner", "2"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.osType+"_"+tt.osVersion, func(t *testing.T) {
-			gotProduct, gotVersion := normalizeOSIdentifier(tt.osType, tt.osVersion)
-			if gotProduct != tt.expectedAPIProduct {
-				t.Errorf("normalizeOSIdentifierForAPI() product: got %v, want %v", gotProduct, tt.expectedAPIProduct)
-			}
-			if gotVersion != tt.expectedAPIVersion {
-				t.Errorf("normalizeOSIdentifierForAPI() version: got %v, want %v", gotVersion, tt.expectedAPIVersion)
-			}
-		})
-	}
-}
+type eolTransport func(*http.Request) (*http.Response, error)
+
+func (fn eolTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
 func TestRetryOn429(t *testing.T) {
-	originalBaseURL := apiBaseURL
-	originalHTTPClient := httpClient
-	originalRetryTimeout := retryTimeout
-	defer func() {
-		apiBaseURL = originalBaseURL
-		httpClient = originalHTTPClient
-		retryTimeout = originalRetryTimeout
-	}()
-
-	// Set a longer retry timeout for this test
-	retryTimeout = 3 * time.Second
-
-	var requestCount int64
-	server := newEOLAPIMockServer(func(w http.ResponseWriter, _ *http.Request) {
-		count := atomic.AddInt64(&requestCount, 1)
-		if count <= 2 {
-			// First two requests return 429
-			w.WriteHeader(http.StatusTooManyRequests)
-		} else {
-			// Third request succeeds
-			w.WriteHeader(http.StatusOK)
-			response := EOLAPIResponse{
-				Result: EOLProductInfo{IsEOL: false, EOLDate: "2026-07-01", IsMaintained: true},
+	synctest.Test(t, func(t *testing.T) {
+		old := http.DefaultTransport
+		defer func() { http.DefaultTransport = old }()
+		var calls int
+		http.DefaultTransport = eolTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			code := http.StatusTooManyRequests
+			if calls == 3 {
+				code = http.StatusOK
 			}
-			_ = json.NewEncoder(w).Encode(response)
-		}
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(`{"result":{"isEol":false,"isMaintained":true,"eolFrom":"2026-07-01"}}`))}, nil
+		})
+		start := time.Now()
+		eol, date, err := CheckEOSL("debian", "11")
+		require.NoError(t, err)
+		require.False(t, eol)
+		require.Equal(t, "2026-07-01", date)
+		require.Equal(t, 3, calls)
+		require.Equal(t, 3*time.Second, time.Since(start))
+
+		start = time.Now()
+		eol, date, err = CheckEOSL("ubuntu", "22.04")
+		require.ErrorContains(t, err, "retry timeout exceeded")
+		require.False(t, eol)
+		require.Equal(t, "API Rate Limited", date)
+		require.Equal(t, 15*time.Second, time.Since(start))
+		require.Equal(t, 8, calls)
 	})
-	defer server.Close()
-
-	apiBaseURL = strings.TrimSuffix(server.URL, "/")
-	httpClient = server.Client()
-
-	start := time.Now()
-	isEOL, eolDate, err := CheckEOSL("debian", "11")
-	elapsed := time.Since(start)
-
-	if err != nil {
-		t.Errorf("CheckEOSL() with retry: unexpected error = %v", err)
-	}
-	if isEOL != false {
-		t.Errorf("CheckEOSL() with retry: gotIsEOL = %v, want false", isEOL)
-	}
-	if eolDate != "2026-07-01" {
-		t.Errorf("CheckEOSL() with retry: gotEOLDate = '%s', want '2026-07-01'", eolDate)
-	}
-	if atomic.LoadInt64(&requestCount) != 3 {
-		t.Errorf("Expected 3 requests, got %d", atomic.LoadInt64(&requestCount))
-	}
-	// Should have taken at least 1s + 2s = 3s for the backoff
-	if elapsed < 3*time.Second {
-		t.Errorf("Expected at least 3s for retry backoff, got %v", elapsed)
-	}
-}
-
-func TestRetryTimeoutExceeded(t *testing.T) {
-	originalBaseURL := apiBaseURL
-	originalHTTPClient := httpClient
-	originalRetryTimeout := retryTimeout
-	defer func() {
-		apiBaseURL = originalBaseURL
-		httpClient = originalHTTPClient
-		retryTimeout = originalRetryTimeout
-	}()
-
-	// Set a very short retry timeout
-	retryTimeout = 100 * time.Millisecond
-
-	var requestCount int64
-	server := newEOLAPIMockServer(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt64(&requestCount, 1)
-		// Always return 429
-		w.WriteHeader(http.StatusTooManyRequests)
-	})
-	defer server.Close()
-
-	apiBaseURL = strings.TrimSuffix(server.URL, "/")
-	httpClient = server.Client()
-
-	start := time.Now()
-	isEOL, eolDate, err := CheckEOSL("debian", "11")
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Error("CheckEOSL() with timeout: expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "retry timeout exceeded") {
-		t.Errorf("CheckEOSL() with timeout: expected 'retry timeout exceeded' error, got %v", err)
-	}
-	if isEOL != false {
-		t.Errorf("CheckEOSL() with timeout: gotIsEOL = %v, want false", isEOL)
-	}
-	if eolDate != "API Rate Limited" {
-		t.Errorf("CheckEOSL() with timeout: gotEOLDate = '%s', want 'API Rate Limited'", eolDate)
-	}
-	// Should have completed within retry timeout + some buffer
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("Expected completion within 500ms, got %v", elapsed)
-	}
-	// Should have made at least one request
-	if atomic.LoadInt64(&requestCount) < 1 {
-		t.Errorf("Expected at least 1 request, got %d", atomic.LoadInt64(&requestCount))
-	}
 }
 
 func TestSetEOLAPIBaseURL(t *testing.T) {
-	originalBaseURL := apiBaseURL
-	defer func() {
-		apiBaseURL = originalBaseURL
-	}()
-
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "Normal URL",
-			input:    "https://example.com/api/v1/products",
-			expected: "https://example.com/api/v1/products",
-		},
-		{
-			name:     "URL with trailing slash",
-			input:    "https://example.com/api/v1/products/",
-			expected: "https://example.com/api/v1/products",
-		},
-		{
-			name:     "Empty URL",
-			input:    "",
-			expected: originalBaseURL, // Should not change
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Reset to original before each test
-			apiBaseURL = originalBaseURL
-			SetEOLAPIBaseURL(tt.input)
-			got := GetEOLAPIBaseURL()
-			if got != tt.expected {
-				t.Errorf("SetEOLAPIBaseURL(%s): got %s, want %s", tt.input, got, tt.expected)
-			}
-		})
+	original := GetEOLAPIBaseURL()
+	t.Cleanup(func() { SetEOLAPIBaseURL(original) })
+	require.Equal(t, "https://endoflife.date/api/v1/products", original)
+	const mirror = "https://example.com/api/v1/products"
+	for _, base := range []string{mirror, mirror + "/", ""} {
+		SetEOLAPIBaseURL(base)
+		require.Equal(t, mirror, GetEOLAPIBaseURL())
 	}
 }
 
-func TestIsNumericPrefix(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected bool
-	}{
-		{"Empty string", "", false},
-		{"Numeric prefix", "1.0", true},
-		{"Numeric single digit", "9", true},
-		{"Non-numeric prefix", "stretch", false},
-		{"Non-numeric prefix with number", "ubuntu20.04", false},
-		{"Leading zero", "0.1", true},
-		{"Leading space", " 1", false},
+func TestCheckEOSLNoPublicFallback(t *testing.T) {
+	original := GetEOLAPIBaseURL()
+	t.Cleanup(func() { SetEOLAPIBaseURL(original) })
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	calls := 0
+	http.DefaultTransport = eolTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, "https://mirror.example/products/debian/releases/12", r.URL.String())
+		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {original + "/debian/releases/12"}}, Body: http.NoBody}, nil
+	})
+	for _, base := range []string{"/", "https://mirror.example/products//", "https://mirror.example/products/"} {
+		SetEOLAPIBaseURL(base)
+		_, _, err := CheckEOSL("debian", "12")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "mirror.example")
+		require.NotContains(t, err.Error(), original)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isNumericPrefix(tt.input)
-			if result != tt.expected {
-				t.Errorf("isNumericPrefix(%q) = %v, want %v", tt.input, result, tt.expected)
-			}
-		})
-	}
+	require.Equal(t, 1, calls)
 }
 
-func TestNormalizeOSIdentifierComprehensive(t *testing.T) {
+func TestCheckEOSLRoutes(t *testing.T) {
 	tests := []struct {
 		name               string
 		osType             string
@@ -352,6 +185,8 @@ func TestNormalizeOSIdentifierComprehensive(t *testing.T) {
 		// Debian numeric version tests
 		{"Debian numeric version", "debian", "11.5", "debian", "11"},
 		{"Debian numeric single", "debian", "10", "debian", "10"},
+		{"Debian leading zero", "debian", "0.1", "debian", "0"},
+		{"Debian nonnumeric prefix", "debian", "ubuntu20.04", "debian", "ubuntu20.04"},
 
 		// Ubuntu tests
 		{"Ubuntu LTS uppercase", "ubuntu", "20.04 LTS", "ubuntu", "20.04"},
@@ -367,6 +202,8 @@ func TestNormalizeOSIdentifierComprehensive(t *testing.T) {
 
 		// CentOS/RHEL/Rocky/Alma tests
 		{"CentOS with decimal", "centos", "8.4", "centos", "8"},
+		{"CentOS with suffix", "centos", "8.4-stream", "centos", "8"},
+		{"Mariner with suffix", "mariner", "2.0-preview", "cbl-mariner", "2"},
 		{"RHEL single digit", "rhel", "9", "rhel", "9"},
 		{"Rocky Linux", "rocky", "8.5", "rocky", "8"},
 		{"Alma Linux", "alma", "9.1", "alma", "9"},
@@ -394,15 +231,15 @@ func TestNormalizeOSIdentifierComprehensive(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotProduct, gotVersion := normalizeOSIdentifier(tt.osType, tt.osVersion)
-			if gotProduct != tt.expectedAPIProduct {
-				t.Errorf("normalizeOSIdentifier(%q, %q) product: got %v, want %v",
-					tt.osType, tt.osVersion, gotProduct, tt.expectedAPIProduct)
-			}
-			if gotVersion != tt.expectedAPIVersion {
-				t.Errorf("normalizeOSIdentifier(%q, %q) version: got %v, want %v",
-					tt.osType, tt.osVersion, gotVersion, tt.expectedAPIVersion)
-			}
+			useEOLServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if want := "/products/" + tt.expectedAPIProduct + "/releases/" + tt.expectedAPIVersion; r.URL.Path != want {
+					t.Errorf("got %s, want %s", r.URL.Path, want)
+				}
+				w.WriteHeader(http.StatusNotFound)
+			})
+			_, date, err := CheckEOSL(tt.osType, tt.osVersion)
+			require.NoError(t, err)
+			require.Equal(t, "Not in EOL DB", date)
 		})
 	}
 }

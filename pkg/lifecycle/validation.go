@@ -1,121 +1,101 @@
 package lifecycle
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
 
-func unknownAnswer(reason string) *LookupResult {
-	return &LookupResult{
-		Findings: []Finding{{Status: Unknown, Scope: Upstream, Reason: reason}},
-		Errors:   []ComponentError{{Reason: reason}},
+// The wire protocol separates findings and errors. Internally a scope has
+// exactly one verdict, never both. A rejection cannot be undone by a later row.
+//
+//sumtype:decl
+type verdict interface{ verdict() }
+type rejected string
+
+func (Finding) verdict()  {}
+func (rejected) verdict() {}
+
+type answer map[Scope]verdict
+
+var (
+	scopes   = []Scope{Upstream, DistributionScope, Vendor}
+	statuses = []Status{Supported, EOL, Deprecated, Unknown}
+)
+
+func (a answer) add(f *Finding) {
+	f.ID, f.Source = "", ""
+	var dateErr error
+	if f.EOLDate != "" {
+		_, dateErr = time.Parse(time.DateOnly, f.EOLDate)
+	}
+	switch {
+	case !slices.Contains(scopes, f.Scope):
+		a[""] = rejected("invalid lifecycle scope")
+	case !slices.Contains(statuses, f.Status):
+		a[f.Scope] = rejected("invalid lifecycle status")
+	case dateErr != nil:
+		a[f.Scope] = rejected("invalid lifecycle EOL date")
+	case a[f.Scope] != nil && a[f.Scope] != *f:
+		a[f.Scope] = rejected("contradictory lifecycle findings")
+	default:
+		a[f.Scope] = *f
 	}
 }
 
-// validateAnswers returns an answer for each requested ID. Source and local IDs
-// are assigned when expanding the answers back to the original installations.
-func validateAnswers(source string, requested []Component, raw LookupResult, batchErr error) map[string]*LookupResult {
+func validateAnswers(source string, requested []Component, raw LookupResult, batchErr error) map[string]answer {
+	missing := "missing lifecycle provider answer"
+	if batchErr != nil {
+		missing = batchErr.Error()
+	}
 	if raw.APIVersion != "" && raw.APIVersion != APIVersion {
-		batchErr = fmt.Errorf("unsupported lifecycle apiVersion %q", raw.APIVersion)
+		missing = fmt.Sprintf("unsupported lifecycle apiVersion %q", raw.APIVersion)
 		raw = LookupResult{}
 	}
-	byID := make(map[string][]Finding, len(requested))
+	answers := make(map[string]answer, len(requested))
 	for _, c := range requested {
-		byID[c.ID] = nil
+		answers[c.ID] = answer{}
 	}
 	ignored := 0
-	var ignoredID string
 	for _, f := range raw.Findings {
-		if _, ok := byID[f.ID]; !ok || f.ID == "" {
-			ignoredID = f.ID
+		if a := answers[f.ID]; a != nil && f.ID != "" {
+			a.add(&f)
+		} else {
 			ignored++
-			continue
 		}
-		f.Source = ""
-		byID[f.ID] = append(byID[f.ID], f)
 	}
-	// An explicit component failure supersedes any claims for that component,
-	// but not another component or another provider's findings.
-	answers := make(map[string]*LookupResult, len(requested))
 	for _, e := range raw.Errors {
-		if _, ok := byID[e.ID]; !ok || e.ID == "" {
-			ignoredID = e.ID
+		if answers[e.ID] == nil || e.ID == "" {
 			ignored++
 			continue
 		}
-		if e.Reason == "" {
-			e.Reason = "provider returned a component error"
-		}
-		if answers[e.ID] == nil {
-			answers[e.ID] = unknownAnswer(e.Reason)
-		}
+		answers[e.ID] = answer{Upstream: rejected(cmp.Or(e.Reason, "provider returned a component error"))}
 	}
-	if ignored > 0 {
-		log.Warnf("Lifecycle provider %s: ignored %d responses with missing or unrequested IDs (last: %.80q)", source, ignored, ignoredID)
+	if ignored != 0 {
+		log.Warnf("Lifecycle provider %s: ignored %d responses with missing or unrequested IDs", source, ignored)
 	}
-	for id, findings := range byID {
-		if answers[id] != nil {
-			continue
-		}
-		switch {
-		case len(findings) != 0:
-			answers[id] = validateFindings(findings)
-		case batchErr != nil:
-			answers[id] = unknownAnswer(batchErr.Error())
-		default:
-			answers[id] = unknownAnswer("missing lifecycle provider answer")
+	for _, a := range answers {
+		if len(a) == 0 {
+			a[Upstream] = rejected(missing)
 		}
 	}
 	return answers
 }
 
-// An invalid or conflicting answer invalidates only its scope. Keep the
-// rejection separate from provider-supplied values so it cannot be undone.
-func validateFindings(findings []Finding) *LookupResult {
-	byScope := make(map[string]Finding)
-	invalid := make(map[string]string)
-	badScope := false
-	for _, f := range findings {
-		if f.Scope != Upstream && f.Scope != DistributionOwner && f.Scope != Vendor {
-			badScope = true
-			continue
-		}
-		if prev, ok := byScope[f.Scope]; ok && prev != f {
-			invalid[f.Scope] = "contradictory lifecycle findings"
-		}
-		byScope[f.Scope] = f
-		switch f.Status {
-		case EOL, Deprecated, Supported, Unknown:
-		default:
-			invalid[f.Scope] = "invalid lifecycle status"
-		}
-		if f.EOLDate != "" {
-			if _, err := time.Parse(time.DateOnly, f.EOLDate); err != nil {
-				invalid[f.Scope] = "invalid lifecycle EOL date"
+func (a answer) emit(out *LookupResult, id, source string) {
+	for _, scope := range []Scope{Upstream, DistributionScope, Vendor, ""} {
+		switch v := a[scope].(type) {
+		case Finding:
+			v.ID, v.Source = id, source
+			out.Findings = append(out.Findings, v)
+		case rejected:
+			out.Errors = append(out.Errors, ComponentError{ID: id, Source: source, Reason: string(v)})
+			if scope != "" || len(a) == 1 {
+				out.Findings = append(out.Findings, Finding{ID: id, Source: source, Status: Unknown, Scope: cmp.Or(scope, Upstream), Reason: string(v)})
 			}
 		}
 	}
-	var result LookupResult
-	if badScope {
-		const reason = "invalid lifecycle scope"
-		if len(byScope) == 0 {
-			return unknownAnswer(reason)
-		}
-		result.Errors = append(result.Errors, ComponentError{Reason: reason})
-	}
-	for _, scope := range []string{Upstream, DistributionOwner, Vendor} {
-		f, ok := byScope[scope]
-		if !ok {
-			continue
-		}
-		if reason := invalid[scope]; reason != "" {
-			reason += " for scope " + scope
-			f = Finding{Status: Unknown, Scope: scope, Reason: reason}
-			result.Errors = append(result.Errors, ComponentError{Reason: reason})
-		}
-		result.Findings = append(result.Findings, f)
-	}
-	return &result
 }

@@ -2,124 +2,101 @@ package lifecycle
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"sync"
 )
 
-// Installation IDs, paths and discovery evidence aren't part of a policy lookup.
+// Lookups deliberately exclude local evidence, installation paths and IDs.
 type lookupKey struct {
-	platform, kind, name, version, ecosystem, purl, owner, legacyOS string
-	private, hasDistribution                                        bool
-	distribution                                                    Distribution
+	platform, name, version, ecosystem, purl, legacyOS string
+	kind                                               Kind
+	owner                                              Owner
+	private, hasDistribution                           bool
+	distribution                                       Distribution
 }
 
 type cachedProvider struct {
-	name string
-	impl LifecycleProvider
-
+	name    string
+	impl    LifecycleProvider
 	mu      sync.Mutex
-	answers map[lookupKey]*LookupResult
+	cache   map[lookupKey]answer
 	pending map[lookupKey]chan struct{}
 }
 
 func newCachedProvider(name string, impl LifecycleProvider) *cachedProvider {
-	return &cachedProvider{
-		name: name, impl: impl,
-		answers: make(map[lookupKey]*LookupResult),
-		pending: make(map[lookupKey]chan struct{}),
-	}
+	return &cachedProvider{name: name, impl: impl, cache: make(map[lookupKey]answer), pending: make(map[lookupKey]chan struct{})}
 }
 
 func (p *cachedProvider) lookup(ctx context.Context, b Batch) LookupResult {
 	keys := make([]lookupKey, len(b.Components))
 	for i, c := range b.Components {
-		keys[i] = lookupKey{
-			platform: b.Platform, kind: c.Type, name: c.Name, version: c.Version,
-			ecosystem: c.Ecosystem, purl: c.PURL, owner: c.Owner, private: c.Private, legacyOS: c.legacyOS,
-		}
+		k := lookupKey{platform: b.Platform, name: c.Name, version: c.Version, ecosystem: c.Ecosystem, purl: c.PURL, legacyOS: c.legacyOS, kind: c.Type, owner: c.Owner, private: c.Private}
 		if b.Distribution != nil {
-			keys[i].distribution = *b.Distribution
-			keys[i].hasDistribution = true
+			k.distribution, k.hasDistribution = *b.Distribution, true
 		}
+		keys[i] = k
 	}
-
 	done := make(chan struct{})
-	answers, missing := p.reserve(ctx, keys, done)
-	if len(missing) > 0 {
+	answers, misses := p.reserve(ctx, keys, done)
+	if len(misses) > 0 {
 		query := b
-		query.Components = make([]Component, 0, len(missing))
-		for _, i := range missing {
+		query.Components = make([]Component, 0, len(misses))
+		for _, i := range misses {
 			c := b.Components[i]
 			c.Paths, c.Evidence = nil, ""
 			query.Components = append(query.Components, c)
 		}
 		raw, err := p.impl.Lookup(ctx, query)
 		validated := validateAnswers(p.name, query.Components, raw, err)
-		interrupted := ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 		p.mu.Lock()
-		for _, i := range missing {
+		for _, i := range misses {
 			key := keys[i]
-			answer := validated[b.Components[i].ID]
-			answers[key] = answer
-			// Don't let a short image deadline poison another image's lookup.
-			if !interrupted || len(answer.Errors) == 0 {
-				p.answers[key] = answer
+			answers[key] = validated[b.Components[i].ID]
+			if ctx.Err() == nil && err == nil {
+				p.cache[key] = answers[key]
 			}
 			delete(p.pending, key)
 		}
 		close(done)
 		p.mu.Unlock()
 	}
-
-	// Remap even the first response. Neither callers nor providers may mutate
-	// cached answers, and the source is always the configured provider name.
-	var result LookupResult
+	var out LookupResult
 	for i, c := range b.Components {
-		answer := answers[keys[i]]
-		if answer == nil {
-			answer = unknownAnswer(ctx.Err().Error())
+		a := answers[keys[i]]
+		if a == nil {
+			a = answer{Upstream: rejected(ctx.Err().Error())}
 		}
-		for _, f := range answer.Findings {
-			f.ID, f.Source = c.ID, p.name
-			result.Findings = append(result.Findings, f)
-		}
-		for _, e := range answer.Errors {
-			e.ID, e.Source = c.ID, p.name
-			result.Errors = append(result.Errors, e)
-		}
+		a.emit(&out, c.ID, p.name)
 	}
-	return result
+	return out
 }
 
-// Wait for overlapping lookups before claiming misses, so all remaining work
-// can be sent in one batch. Never hold the mutex during I/O or while waiting.
-func (p *cachedProvider) reserve(ctx context.Context, keys []lookupKey, done chan struct{}) (map[lookupKey]*LookupResult, []int) {
+// Claim a batch atomically. Never wait on another request while holding a
+// reservation: overlapping batches could otherwise wait for each other.
+func (p *cachedProvider) reserve(ctx context.Context, keys []lookupKey, done chan struct{}) (map[lookupKey]answer, []int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-retry:
 	for ctx.Err() == nil {
-		for _, key := range keys {
-			if wait := p.pending[key]; wait != nil {
-				p.mu.Unlock()
-				select {
-				case <-wait:
-				case <-ctx.Done():
-				}
-				p.mu.Lock()
-				continue retry
-			}
+		i := slices.IndexFunc(keys, func(k lookupKey) bool { return p.pending[k] != nil })
+		if i < 0 {
+			break
 		}
-		break
+		wait := p.pending[keys[i]]
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+		p.mu.Lock()
 	}
-	answers := make(map[lookupKey]*LookupResult, len(keys))
-	var missing []int
-	for i, key := range keys {
-		if answer := p.answers[key]; answer != nil {
-			answers[key] = answer
-		} else if p.pending[key] == nil && ctx.Err() == nil {
-			p.pending[key] = done
-			missing = append(missing, i)
+	hits := make(map[lookupKey]answer, len(keys))
+	var misses []int
+	for i, k := range keys {
+		hits[k] = p.cache[k]
+		if hits[k] == nil && p.pending[k] == nil && ctx.Err() == nil {
+			p.pending[k] = done
+			misses = append(misses, i)
 		}
 	}
-	return answers, missing
+	return hits, misses
 }

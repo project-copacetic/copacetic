@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 )
 
 func TestGoDetectorStripped(t *testing.T) {
@@ -44,7 +46,7 @@ func TestGoDetectorStripped(t *testing.T) {
 			got, err := (GoDetector{}).Detect(t.Context(), bytes.NewReader(data), int64(len(data)))
 			require.NoError(t, err)
 			require.Len(t, got, 3)
-			require.Equal(t, "runtime", got[0].Type)
+			require.Equal(t, lifecycle.Runtime, got[0].Type)
 			require.Equal(t, "go", got[0].Name)
 			require.Equal(t, info.GoVersion, got[0].Version)
 			require.Equal(t, "example.com/app", got[1].Name)
@@ -88,7 +90,7 @@ func TestGoDetectorModules(t *testing.T) {
 	require.Equal(t, "pkg:golang/github.com/fork/mod@v1.2.3", got[2].PURL)
 	require.Equal(t, "example.com/replaced", got[3].Name)
 	for i, c := range got[1:] {
-		require.Equal(t, "library", c.Type)
+		require.Equal(t, lifecycle.Library, c.Type)
 		require.Equal(t, "golang", c.Ecosystem)
 		require.Equal(t, i >= 2, c.Private)
 		require.Equal(t, i >= 2, c.Version == "")
@@ -96,15 +98,27 @@ func TestGoDetectorModules(t *testing.T) {
 }
 
 func TestGoDetectorObjectLimits(t *testing.T) {
-	// Check the guard itself: no reason to ask debug/elf to decompress a
-	// name table just to decide whether it is safe to probe the binary.
-	header := elf.Header64{Shoff: 64, Shnum: 2, Shentsize: 64, Shstrndx: 1}
+	// A minimal ELF with pointer-based (pre-Go 1.18) linker metadata. A
+	// valid name table must expose the runtime; unsafe ones must not.
+	data := make([]byte, 512)
+	put := func(off int, v any) {
+		t.Helper()
+		_, err := binary.Encode(data[off:], binary.LittleEndian, v)
+		require.NoError(t, err)
+	}
+	header := elf.Header64{Version: 1, Shoff: 64, Shnum: 3, Shentsize: 64, Shstrndx: 1, Phoff: 256, Phnum: 1, Phentsize: 56}
 	copy(header.Ident[:], elf.ELFMAG)
 	header.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS64)
 	header.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
-	data := make([]byte, 192)
-	_, err := binary.Encode(data, binary.LittleEndian, header)
-	require.NoError(t, err)
+	header.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	put(0, header)
+	put(192, elf.Section64{Name: 1, Type: uint32(elf.SHT_PROGBITS), Off: 384, Addr: 384, Size: 32})
+	put(256, elf.Prog64{Type: uint32(elf.PT_LOAD), Filesz: 512, Memsz: 512})
+	copy(data[320:], "\x00.go.buildinfo\x00")
+	copy(data[384:], "\xff Go buildinf:\x08\x00")
+	put(400, uint64(416))
+	put(416, [2]uint64{432, 8})
+	copy(data[432:], "go1.17.8")
 	for _, tc := range []struct {
 		names   elf.Section64
 		allowed bool
@@ -113,8 +127,20 @@ func TestGoDetectorObjectLimits(t *testing.T) {
 		{elf.Section64{Size: 1 << 30}, false},
 		{elf.Section64{Size: 50, Flags: uint64(elf.SHF_COMPRESSED)}, false},
 	} {
-		_, err := binary.Encode(data[128:], binary.LittleEndian, tc.names)
+		tc.names.Type, tc.names.Off = uint32(elf.SHT_STRTAB), 320
+		put(128, tc.names)
+		var readNames bool
+		file := bytes.NewReader(data)
+		got, err := (GoDetector{}).Detect(t.Context(), probeReadAt(func(b []byte, off int64) (int, error) {
+			readNames = readNames || off == 320
+			return file.ReadAt(b, off)
+		}), int64(len(data)))
 		require.NoError(t, err)
-		require.Equal(t, tc.allowed, boundedObject(bytes.NewReader(data)))
+		require.Equal(t, tc.allowed, readNames, "unsafe tables must not be read or decompressed")
+		if tc.allowed {
+			require.Equal(t, []Component{{Type: lifecycle.Runtime, Name: "go", Version: "go1.17.8", Evidence: "Go build info"}}, got)
+		} else {
+			require.Empty(t, got)
+		}
 	}
 }

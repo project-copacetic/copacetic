@@ -173,11 +173,11 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
-			providers, err := lifecycle.NewProviders(ua.lifecycleProviders, ua.eolAPIBaseURL, ua.exitOnEOL)
+			providers, err := lifecycle.NewRun(ua.lifecycleProviders, ua.eolAPIBaseURL, ua.exitOnEOL)
 			if err != nil {
 				return err
 			}
-			opts.Lifecycle = &lifecycle.Run{Providers: providers}
+			opts.Lifecycle = providers
 			opts.LifecycleOutput, err = lifecycleDestination(ua.lifecycleOutput, ua.report, ua.output, ua.ociDir, ua.configFile, ua.workingFolder)
 			if err != nil {
 				return fmt.Errorf("validate lifecycle output: %w", err)

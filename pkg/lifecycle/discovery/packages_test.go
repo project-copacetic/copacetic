@@ -2,7 +2,9 @@ package discovery
 
 import (
 	"bytes"
+	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -93,4 +95,68 @@ func TestMetadataMalformedRecordsAreNotOwners(t *testing.T) {
 	require.Empty(t, inv.Components[0].Owner)
 	require.Equal(t, lifecycle.DistributionOwner, inv.Components[1].Owner)
 	require.Equal(t, "valid", inv.Components[2].Name)
+}
+
+func TestMetadataPackageRecords(t *testing.T) {
+	for _, test := range []struct{ file, bad, good string }{
+		{
+			dpkgStatus, "Package: broken\npAcKaGe: hidden\nVersion: 1\nStatus: install ok installed",
+			"PACKAGE: python3-minimal\r\nVersion: 3.12.1-1\r\nStatus: hold ok installed\r\nDescription: demo\r\n Package: ignored",
+		},
+		{
+			dpkgStatusDir + "python3", "Package: broken\nVersion: 1\nArchitecture: " + strings.Repeat("x", maxMetadataField+1),
+			"Package: python3-minimal\nVersion: 3.12.1-1",
+		},
+		{
+			"/lib/apk/db/installed", "P:broken\nV:1\nF:app\nR:broken\nV:2",
+			"F:app\nR:python\nP:python3-minimal\nV:3.12.1-1",
+		},
+	} {
+		t.Run(test.file, func(t *testing.T) {
+			data := strings.Join([]string{"", test.good, test.bad, "", test.good}, "\n\n")
+			var m metadata
+			require.ErrorIs(t, m.inspect(t.Context(), test.file, strings.NewReader(data), int64(len(data))), errPackageRecord)
+			inv := Inventory{Components: []Component{{Paths: []string{"/app/broken"}}}}
+			m.finish(&inv)
+			require.Len(t, inv.Components, 5)
+			require.Empty(t, inv.Components[0].Owner)
+			for _, c := range inv.Components[1:3] {
+				require.Equal(t, lifecycle.OSPackage, c.Type)
+				require.Equal(t, "python3-minimal", c.Name)
+			}
+			for _, c := range inv.Components[3:] {
+				require.Equal(t, lifecycle.Runtime, c.Type)
+				require.Equal(t, "python", c.Name)
+				require.Equal(t, "3.12.1", c.Version)
+			}
+		})
+	}
+}
+
+type cancelPackageRead struct {
+	*strings.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelPackageRead) ReadAt(buf []byte, off int64) (int, error) {
+	r.cancel()
+	return r.Reader.ReadAt(buf, off)
+}
+
+func TestMetadataPackageLimits(t *testing.T) {
+	const apk = "/lib/apk/db/installed"
+	const data = "P:demo\nV:1\nF:app\nR:demo"
+	var m metadata
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, m.inspect(ctx, apk, cancelPackageRead{strings.NewReader(data), cancel}, int64(len(data))), context.Canceled)
+	require.ErrorIs(t, m.inspect(t.Context(), apk, nil, maxPackageDB+1), errMetadataLimit)
+	tooLong := data + "\nD:" + strings.Repeat("x", 1<<20)
+	require.Error(t, m.inspect(t.Context(), apk, strings.NewReader(tooLong), int64(len(tooLong))))
+	m.retained = maxRetainedBytes - 80
+	require.ErrorIs(t, m.inspect(t.Context(), apk, strings.NewReader(data), int64(len(data))), errMetadataLimit)
+	inv := Inventory{Components: []Component{{Paths: []string{"/app/demo"}}}}
+	m.finish(&inv)
+	require.Len(t, inv.Components, 1)
+	require.Empty(t, inv.Components[0].Owner)
 }

@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,7 @@ type depsDevProvider struct {
 	goPrivacy func() string
 }
 
-func newDepsDev() LifecycleProvider {
+func newDepsDev() *depsDevProvider {
 	return &depsDevProvider{goPrivacy: sync.OnceValue(goPrivacyPatterns), client: http.Client{
 		Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -37,282 +38,232 @@ func newDepsDev() LifecycleProvider {
 	}}
 }
 
-type depsVersionKey struct {
+type depsKey struct {
 	System  string `json:"system"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
 }
 
 type depsRequest struct {
-	Key depsVersionKey `json:"versionKey"`
+	Key depsKey `json:"versionKey"`
 }
 
-type depsVersion struct {
-	Deprecated bool   `json:"isDeprecated"`
-	Reason     string `json:"deprecatedReason"`
-}
-
-// Suppress the whole project when any installation is known to be private.
-// Version spellings vary across inventories (e.g. PyPI 1.2 and 1.2.0), and
-// the package name itself can disclose private information.
-func (c *Component) PrivacyKey() string {
-	ecosystem, name := strings.ToLower(c.Ecosystem), strings.ToLower(c.Name)
-	switch ecosystem {
-	case packageurl.TypePyPi:
-		name = depsPyPISeparators.ReplaceAllString(name, "-")
-	case "go":
-		ecosystem = packageurl.TypeGolang
-	case "rubygems":
-		ecosystem = packageurl.TypeGem
-	}
-	return ecosystem + ":" + name
-}
-
-func (p *depsDevProvider) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
-	result := LookupResult{APIVersion: APIVersion}
-	for i := range batch.Components {
-		c := &batch.Components[i]
-		if c.Private {
+// Remember private projects across all installations and later batches.
+func (p *depsDevProvider) rememberPrivate(ctx context.Context, components []Component) {
+	for _, c := range components {
+		if c.Private || (ctx.Err() == nil && c.depsEcosystem() == packageurl.TypeGolang && module.MatchPrefixPatterns(p.goPrivacy(), c.Name)) {
 			p.private.Store(c.PrivacyKey(), true)
 		}
 	}
-	ids := make(map[depsVersionKey][]string)
+}
+
+func (p *depsDevProvider) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
+	out := LookupResult{APIVersion: APIVersion}
+	p.rememberPrivate(ctx, batch.Components)
+	ids := make(map[depsRequest][]string)
 	var requests []depsRequest
-	for i := range batch.Components {
-		c := &batch.Components[i]
+	for _, c := range batch.Components {
 		if err := ctx.Err(); err != nil {
-			return result, err
+			return out, err
 		}
-		key, ok := p.depsKey(c)
-		_, private := p.private.Load(c.PrivacyKey())
-		if !ok || private {
-			result.Findings = append(result.Findings, Finding{ID: c.ID, Source: depsDevName, Scope: Upstream, Status: Unknown})
+		key, ok := p.depsKey(&c)
+		if !ok {
+			out.Findings = append(out.Findings, Finding{ID: c.ID, Source: depsDevName, Scope: Upstream, Status: Unknown})
 			continue
 		}
-		if ids[key] == nil {
-			requests = append(requests, depsRequest{Key: key})
+		r := depsRequest{key}
+		if ids[r] == nil {
+			requests = append(requests, r)
 		}
-		ids[key] = append(ids[key], c.ID)
+		ids[r] = append(ids[r], c.ID)
 	}
-
-	// Bound each POST and keep completed batches/pages if the budget expires.
 	for chunk := range slices.Chunk(requests, 500) {
-		versions, err := p.getVersions(ctx, chunk)
-		for _, req := range chunk {
-			version, found := versions[req.Key]
-			for _, id := range ids[req.Key] {
-				if !found && err != nil {
-					result.Errors = append(result.Errors, ComponentError{ID: id, Source: depsDevName, Reason: err.Error()})
+		answers, err := p.getVersions(ctx, chunk)
+		for _, r := range chunk {
+			f := answers[r]
+			for _, id := range ids[r] {
+				if err != nil && f.Status == "" {
+					out.Errors = append(out.Errors, ComponentError{ID: id, Source: depsDevName, Reason: err.Error()})
 					continue
 				}
-				f := Finding{ID: id, Source: depsDevName, Scope: Upstream, Status: Unknown}
-				if version.Deprecated {
-					f.Status, f.Reason = Deprecated, version.Reason
-				}
-				result.Findings = append(result.Findings, f)
+				f.ID, f.Status = id, cmp.Or(f.Status, Unknown)
+				out.Findings = append(out.Findings, f)
 			}
 		}
 		if ctx.Err() != nil {
-			return result, ctx.Err()
+			break
 		}
 	}
-	return result, nil
+	return out, ctx.Err()
 }
 
-func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsRequest) (map[depsVersionKey]depsVersion, error) {
+func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsRequest) (map[depsRequest]Finding, error) {
 	batch := struct {
 		Requests []depsRequest `json:"requests"`
 		Token    string        `json:"pageToken,omitempty"`
 	}{Requests: requests}
-	requested := make(map[depsVersionKey]bool, len(requests))
-	for _, req := range requests {
-		requested[req.Key] = true
+	// An unset status distinguishes unanswered requests from completed pages on failure.
+	answers := make(map[depsRequest]Finding, len(requests))
+	for _, r := range requests {
+		answers[r] = Finding{Source: depsDevName, Scope: Upstream}
 	}
-	versions := make(map[depsVersionKey]depsVersion)
-	for page := 0; page < len(requests); page++ {
-		body, err := json.Marshal(batch)
-		if err != nil {
-			return versions, err
-		}
+	for range requests {
 		var reply struct {
 			Responses []struct {
-				Request depsRequest `json:"request"`
-				Version depsVersion `json:"version"`
-			} `json:"responses"`
-			Next string `json:"nextPageToken"`
-		}
-		err = providerJSON(ctx, &p.client, depsDevEndpoint, body, 8<<20, &reply)
-		if errors.Is(err, errProviderNotFound) {
-			return versions, nil
-		}
-		if err != nil {
-			return versions, err
-		}
-		for _, item := range reply.Responses {
-			// Only the echoed request is uncanonicalized. The version's own
-			// key can differ; response order and PyPI projectStatus are not evidence.
-			key := item.Request.Key
-			if !requested[key] {
-				continue
+				Request depsRequest
+				Version struct {
+					IsDeprecated     bool
+					DeprecatedReason string
+				}
 			}
-			if _, duplicate := versions[key]; duplicate {
-				versions[key] = depsVersion{}
-			} else {
-				versions[key] = item.Version
+			NextPageToken string
+		}
+		body, _ := json.Marshal(batch) // Only string fields, no custom marshalers.
+		if err := providerJSON(ctx, &p.client, depsDevEndpoint, body, 8<<20, &reply); err != nil && !errors.Is(err, errProviderNotFound) {
+			return answers, err
+		}
+		// Match only echoed requests, never canonicalized version keys or response positions.
+		for _, row := range reply.Responses {
+			if f, ok := answers[row.Request]; ok {
+				if f.Status == "" && row.Version.IsDeprecated {
+					f.Status, f.Reason = Deprecated, row.Version.DeprecatedReason
+				} else {
+					f.Status, f.Reason = Unknown, "" // Including duplicate answers.
+				}
+				answers[row.Request] = f
 			}
 		}
-		if reply.Next == "" {
-			return versions, nil
+		if reply.NextPageToken == "" {
+			return answers, nil
 		}
-		if len(reply.Next) > 4096 || reply.Next == batch.Token {
+		if len(reply.NextPageToken) > 4096 || reply.NextPageToken == batch.Token {
 			break
 		}
-		batch.Token = reply.Next
+		batch.Token = reply.NextPageToken
 	}
-	return versions, errors.New("invalid deps.dev pagination")
+	return answers, errors.New("invalid deps.dev pagination")
 }
 
+const depsName = `[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?`
+
 var (
+	depsAliases        = map[string]string{"go": packageurl.TypeGolang, "rubygems": packageurl.TypeGem}
 	depsPyPISeparators = regexp.MustCompile(`[-_.]+`)
 	depsPrivate        = regexp.MustCompile(`(?i)(^|[@:./_-])(private|local|localhost|internal|corp|intranet|lan)([:./_-]|$)`)
 	depsGoBuild        = regexp.MustCompile(`(?i)[.-](dev|devel|dirty|snapshot)([.-]|$)`)
-	depsPackageName    = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
-	depsNPMName        = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
-	depsNugetVersion   = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}(-[a-zA-Z0-9.-]+)?$`)
-	depsCargoName      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`)
-	// Maven and RubyGems have much looser version syntax than SemVer. Accept
-	// numeric releases and common fixed qualifiers, not ranges or snapshots.
-	depsFixedVersion = regexp.MustCompile(`(?i)^[0-9]+(\.[0-9]+)*([.-](alpha|beta|rc|pre|m|ga|final|release|sp|android|jre)([.-]?[0-9]+)?)?$`)
+	depsPackageName    = regexp.MustCompile(`^` + depsName + `$`)
+	depsFixedVersion   = regexp.MustCompile(`(?i)^[0-9]+(\.[0-9]+)*([.-](alpha|beta|rc|pre|m|ga|final|release|sp|android|jre)([.-]?[0-9]+)?)?$`)
 )
 
-// Allow only concrete library coordinates for the ecosystems we inventory.
-// In particular, never use a filesystem path or a raw PURL as a package name.
-func (p *depsDevProvider) depsKey(c *Component) (depsVersionKey, bool) {
-	name, version := c.Name, c.Version
-	if c.Type != Library || c.Private || len(name) == 0 || len(name) > 512 || len(version) == 0 || len(version) > 512 ||
-		depsPrivate.MatchString(name) || depsPrivate.MatchString(version) {
-		return depsVersionKey{}, false
-	}
-	ecosystem := strings.ToLower(c.Ecosystem)
-	switch ecosystem {
-	case "go":
-		ecosystem = packageurl.TypeGolang
-	case "rubygems":
-		ecosystem = packageurl.TypeGem
-	}
-	if c.PURL != "" && !depsMatchesPURL(c, ecosystem) {
-		return depsVersionKey{}, false
-	}
-	key := depsVersionKey{Name: name, Version: version}
-	switch ecosystem {
-	case packageurl.TypeNPM, packageurl.TypeCargo:
-		key.System = strings.ToUpper(ecosystem)
-		pattern := depsNPMName
-		if ecosystem == packageurl.TypeCargo {
-			pattern = depsCargoName
-		}
-		v := "v" + version
-		return key, pattern.MatchString(name) && semver.IsValid(v) && semver.Canonical(v) == v
-	case packageurl.TypeMaven:
-		group, artifact, ok := strings.Cut(name, "/")
-		key.System, key.Name = "MAVEN", group+":"+artifact
-		return key, ok && depsPackageName.MatchString(group) && depsPackageName.MatchString(artifact) && depsFixedVersion.MatchString(version)
-	case packageurl.TypeGem:
-		key.System = "RUBYGEMS"
-		return key, depsPackageName.MatchString(name) && depsFixedVersion.MatchString(version)
-	case packageurl.TypeNuget:
-		key.System = "NUGET"
-		return key, depsPackageName.MatchString(name) && depsNugetVersion.MatchString(version)
-	case packageurl.TypePyPi:
-		key.System = "PYPI"
+func depsSemver(v string) bool { return semver.Canonical("v"+v) == "v"+v }
+
+var depsRules = map[string]struct {
+	system  string
+	name    *regexp.Regexp
+	version func(string) bool
+}{
+	packageurl.TypeNPM:   {"NPM", regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`), depsSemver},
+	packageurl.TypeCargo: {"CARGO", regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`), depsSemver},
+	packageurl.TypeGem:   {"RUBYGEMS", depsPackageName, depsFixedVersion.MatchString},
+	packageurl.TypeMaven: {"MAVEN", regexp.MustCompile(`^` + depsName + `/` + depsName + `$`), depsFixedVersion.MatchString},
+	packageurl.TypeNuget: {"NUGET", depsPackageName, regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}(-[a-zA-Z0-9.-]+)?$`).MatchString},
+	packageurl.TypePyPi: {"PYPI", depsPackageName, func(version string) bool {
 		v, err := pep440.Parse(version)
-		return key, depsPackageName.MatchString(name) && err == nil && v.Local() == "" && version == strings.TrimSpace(version)
-	case packageurl.TypeGolang:
-		key.System = "GO"
-		return key, publicGoModule(name, version) && !module.MatchPrefixPatterns(p.goPrivacy(), name)
-	default:
-		return depsVersionKey{}, false
+		return err == nil && v.Local() == "" && version == strings.TrimSpace(version)
+	}},
+}
+
+func (c *Component) depsEcosystem() string {
+	e := strings.ToLower(c.Ecosystem)
+	return cmp.Or(depsAliases[e], e)
+}
+
+// PrivacyKey identifies the project, not a particular installation or release.
+func (c *Component) PrivacyKey() string {
+	e, name := c.depsEcosystem(), strings.ToLower(c.Name)
+	if e == packageurl.TypePyPi {
+		name = depsPyPISeparators.ReplaceAllString(name, "-")
 	}
+	return e + ":" + name
+}
+
+// Only send concrete library coordinates, never paths or raw PURLs.
+func (p *depsDevProvider) depsKey(c *Component) (depsKey, bool) {
+	name, version := c.Name, c.Version
+	e := c.depsEcosystem()
+	_, private := p.private.Load(c.PrivacyKey())
+	if private || c.Type != Library || len(name) > 512 || len(version) > 512 ||
+		depsPrivate.MatchString(name) || depsPrivate.MatchString(version) || (c.PURL != "" && !depsMatchesPURL(c, e)) {
+		return depsKey{}, false
+	}
+	// Go validates the module path and major version together.
+	if e == packageurl.TypeGolang {
+		return depsKey{"GO", name, version}, publicGoModule(name, version)
+	}
+	rule, ok := depsRules[e]
+	if !ok || !rule.name.MatchString(name) || !rule.version(version) {
+		return depsKey{}, false
+	}
+	if e == packageurl.TypeMaven {
+		name = strings.Replace(name, "/", ":", 1)
+	}
+	return depsKey{rule.system, name, version}, true
+}
+
+func publicGoModule(name, version string) bool {
+	host, _, _ := strings.Cut(name, "/")
+	return module.Check(name, version) == nil && module.CanonicalVersion(version) == version &&
+		!module.IsPseudoVersion(version) && version != "v0.0.0" && !depsGoBuild.MatchString(version) &&
+		net.ParseIP(host) == nil && !strings.HasSuffix(host, ".test") && !strings.HasSuffix(host, ".invalid")
 }
 
 func depsMatchesPURL(c *Component, ecosystem string) bool {
 	pkg, err := packageurl.FromString(c.PURL)
-	if err != nil || pkg.Type != ecosystem || (pkg.Version != "" && pkg.Version != c.Version) || pkg.Subpath != "" {
+	q := pkg.Qualifiers.Map()
+	if err != nil || pkg.Type != ecosystem || cmp.Or(pkg.Version, c.Version) != c.Version ||
+		cmp.Or(pkg.Subpath, q["repository_url"], q["download_url"], q["vcs_url"]) != "" {
 		return false
 	}
-	for _, q := range pkg.Qualifiers {
-		if q.Key == "repository_url" || q.Key == "download_url" || q.Key == "vcs_url" {
-			return false
-		}
-	}
-	full := pkg.Name
-	if pkg.Namespace != "" {
-		full = pkg.Namespace + "/" + full
-	}
+	full := strings.TrimPrefix(pkg.Namespace+"/"+pkg.Name, "/")
 	switch ecosystem {
 	case packageurl.TypePyPi:
 		return strings.EqualFold(full, strings.ReplaceAll(c.Name, "_", "-"))
 	case packageurl.TypeGolang, packageurl.TypeNuget:
 		return strings.EqualFold(full, c.Name)
-	case packageurl.TypeMaven:
-		return pkg.Namespace != "" && full == c.Name
-	default:
-		return full == c.Name
 	}
+	return full == c.Name && (ecosystem != packageurl.TypeMaven || pkg.Namespace != "")
 }
 
-func publicGoModule(name, version string) bool {
-	if module.Check(name, version) != nil || module.CanonicalVersion(version) != version || module.IsPseudoVersion(version) || version == "v0.0.0" || depsGoBuild.MatchString(version) {
-		return false
-	}
-	host, _, _ := strings.Cut(name, "/")
-	if net.ParseIP(host) != nil || strings.HasSuffix(host, ".test") || strings.HasSuffix(host, ".invalid") {
-		return false
-	}
-	return true
-}
-
-// Honor both process settings and `go env -w` without running a toolchain or
-// requiring one on PATH. A nonempty environment value overrides the file.
+// Read go env -w without invoking a toolchain. Fail closed on unreadable policy.
 func goPrivacyPatterns() string {
 	file := os.Getenv("GOENV")
-	if file == "" {
-		dir, err := os.UserConfigDir()
-		if err != nil {
-			return "*"
-		}
-		file = filepath.Join(dir, "go", "env")
+	dir, err := os.UserConfigDir()
+	if file == "" && err != nil {
+		return "*"
 	}
-	keys := []string{"GOPRIVATE", "GONOPROXY", "GONOSUMDB"}
-	values := make(map[string]string)
+	var data []byte
 	if file != "off" {
+		file = cmp.Or(file, filepath.Join(dir, "go", "env"))
 		info, err := os.Stat(file)
-		switch {
-		case os.IsNotExist(err):
-		case err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20:
-			return "*" // Don't disclose Go names if the policy cannot be read.
-		default:
-			data, err := os.ReadFile(file)
+		if err == nil && info.Mode().IsRegular() && info.Size() <= 1<<20 {
+			data, err = os.ReadFile(file)
 			if err != nil {
 				return "*"
 			}
-			for line := range strings.SplitSeq(string(data), "\n") {
-				key, value, ok := strings.Cut(line, "=")
-				if ok && slices.Contains(keys, key) {
-					values[key] = strings.TrimSuffix(value, "\r")
-				}
-			}
+		} else if !os.IsNotExist(err) {
+			return "*"
 		}
 	}
-	var patterns []string
-	for _, key := range keys {
-		value := os.Getenv(key)
-		if value == "" {
-			value = values[key]
-		}
-		if value != "" {
-			patterns = append(patterns, value)
+	keys := []string{"GOPRIVATE", "GONOPROXY", "GONOSUMDB"}
+	stored := make(map[string]string)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if ok && slices.Contains(keys, key) {
+			stored[key] = strings.TrimSuffix(value, "\r")
 		}
 	}
-	return strings.Join(patterns, ",")
+	for i, key := range keys {
+		keys[i] = cmp.Or(os.Getenv(key), stored[key])
+	}
+	return strings.Join(keys, ",")
 }

@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
@@ -13,10 +14,13 @@ import (
 
 func inspectMetadata(t *testing.T, m *metadata, name string, data []byte) {
 	t.Helper()
-	s := newScanner()
-	s.meta = *m
-	s.inspect(t.Context(), name, 0o644, int64(len(data)), bytes.NewReader(data))
-	*m = s.meta
+	m.gap(name, m.file(t.Context(), name, 0o644, io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))))
+}
+
+// Package tests can supply observed files before matching their owners.
+func (m *metadata) finish(inv *Inventory) {
+	m.Components = append(inv.Components, m.Components...)
+	*inv = m.result()
 }
 
 func metadataELF(contents string) []byte {
@@ -37,8 +41,7 @@ func TestMetadataRuntimeELF(t *testing.T) {
 		t.Run(tc.file, func(t *testing.T) {
 			var m metadata
 			inspectMetadata(t, &m, tc.file, metadataELF(tc.body))
-			var inv Inventory
-			m.finish(&inv)
+			inv := m.result()
 			require.Empty(t, inv.Gaps)
 			require.Len(t, inv.Components, 1)
 			c := inv.Components[0]
@@ -65,14 +68,13 @@ func TestMetadataIgnoresUncorroboratedHints(t *testing.T) {
 	} {
 		inspectMetadata(t, &m, name, data)
 	}
-	var inv Inventory
-	m.finish(&inv)
+	inv := m.result()
 	require.Empty(t, inv.Components)
 }
 
 func TestMetadataLibrariesPerInstallation(t *testing.T) {
 	var m metadata
-	const py = "Metadata-Version: 2.1\r\nName: Demo_..prOj\r\nVersion: 1.2.0rc1\r\nClassifier: Private :: Do Not Upload\r\n\r\nName: ignore\n"
+	const py = "Metadata-Version: 2.1\r\nName: Demo_..prOj\r\nVersion: 1.2.0rc1\r\nClassifier: Programming Language :: Python\r\nClassifier: Private :: Do Not Upload\r\n\r\nName: ignore\n"
 	for _, file := range []string{
 		"/env1/lib/python3.9/site-packages/demo.dist-info/METADATA",
 		"/env2/lib/python3.11/site-packages/demo.egg-info/PKG-INFO",
@@ -84,8 +86,7 @@ func TestMetadataLibrariesPerInstallation(t *testing.T) {
 	inspectMetadata(t, &m, "/env2/pyvenv.cfg", []byte("version_info = 3.11.9.final.0"))
 	inspectMetadata(t, &m, "/app/node_modules/a/node_modules/@scope/b/package.json", []byte(`{"name":"@Scope/B","version":"1.0.0","private":true}`))
 	inspectMetadata(t, &m, "/usr/local/lib/node_modules/tool/package.json", []byte(`{"name":"Tool","version":"2.0.0-beta.1"}`))
-	var inv Inventory
-	m.finish(&inv)
+	inv := m.result()
 	require.Len(t, inv.Components, 7)
 	for _, c := range inv.Components[:3] {
 		require.True(t, c.Private)
@@ -109,8 +110,7 @@ func TestMetadataSharedFramework(t *testing.T) {
 	inspectMetadata(t, &m, root+"8.0.3/.version", []byte("commit\n8.0.3"))
 	inspectMetadata(t, &m, root+"8.0.3/System.Private.CoreLib.dll", []byte("MZ"))
 	inspectMetadata(t, &m, root+"9.0.1/libcoreclr.so", []byte("native"))
-	var inv Inventory
-	m.finish(&inv)
+	inv := m.result()
 	require.Len(t, inv.Components, 2)
 	require.Equal(t, "dotnet", inv.Components[0].Name)
 	require.Equal(t, "8.0.3", inv.Components[0].Version)
@@ -121,6 +121,8 @@ func TestMetadataSharedFramework(t *testing.T) {
 func TestMetadataMalformedAndBounded(t *testing.T) {
 	for file, value := range map[string]string{
 		"/env/pyvenv.cfg":                                          "home = /bin\nversion = bad",
+		"/env/dup.egg-info":                                        "Name: one\nNAME: two\nVersion: 1.0",
+		"/env/pkg.egg/EGG-INFO/PKG-INFO":                           "Name: one\nVersion: 1\nVersion: 2",
 		"/env/pkg.dist-info/METADATA":                              "Name: bad name\nVersion: x",
 		"/app/node_modules/pkg/package.json":                       `{"name":"test","version":"latest"}`,
 		"/app/shared/Microsoft.NETCore.App/not-a-version/.version": "8.0.2",
@@ -130,9 +132,9 @@ func TestMetadataMalformedAndBounded(t *testing.T) {
 		"/lib/apk/db/installed":                                    "P:bad\nF:../../bin\nR:target",
 		"/var/lib/rpm/Packages":                                    "bad data",
 	} {
-		s := newScanner()
-		s.inspect(t.Context(), file, 0o644, int64(len(value)), strings.NewReader(value))
-		inv := s.finish(nil)
+		var m metadata
+		inspectMetadata(t, &m, file, []byte(value))
+		inv := m.result()
 		require.Empty(t, inv.Components, file)
 		require.Len(t, inv.Gaps, 1, file)
 		require.Contains(t, inv.Gaps[0], file)
@@ -148,12 +150,11 @@ func TestMetadataMalformedAndBounded(t *testing.T) {
 func TestMetadataPrivateSourcesStayLocalToInstallation(t *testing.T) {
 	var m metadata
 	for _, root := range []string{"/public", "/local"} {
-		inspectMetadata(t, &m, root+"/test.dist-info/METADATA", []byte("Name: test\nVersion: 1.2.0\n"))
+		inspectMetadata(t, &m, root+"/test.dist-info/METADATA", []byte("Name: test\nVersion: 1.2.0\n\nClassifier: Private :: not a header"))
 	}
 	inspectMetadata(t, &m, "/local/test.dist-info/direct_url.json", []byte(`{"url":"file:///source"}`))
 	inspectMetadata(t, &m, "/node_modules/example/package.json", []byte(`{"name":"example","version":"1.0.0","_resolved":"https://mirror.example/test"}`))
-	var inv Inventory
-	m.finish(&inv)
+	inv := m.result()
 	require.Len(t, inv.Components, 3)
 	require.False(t, inv.Components[0].Private)
 	require.True(t, inv.Components[1].Private)
@@ -168,8 +169,7 @@ func TestMetadataNodeLauncherRequiresExactOwner(t *testing.T) {
 	}
 	inspectMetadata(t, &m, dpkgInfo+"nodejs.list", []byte("/usr/bin/node\n"))
 	inspectMetadata(t, &m, dpkgStatus, []byte("Package: nodejs\nVersion: 18.20.4+dfsg-1\nStatus: install ok installed\n"))
-	var inv Inventory
-	m.finish(&inv)
+	inv := m.result()
 	require.Len(t, inv.Components, 2)
 	require.Equal(t, "18.20.4", inv.Components[1].Version)
 	require.Contains(t, inv.Components[1].Paths, "/usr/bin/node")

@@ -17,6 +17,7 @@ import (
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
+	packageurl "github.com/package-url/packageurl-go"
 	"github.com/project-copacetic/copacetic/mocks"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -68,11 +69,11 @@ echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"supported","scop
 `), 0o600))
 	require.NoError(t, os.Chmod(plugin, 0o700))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	providers, err := lifecycle.NewProviders([]string{"endoflife,vendor"}, server.URL, true)
+	providers, err := lifecycle.NewRun([]string{"endoflife,vendor"}, server.URL, true)
 	require.NoError(t, err)
 	opts := &types.Options{
 		OCISource: source, OCIDir: filepath.Join(t.TempDir(), "out"), Report: t.TempDir(),
-		Scanner: "trivy", PkgTypes: "os", Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, Lifecycle: &lifecycle.Run{Providers: providers},
+		Scanner: "trivy", PkgTypes: "os", Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, Lifecycle: providers,
 	}
 	var platforms []types.PatchPlatform
 	for i, arch := range []string{"amd64", "arm64"} {
@@ -106,7 +107,7 @@ echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"supported","scop
 	require.Len(t, results, 2)
 	require.Equal(t, lifecycle.Supported, results[0].OSStatus())
 	require.Equal(t, lifecycle.EOL, results[1].OSStatus())
-	require.Equal(t, "not-inspected", results[1].Inspection)
+	require.Equal(t, lifecycle.NotInspected, results[1].Inspection)
 	require.Len(t, results[1].Findings, 2)
 }
 
@@ -125,11 +126,11 @@ func TestLifecycleEmptyReportWithoutBuildKit(t *testing.T) {
 			if test.disabled {
 				names = []string{"none"}
 			}
-			providers, err := lifecycle.NewProviders(names, server.URL, test.exit)
+			providers, err := lifecycle.NewRun(names, server.URL, test.exit)
 			require.NoError(t, err)
 			opts := &types.Options{
 				OCISource: source, PatchedTag: "example.org/a:b", PkgTypes: "os", Report: "already parsed",
-				Timeout: time.Minute, Lifecycle: &lifecycle.Run{Providers: providers}, ExitOnEOL: test.exit,
+				Timeout: time.Minute, Lifecycle: providers, ExitOnEOL: test.exit,
 			}
 			platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
 			id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
@@ -146,14 +147,21 @@ func TestLifecycleEmptyReportWithoutBuildKit(t *testing.T) {
 			results := readLifecycleResults(t, opts.Lifecycle)
 			require.Len(t, results, 1)
 			if test.disabled {
-				require.Equal(t, "disabled", results[0].Inspection)
+				require.Equal(t, lifecycle.Disabled, results[0].Inspection)
 				require.Zero(t, calls.Load())
 			} else {
-				require.Equal(t, "not-inspected", results[0].Inspection)
+				require.Equal(t, lifecycle.NotInspected, results[0].Inspection)
 				require.EqualValues(t, 1, calls.Load())
 			}
 		})
 	}
+}
+
+func parsedPURL(t *testing.T, raw string) *packageurl.PackageURL {
+	t.Helper()
+	p, err := packageurl.FromString(raw)
+	require.NoError(t, err)
+	return &p
 }
 
 func TestLifecycleVerifiedTrivyInventory(t *testing.T) {
@@ -163,7 +171,10 @@ func TestLifecycleVerifiedTrivyInventory(t *testing.T) {
 		configDigest: digest.FromBytes(cfg), result: lifecycle.NewResult("sample", "linux/amd64"),
 		updates: &unversioned.UpdateManifest{
 			ImageID: digest.FromBytes(cfg).String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
-			Packages: []unversioned.ReportPackage{{PURL: "pkg:maven/org.demo/example@1.2", Path: "lib/app.jar", Name: "org.demo:example", Version: "1.2"}, {PURL: "pkg:pypi/django@3.2", Version: "2.3"}},
+			Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, "pkg:maven/org.demo/example@1.2"), Path: "lib/app.jar", Name: "org.demo:example", Version: "1.2"},
+				{PURL: parsedPURL(t, "pkg:pypi/django@3.2"), Version: "2.3"},
+			},
 		},
 	}
 	components := input.withReportInventory(nil)
@@ -183,9 +194,9 @@ func TestLifecycleVerifiedTrivyInventory(t *testing.T) {
 func TestLifecycleBudgetAndPreservation(t *testing.T) {
 	require.Equal(t, 30*time.Second, lifecycleTimeout(time.Hour))
 	require.Equal(t, time.Second, lifecycleTimeout(10*time.Second))
-	providers, err := lifecycle.NewProviders([]string{"none"}, "", false)
+	providers, err := lifecycle.NewRun([]string{"none"}, "", false)
 	require.NoError(t, err)
-	opts := &types.Options{Lifecycle: &lifecycle.Run{Providers: providers}}
+	opts := &types.Options{Lifecycle: providers}
 	platforms := []types.PatchPlatform{{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}, ShouldPreserve: true}, {Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}}
 	require.NoError(t, preflightPlatformLifecycle(t.Context(), opts, platforms, nil))
 	results := readLifecycleResults(t, opts.Lifecycle)
@@ -202,9 +213,9 @@ func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-	providers, err := lifecycle.NewProviders(nil, server.URL, true)
+	providers, err := lifecycle.NewRun(nil, server.URL, true)
 	require.NoError(t, err)
-	opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, Lifecycle: &lifecycle.Run{Providers: providers}}
+	opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, Lifecycle: providers}
 	var targets []*lifecycleTarget
 	for _, v := range []struct{ arch, version string }{{"amd64", "12"}, {"arm64", "9"}} {
 		targets = append(targets, &lifecycleTarget{
@@ -238,10 +249,10 @@ func TestLifecycleUnverifiedReportCannotBlockInput(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
 	defer server.Close()
-	providers, err := lifecycle.NewProviders(nil, server.URL, true)
+	providers, err := lifecycle.NewRun(nil, server.URL, true)
 	require.NoError(t, err)
 	for _, id := range []string{"", digest.FromString("stale").String()} {
-		opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: true, Lifecycle: &lifecycle.Run{Providers: providers}}
+		opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: true, Lifecycle: providers}
 		target := &lifecycleTarget{
 			platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
 			updates:  &unversioned.UpdateManifest{ImageID: id, Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}}},
@@ -260,10 +271,10 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		updates: &unversioned.UpdateManifest{
 			ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
 			Packages: []unversioned.ReportPackage{
-				{PURL: "pkg:npm/demo@1.0.0"},
-				{PURL: "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example", Path: "env/alpha.dist-info/METADATA"},
-				{PURL: "pkg:pypi/my_demo@1.0.0", Path: "app/lib"},
-				{PURL: "pkg:npm/widget@2.0.0?repository_url=https%3A%2F%2Fmirror.example", Path: "app/node_modules/widget/package.json"},
+				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
+				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
+				{PURL: parsedPURL(t, "pkg:pypi/my_demo@1.0.0"), Path: "app/lib"},
+				{PURL: parsedPURL(t, "pkg:npm/widget@2.0.0?repository_url=https%3A%2F%2Fmirror.example"), Path: "app/node_modules/widget/package.json"},
 			},
 		},
 	}
@@ -296,9 +307,9 @@ func TestLifecycleInputPreparedBeforeBudget(t *testing.T) {
 			source := openSolveTestSource(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
 			defer server.Close()
-			providers, err := lifecycle.NewProviders(nil, server.URL, exit)
+			providers, err := lifecycle.NewRun(nil, server.URL, exit)
 			require.NoError(t, err)
-			opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: exit, Lifecycle: &lifecycle.Run{Providers: providers}}
+			opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: exit, Lifecycle: providers}
 			platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
 			gateway := new(mocks.MockGWClient)
 			ref := new(mocks.MockReference)
@@ -339,9 +350,9 @@ func TestLifecycleSlowEmptyReportStillChecksVerifiedOS(t *testing.T) {
 	source := openSolveTestSource(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
 	defer server.Close()
-	providers, err := lifecycle.NewProviders(nil, server.URL, true)
+	providers, err := lifecycle.NewRun(nil, server.URL, true)
 	require.NoError(t, err)
-	opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, Lifecycle: &lifecycle.Run{Providers: providers}}
+	opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, Lifecycle: providers}
 	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
 	gateway := new(mocks.MockGWClient)
 	gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
@@ -363,7 +374,7 @@ func TestLifecycleSlowEmptyReportStillChecksVerifiedOS(t *testing.T) {
 	err = lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{target}, nil)
 	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
 	require.Equal(t, lifecycle.EOL, target.result.OSStatus())
-	require.False(t, target.chiselChecked)
+	require.Equal(t, unchecked, target.chisel)
 }
 
 func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
@@ -378,13 +389,13 @@ func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
 		{"pkg:deb/debian/passwd@4.13-1?epoch=0", "4.13-1", true},
 		{"pkg:deb/debian/passwd@4.13-1", "1:4.13-1", false},
 	} {
-		c, ok := reportComponent(unversioned.ReportPackage{PURL: tt.purl, Version: tt.version})
+		c, ok := reportComponent(unversioned.ReportPackage{PURL: parsedPURL(t, tt.purl), Version: tt.version})
 		require.Equal(t, tt.valid, ok, tt.purl)
 		if ok {
 			require.Equal(t, tt.version, c.Version)
 			require.Equal(t, lifecycle.OSPackage, c.Type)
 			// Once normalized, a provider must see the same full version on both fields.
-			again, valid := reportComponent(unversioned.ReportPackage{PURL: c.PURL, Version: tt.version})
+			again, valid := reportComponent(unversioned.ReportPackage{PURL: parsedPURL(t, c.PURL), Version: tt.version})
 			require.True(t, valid)
 			require.Equal(t, c, again)
 		}
@@ -396,15 +407,15 @@ func TestLifecycleNativeChiselIsNotAnImageWidePolicy(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
 	defer server.Close()
 	for _, exit := range []bool{false, true} {
-		providers, err := lifecycle.NewProviders(nil, server.URL, exit)
+		providers, err := lifecycle.NewRun(nil, server.URL, exit)
 		require.NoError(t, err)
-		opts := &types.Options{Timeout: time.Minute, OCISource: source, IgnoreError: true, ExitOnEOL: exit, Lifecycle: &lifecycle.Run{Providers: providers}}
+		opts := &types.Options{Timeout: time.Minute, OCISource: source, IgnoreError: true, ExitOnEOL: exit, Lifecycle: providers}
 		gateway, ref := nativeChiselOSReleaseClient(t, []byte("ID=ubuntu\nVERSION_ID=20.04\n"), nil)
 		cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
 		gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
 		target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
 		err = lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, []*lifecycleTarget{target}, nil)
-		require.True(t, target.native, "the worker must retain the targeted Chisel rejection")
+		require.Equal(t, nativeChisel, target.chisel, "the worker must retain the targeted Chisel rejection")
 		if exit {
 			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
 		} else {

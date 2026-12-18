@@ -23,7 +23,7 @@ func TestProviderCacheRemapsInstallations(t *testing.T) {
 		}
 		return r, nil
 	})
-	p := &Providers{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
+	p := &Run{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
 	a := Component{ID: "a", Type: Library, Name: "lib", Version: "1", Paths: []string{"/a"}, Evidence: "file"}
 	b := a
 	b.ID, b.Paths, b.Evidence = "b", []string{"/b"}, "report"
@@ -82,7 +82,7 @@ func TestProviderCacheConcurrentDeadlines(t *testing.T) {
 		}
 		return LookupResult{Findings: []Finding{{ID: b.Components[0].ID, Status: Supported, Scope: Vendor}}}, nil
 	})
-	p := &Providers{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
+	p := &Run{selected: []*cachedProvider{newCachedProvider("policy", impl)}}
 	lookup := func(ctx context.Context, id string) LookupResult {
 		return p.Lookup(ctx, Batch{Components: []Component{{ID: id, Name: "lib"}}})
 	}

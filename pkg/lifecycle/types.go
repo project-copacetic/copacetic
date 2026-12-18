@@ -3,19 +3,33 @@ package lifecycle
 
 import "context"
 
+type (
+	Kind       string
+	Status     string
+	Scope      string
+	Owner      string
+	Inspection string
+)
+
 const (
-	APIVersion        = "v1alpha1"
-	OS                = "os"
-	OSPackage         = "os-package"
-	Runtime           = "runtime"
-	Library           = "library"
-	DistributionOwner = "distribution"
-	Upstream          = "upstream"
-	Vendor            = "vendor"
-	EOL               = "eol"
-	Deprecated        = "deprecated"
-	Supported         = "supported"
-	Unknown           = "unknown"
+	Complete     Inspection = "complete"
+	Partial      Inspection = "partial"
+	NotInspected Inspection = "not-inspected"
+	Disabled     Inspection = "disabled"
+
+	APIVersion               = "v1alpha1"
+	OS                Kind   = "os"
+	OSPackage         Kind   = "os-package"
+	Runtime           Kind   = "runtime"
+	Library           Kind   = "library"
+	DistributionOwner Owner  = "distribution"
+	DistributionScope Scope  = "distribution"
+	Upstream          Scope  = "upstream"
+	Vendor            Scope  = "vendor"
+	EOL               Status = "eol"
+	Deprecated        Status = "deprecated"
+	Supported         Status = "supported"
+	Unknown           Status = "unknown"
 )
 
 type Distribution struct {
@@ -28,12 +42,12 @@ type Component struct {
 	// Keep the original distribution alias solely for legacy mirror routing.
 	legacyOS  string
 	ID        string   `json:"id"`
-	Type      string   `json:"type"`
+	Type      Kind     `json:"type"`
 	Name      string   `json:"name"`
 	Version   string   `json:"version"`
 	Ecosystem string   `json:"ecosystem,omitempty"`
 	PURL      string   `json:"purl,omitempty"`
-	Owner     string   `json:"owner,omitempty"`
+	Owner     Owner    `json:"owner,omitempty"`
 	Paths     []string `json:"paths,omitempty"`
 	Evidence  string   `json:"evidence,omitempty"`
 	Private   bool     `json:"private,omitempty"`
@@ -48,8 +62,8 @@ type Batch struct {
 
 type Finding struct {
 	ID      string `json:"id"`
-	Status  string `json:"status"`
-	Scope   string `json:"scope"`
+	Status  Status `json:"status"`
+	Scope   Scope  `json:"scope"`
 	Source  string `json:"source,omitempty"`
 	EOLDate string `json:"eolDate,omitempty"`
 	Reason  string `json:"reason,omitempty"`

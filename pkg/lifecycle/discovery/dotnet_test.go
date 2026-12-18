@@ -3,11 +3,14 @@ package discovery
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 )
 
 const (
@@ -23,7 +26,7 @@ func TestDotnetManifest(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, "dotnet", got[0].Name)
-	require.Equal(t, "runtime", got[0].Type)
+	require.Equal(t, lifecycle.Runtime, got[0].Type)
 	require.Equal(t, "8.0.11", got[0].Version)
 	require.Empty(t, got[0].Paths)
 	require.NotEmpty(t, got[0].Evidence)
@@ -31,7 +34,7 @@ func TestDotnetManifest(t *testing.T) {
 	got, err = dotnetManifest(deps, []byte(packageDeps))
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Equal(t, "library", got[0].Type)
+	require.Equal(t, lifecycle.Library, got[0].Type)
 	require.Equal(t, "nuget", got[0].Ecosystem)
 	require.Equal(t, "Foo.Bar", got[0].Name)
 	require.Equal(t, "1.2.3-beta+1", got[0].Version)
@@ -55,10 +58,32 @@ func TestDotnetManifest(t *testing.T) {
 	}
 }
 
+func TestDotnetManifestOrderAndLimit(t *testing.T) {
+	const pack = "Microsoft.NETCore.App.Runtime.linux-x64"
+	data := `{"libraries":{"Z/1":{"type":"package"},"` + pack + `/9.0.1":{"type":"Package"},"A/3":{"type":"package"}}}`
+	got, err := dotnetManifest(dotnetDeps, []byte(data))
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Equal(t, []string{"Z", "dotnet", pack, "A"}, []string{got[0].Name, got[1].Name, got[2].Name, got[3].Name})
+	require.Equal(t, "deps.json runtime pack", got[1].Evidence)
+
+	// The bound counts every entry, even those that don't produce evidence.
+	var deps bytes.Buffer
+	deps.WriteString(`{"libraries":{`)
+	for i := range 65536 {
+		fmt.Fprintf(&deps, `"%d/1":{"type":"project"},`, i)
+	}
+	deps.WriteString(`"extra/1":{"type":"package"}}}`)
+	got, err = dotnetManifest(dotnetDeps, deps.Bytes())
+	require.Error(t, err)
+	require.Empty(t, got)
+}
+
 func TestDotnetManifestMalformed(t *testing.T) {
 	for _, tc := range []struct{ name, data string }{
 		{"x.deps.json", `{`},
 		{"x.deps.json", `{"libraries":null}`},
+		{"x.deps.json", `{"libraries":{"A/1":{"type":"package"},"A/1":{"type":"project"}}}`},
 		{"x.deps.json", `{"libraries":{"NoVersion":{"type":"package"}}}`},
 		{"x.deps.json", `{"libraries":{"Foo/1.2.3":{"type":"package"},"Bar/invalid":{"type":"package"}}}`},
 		{"x.runtimeconfig.json", `null`},

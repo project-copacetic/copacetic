@@ -1,5 +1,7 @@
 package unversioned
 
+import packageurl "github.com/package-url/packageurl-go"
+
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
 	Total   int `json:"total"`   // vulns considered (after pkg-type filtering)
@@ -10,7 +12,8 @@ type PatchSummary struct {
 // ReportPackage retains scanner inventory for input verification. It is not
 // an update candidate and never appears in the scanner plugin or VEX wire formats.
 type ReportPackage struct {
-	PURL, Name, Version, Path string
+	PURL                *packageurl.PackageURL
+	Name, Version, Path string
 }
 
 type UpdateManifest struct {
@@ -21,6 +24,11 @@ type UpdateManifest struct {
 	LangUpdates    LangUpdatePackages `json:"langupdates"`
 	OSSummary      *PatchSummary      `json:"-"` // internal, not serialized
 	LibrarySummary *PatchSummary      `json:"-"` // internal, not serialized
+}
+
+// Empty distinguishes a clean report from nil (comprehensive patching).
+func (m *UpdateManifest) Empty() bool {
+	return m != nil && len(m.OSUpdates) == 0 && len(m.LangUpdates) == 0
 }
 
 // CombinedSummary merges OS and library summaries into a single PatchSummary.

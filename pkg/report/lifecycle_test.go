@@ -23,7 +23,7 @@ func TestLifecycleTrivyInventorySurvivesEmptyFilteredReport(t *testing.T) {
 	require.Empty(t, manifest.LangUpdates)
 	require.Equal(t, "sha256:abcd", manifest.ImageID)
 	require.Len(t, manifest.Packages, 1)
-	require.Equal(t, "pkg:maven/org.demo/lib@1.2", manifest.Packages[0].PURL)
+	require.Equal(t, "pkg:maven/org.demo/lib@1.2", manifest.Packages[0].PURL.ToString())
 	require.Equal(t, "app/lib.jar", manifest.Packages[0].Path)
 	encoded, err := json.Marshal(manifest)
 	require.NoError(t, err)

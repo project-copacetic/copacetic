@@ -26,10 +26,8 @@ func providerReply(code int, body string) *http.Response {
 
 func eolFixture(t *testing.T, base string, fn providerTransport) LifecycleProvider {
 	t.Helper()
-	impl, err := newEndOfLife(base)
+	p, err := newEndOfLife(base)
 	require.NoError(t, err)
-	p, ok := impl.(*endOfLifeProvider)
-	require.True(t, ok)
 	p.client.Transport = fn
 	return p
 }
@@ -37,7 +35,10 @@ func eolFixture(t *testing.T, base string, fn providerTransport) LifecycleProvid
 const mirrorProducts = "https://mirror.example/api/products"
 
 func TestEndOfLifeReleaseRoutes(t *testing.T) {
-	for _, test := range []struct{ kind, name, version, legacy, canonical string }{
+	for _, test := range []struct {
+		kind                             Kind
+		name, version, legacy, canonical string
+	}{
 		{OS, "debian", "bookworm", "", "debian/releases/12"},
 		{OS, "ubuntu", "22.04.3 LTS", "", "ubuntu/releases/22.04"},
 		{OS, "alpine", "3.18.4", "alpine/releases/3.18", "alpine-linux/releases/3.18"},
@@ -48,6 +49,11 @@ func TestEndOfLifeReleaseRoutes(t *testing.T) {
 		{OS, "rhel", "8.9", "", "rhel/releases/8"},
 		{OS, "oracle", "9.1", "oracle/releases/9.1", "oracle-linux/releases/9"},
 		{OS, "amazon", "2023", "", "amazon-linux/releases/2023"},
+		{OS, "amazon", "2023.6", "amazon-linux/releases/2023.6", "amazon-linux/releases/2023"},
+		{OS, "amazon", "2018.03", "", "amazon-linux/releases/2018.03"},
+		{OS, "opensuse-leap", "15.6.1", "opensuse-leap/releases/15.6.1", "opensuse/releases/15.6"},
+		{OS, "sles", "15.4.2", "sles/releases/15.4.2", "sles/releases/15.4"},
+		{OS, "fedora", "41.1", "fedora/releases/41.1", "fedora/releases/41"},
 		{OS, "cbl-mariner", "2.0", "", "cbl-mariner/releases/2"},
 		{OS, "azurelinux", "3.0", "", "azure-linux/releases/3"},
 		{Runtime, "go", "go1.24.3", "", "go/releases/1.24"},
@@ -57,17 +63,22 @@ func TestEndOfLifeReleaseRoutes(t *testing.T) {
 		{Runtime, "dotnet", "8.0.10", "", "dotnet/releases/8"},
 		{Runtime, "dotnet", "3.1.2", "", "dotnet/releases/3.1"},
 		{Runtime, "nodejs", "v22.15.0", "", "nodejs/releases/22"},
+		{Runtime, "nodejs", "v0.12.18", "", "nodejs/releases/0.12"},
 	} {
+		mirrorWant := []string{mirrorProducts + "/" + test.canonical}
+		if test.legacy != "" {
+			mirrorWant = append([]string{mirrorProducts + "/" + test.legacy}, mirrorWant...)
+		}
+		scope := Upstream
+		if test.kind == OS {
+			scope = DistributionScope
+		}
 		t.Run(test.name+"/"+test.version, func(t *testing.T) {
-			for _, base := range []string{"", mirrorProducts + "/"} {
+			for base, want := range map[string][]string{
+				"":                   {DefaultEOLAPIBaseURL + "/" + test.canonical},
+				mirrorProducts + "/": mirrorWant,
+			} {
 				var got []string
-				want := []string{publicProducts + "/" + test.canonical}
-				if base != "" {
-					want = []string{base + test.canonical}
-					if test.legacy != "" {
-						want = append([]string{base + test.legacy}, want...)
-					}
-				}
 				provider := eolFixture(t, base, func(r *http.Request) *http.Response {
 					require.Equal(t, http.MethodGet, r.Method)
 					got = append(got, r.URL.String())
@@ -80,10 +91,6 @@ func TestEndOfLifeReleaseRoutes(t *testing.T) {
 				out, err := provider.Lookup(t.Context(), Batch{Components: []Component{c}})
 				require.NoError(t, err)
 				require.Equal(t, want, got)
-				scope := Upstream
-				if c.Type == OS {
-					scope = DistributionOwner
-				}
 				require.Equal(t, []Finding{{ID: "i", Status: Supported, Scope: scope, EOLDate: "2030-05-01", Source: "endoflife"}}, out.Findings)
 			}
 		})
@@ -92,8 +99,9 @@ func TestEndOfLifeReleaseRoutes(t *testing.T) {
 
 func TestEndOfLifeOnly404TriesAlias(t *testing.T) {
 	for _, test := range []struct {
-		code, calls  int
-		body, status string
+		code, calls int
+		body        string
+		status      Status
 	}{
 		{200, 1, `{"result":{"isEol":true,"isMaintained":true,"eolFrom":null}}`, EOL},
 		{200, 1, `{"result":{"isMaintained":false}}`, Unknown},
@@ -116,7 +124,7 @@ func TestEndOfLifeOnly404TriesAlias(t *testing.T) {
 			require.Len(t, out.Errors, 1)
 			require.Empty(t, out.Findings)
 		} else {
-			require.Equal(t, []Finding{{ID: "os", Status: test.status, Scope: DistributionOwner, Source: "endoflife"}}, out.Findings)
+			require.Equal(t, []Finding{{ID: "os", Status: test.status, Scope: DistributionScope, Source: "endoflife"}}, out.Findings)
 		}
 	}
 }
@@ -128,6 +136,11 @@ func TestEndOfLifeNoUnmappedRequests(t *testing.T) {
 	})
 	batch := Batch{Components: []Component{
 		{Type: OS, Name: "custom", Version: "17"},
+		{Type: OS, Name: "python", Version: "3.12"},
+		{Type: Runtime, Name: "debian", Version: "12"},
+		{Type: Runtime, Name: "python", Version: "3"},
+		{Type: Runtime, Name: "dotnet", Version: "2"},
+		{Type: Runtime, Name: "nodejs", Version: "0"},
 		{Type: OS, Name: "debian", Version: "confidential"},
 		{Type: OS, Name: "alpine", Version: "3.18/../../foo"},
 		{Type: Runtime, Name: "../go", Version: "1.24.3"},
@@ -149,6 +162,7 @@ func TestEndOfLifeNoUnmappedRequests(t *testing.T) {
 func TestEndOfLifeProductsBoundary(t *testing.T) {
 	for _, base := range []string{
 		"//host/products", "file:///tmp", "https://user@mirror.example/x", mirrorProducts + "?x", mirrorProducts + "#frag",
+		mirrorProducts + "/x//y", mirrorProducts + "/%41", mirrorProducts + "/%20", mirrorProducts + "/.",
 		mirrorProducts + "/..", mirrorProducts + "/%2e%2e/x", mirrorProducts + "/%252e%252e/", mirrorProducts + `/x\..\y`, "https://mirror.example//",
 	} {
 		_, err := newEndOfLife(base)
@@ -217,7 +231,7 @@ func TestEndOfLifeCatalog(t *testing.T) {
 		require.Empty(t, out.Errors)
 		require.Len(t, out.Findings, len(batch.Components))
 		require.Equal(t, "2026-04-07", out.Findings[0].EOLDate)
-		for i, want := range []string{EOL, Supported, Supported, EOL, Unknown, Unknown, Unknown, Unknown, Unknown, Unknown} {
+		for i, want := range []Status{EOL, Supported, Supported, EOL, Unknown, Unknown, Unknown, Unknown, Unknown, Unknown} {
 			require.Equal(t, want, out.Findings[i].Status, batch.Components[i].ID)
 			require.Equal(t, Upstream, out.Findings[i].Scope)
 		}
@@ -245,7 +259,7 @@ func TestEndOfLifeRetryBudget(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, 1500*time.Millisecond, time.Since(start))
 		require.Equal(t, 3, calls)
-		require.Equal(t, []Finding{{ID: "done", Scope: DistributionOwner, Source: "endoflife", Status: EOL}}, out.Findings)
+		require.Equal(t, []Finding{{ID: "done", Scope: DistributionScope, Source: "endoflife", Status: EOL}}, out.Findings)
 
 		// The interrupted lookup must not poison a later image's answer.
 		out, err = p.Lookup(t.Context(), Batch{Components: []Component{{ID: "next", Type: Runtime, Name: "python", Version: "3.7.2"}}})
@@ -306,4 +320,31 @@ func TestEndOfLifeMissingCatalog(t *testing.T) {
 		{ID: "b", Scope: Upstream, Source: "endoflife", Status: Unknown},
 	}, out.Findings)
 	require.Equal(t, []string{mirrorProducts + "/full"}, urls)
+}
+
+func TestEndOfLifeCatalogIdentity(t *testing.T) {
+	const catalog = `{"result":[
+  {"name":"custom","identifiers":[{"type":"purl","id":"pkg:rpm/fedora/tool?repository_url=mirror&tag_id=abc"}],
+    "releases":[{"name":"3","isEol":true},{"name":"3","isEol":false},{"name":"3.2","isEol":false}]},
+  {"name":"ignored","identifiers":[{"type":"purl","id":"pkg:rpm/fedora/tool@3.2"},{"type":"purl","id":"pkg:rpm/fedora/tool#src"}],
+    "releases":[{"name":"3","isEol":true}]}
+ ]}`
+	p := eolFixture(t, mirrorProducts, func(r *http.Request) *http.Response {
+		require.Equal(t, mirrorProducts+"/full", r.URL.String())
+		return providerReply(200, catalog)
+	})
+	out, err := p.Lookup(t.Context(), Batch{Distribution: &Distribution{ID: "fedora"}, Components: []Component{
+		{ID: "scoped", Type: OSPackage, PURL: "pkg:rpm/tool?arch=x86_64&repository_url=mirror&tag_id=abc", Version: "1:3.2.1-4.fc42"},
+		{ID: "other-tag", Type: OSPackage, PURL: "pkg:rpm/tool?repository_url=mirror&tag_id=def", Version: "3.2"},
+		{ID: "other-repo", Type: OSPackage, PURL: "pkg:rpm/tool?repository_url=elsewhere&tag_id=abc", Version: "3.2"},
+		{ID: "unqualified", Type: OSPackage, PURL: "pkg:rpm/tool", Version: "3.2"},
+		{ID: "other-distro", Type: OSPackage, PURL: "pkg:rpm/other/tool?repository_url=mirror&tag_id=abc", Version: "3.2"},
+	}})
+	require.NoError(t, err)
+	require.Empty(t, out.Errors)
+	require.Len(t, out.Findings, 5)
+	require.Equal(t, Supported, out.Findings[0].Status)
+	for _, f := range out.Findings[1:] {
+		require.Equal(t, Unknown, f.Status, f.ID)
+	}
 }

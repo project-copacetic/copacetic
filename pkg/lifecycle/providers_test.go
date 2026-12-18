@@ -17,7 +17,7 @@ func (fn lookupFunc) Lookup(ctx context.Context, batch Batch) (LookupResult, err
 }
 
 func TestProviderSelection(t *testing.T) {
-	p, err := NewProviders(nil, "", true)
+	p, err := NewRun(nil, "", true)
 	require.NoError(t, err)
 	require.Len(t, p.selected, 1)
 	require.Equal(t, "endoflife", p.selected[0].name)
@@ -27,7 +27,7 @@ func TestProviderSelection(t *testing.T) {
 	old := log.StandardLogger().Out
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(old) })
-	p, err = NewProviders([]string{" mirror-1, depsdev ", "depsdev,mirror-1, 2_Org"}, "invalid", true)
+	p, err = NewRun([]string{" mirror-1, depsdev ", "depsdev,mirror-1, 2_Org"}, "invalid", true)
 	require.NoError(t, err)
 	require.Contains(t, logs.String(), "--eol-api-url")
 	var selected []string
@@ -36,23 +36,23 @@ func TestProviderSelection(t *testing.T) {
 	}
 	require.Equal(t, []string{"mirror-1", "depsdev", "2_Org"}, selected)
 
-	p, err = NewProviders([]string{"none"}, "invalid", false)
+	p, err = NewRun([]string{"none"}, "invalid", false)
 	require.NoError(t, err)
 	require.True(t, p.Disabled())
 	require.Equal(t, LookupResult{APIVersion: APIVersion}, p.Lookup(t.Context(), Batch{Components: []Component{{ID: "os", Type: OS}}}))
 
 	for _, name := range []string{"", " ", "a,,b", "b,", "-a", "_a", "../cmd", `x\y`, "x.sh", "a;b", "x y", "ü", "none,other", "depsdev,none"} {
-		_, err := NewProviders([]string{name}, "", false)
+		_, err := NewRun([]string{name}, "", false)
 		require.Error(t, err, "name %q", name)
 	}
 	for _, name := range []string{"none", "depsdev", "depsdev,depsdev"} {
-		_, err := NewProviders([]string{name}, "", true)
+		_, err := NewRun([]string{name}, "", true)
 		require.ErrorContains(t, err, "--exit-on-eol")
 	}
 }
 
 func TestProvidersDepsDevSkipsOSAndRuntime(t *testing.T) {
-	p, err := NewProviders([]string{"depsdev"}, "", false)
+	p, err := NewRun([]string{"depsdev"}, "", false)
 	require.NoError(t, err)
 	var calls []Batch
 	p.selected[0].impl = lookupFunc(func(_ context.Context, batch Batch) (LookupResult, error) {
@@ -91,7 +91,7 @@ func TestProvidersDispatchConcurrentlyAndKeepPartialResults(t *testing.T) {
 		<-ctx.Done()
 		return LookupResult{Findings: []Finding{{ID: "one", Scope: Vendor, Status: Deprecated}}}, ctx.Err()
 	})
-	p := &Providers{selected: []*cachedProvider{newCachedProvider("fast", fast), newCachedProvider("slow", slow)}}
+	p := &Run{selected: []*cachedProvider{newCachedProvider("fast", fast), newCachedProvider("slow", slow)}}
 	r := p.Lookup(ctx, Batch{Components: []Component{{ID: "one", Name: "a"}, {ID: "two", Name: "b"}}})
 	require.Equal(t, APIVersion, r.APIVersion)
 	require.Equal(t, []Finding{

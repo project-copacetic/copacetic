@@ -147,12 +147,12 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	}
 	image := opts.Image
 	if opts.Lifecycle == nil {
-		providers, err := lifecycle.NewProviders(nil, opts.EOLAPIBaseURL, opts.ExitOnEOL)
+		providers, err := lifecycle.NewRun(nil, opts.EOLAPIBaseURL, opts.ExitOnEOL)
 		if err != nil {
 			return err
 		}
 		job := *opts
-		job.Lifecycle = &lifecycle.Run{Providers: providers}
+		job.Lifecycle = providers
 		opts = &job
 	}
 

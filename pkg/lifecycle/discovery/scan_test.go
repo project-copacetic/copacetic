@@ -1,8 +1,8 @@
 package discovery
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +14,8 @@ import (
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/stretchr/testify/require"
 	fstypes "github.com/tonistiigi/fsutil/types"
+
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 )
 
 type directoryReference struct {
@@ -74,38 +76,38 @@ type countingDetector struct{ calls int }
 
 func (d *countingDetector) Detect(context.Context, io.ReaderAt, int64) ([]Component, error) {
 	d.calls++
-	return []Component{{Name: "go", Type: "runtime", Version: "go1.24.3"}}, nil
+	return []Component{{Name: "go", Type: lifecycle.Runtime, Version: "go1.24.3"}}, nil
 }
 
 func TestLifecycleVerifiedDigestBeforeBinaryReuse(t *testing.T) {
 	d := new(countingDetector)
-	s := newScanner()
+	var s metadata
 	s.detectors = []BinaryDetector{d}
 	for _, item := range []struct{ path, suffix string }{{"/a", "a"}, {"/data/.x/duplicate", "a"}, {"/b", "b"}} {
 		data := []byte("\x7fELF" + item.suffix)
-		s.inspect(t.Context(), item.path, 0o600, int64(len(data)), bytes.NewReader(data))
+		inspectMetadata(t, &s, item.path, data)
 	}
-	inv := s.finish(nil)
+	inv := s.result()
 	require.Equal(t, 2, d.calls)
 	require.Len(t, inv.Components, 3)
 	require.Equal(t, []string{"/data/.x/duplicate"}, inv.Components[1].Paths)
 }
 
 func TestLifecycleRuntimeCopiesKeepIndependentEvidence(t *testing.T) {
-	s := newScanner()
+	var s metadata
 	// Identical dynamic launchers get a version only from their own installation.
 	binary := metadataELF("\x00Py_Main\x00")
 	for _, name := range []string{"/usr/bin/python3.10", "/opt/python3.11", "/app/unknown"} {
-		s.inspect(t.Context(), name, 0o600, int64(len(binary)), bytes.NewReader(binary))
+		inspectMetadata(t, &s, name, binary)
 	}
 	for name, data := range map[string]string{
 		"/app/test.runtimeconfig.json": includedConfig,
 		"/app/test.deps.json":          `{"libraries":{"runtimepack.Microsoft.NETCore.App.Runtime.linux-x64/8.0.11":{"type":"runtimepack"}}}`,
 		"/opt/test.runtimeconfig.json": includedConfig,
 	} {
-		s.inspect(t.Context(), name, 0o600, int64(len(data)), bytes.NewReader([]byte(data)))
+		inspectMetadata(t, &s, name, []byte(data))
 	}
-	inv := s.finish(nil)
+	inv := s.result()
 	require.Len(t, inv.Components, 4)
 	require.Equal(t, "3.10", inv.Components[0].Version)
 	require.Equal(t, "3.11", inv.Components[1].Version)
@@ -131,49 +133,51 @@ func TestLifecycleBundleCopiesKeepPathsAndOwnership(t *testing.T) {
 	require.ElementsMatch(t, worker.Components, gateway.Components)
 	require.Empty(t, worker.Gaps)
 	require.Empty(t, gateway.Gaps)
-	owners := map[string]string{}
+	owners := map[string]lifecycle.Owner{}
 	for _, c := range worker.Components {
 		if c.Name == "dotnet" {
 			owners[c.Paths[0]] = c.Owner
 		}
 	}
-	require.Equal(t, map[string]string{"/srv/.cache/worker": "distribution", "/opt/copy": ""}, owners)
+	require.Equal(t, map[string]lifecycle.Owner{"/srv/.cache/worker": lifecycle.DistributionOwner, "/opt/copy": ""}, owners)
 }
 
 func TestLifecycleBinaryCacheSharesInventoryLimit(t *testing.T) {
-	s := newScanner()
+	var s metadata
 	s.detectors = []BinaryDetector{new(countingDetector)}
-	s.meta.retained = maxRetainedBytes - 100
+	s.retained = maxRetainedBytes - 100
 	data := []byte("\x7fELF data")
-	s.inspect(t.Context(), "/worker", 0o600, int64(len(data)), bytes.NewReader(data))
+	inspectMetadata(t, &s, "/worker", data)
 	require.Empty(t, s.binaries)
-	require.Empty(t, s.meta.components)
-	require.Len(t, s.inv.Gaps, 1)
-	require.Contains(t, s.inv.Gaps[0], errMetadataLimit.Error())
+	require.Empty(t, s.Components)
+	require.Len(t, s.Gaps, 1)
+	require.Contains(t, s.Gaps[0], errMetadataLimit.Error())
 }
 
 func TestLifecycleExecutableGapsWaitForPackageOwnership(t *testing.T) {
 	for _, owned := range []bool{false, true} {
-		s := newScanner()
+		var s metadata
 		binary := metadataELF("ordinary utility")
 		var list strings.Builder
 		for i := range 150 {
 			name := fmt.Sprintf("/usr/bin/tool%03d", i)
-			s.inspect(t.Context(), name, 0o755, int64(len(binary)), bytes.NewReader(binary))
+			inspectMetadata(t, &s, name, binary)
 			fmt.Fprintln(&list, name)
 		}
 		if owned {
-			s.inspect(t.Context(), dpkgInfo+"tools.list", 0o644, int64(list.Len()), strings.NewReader(list.String()))
+			inspectMetadata(t, &s, dpkgInfo+"tools.list", []byte(list.String()))
 		}
 		status := "Package: tools\nVersion: 1.0\nStatus: install ok installed\n\nPackage: damaged\nVersion: 1\nStatus: bogus\n"
-		s.inspect(t.Context(), dpkgStatus, 0o644, int64(len(status)), strings.NewReader(status))
-		inv := s.finish(nil)
+		inspectMetadata(t, &s, dpkgStatus, []byte(status))
+		inv := s.result()
 		require.NotEmpty(t, inv.Gaps)
 		require.Contains(t, inv.Gaps[0], dpkgStatus)
 		if owned {
 			require.Len(t, inv.Gaps, 1)
 		} else {
-			require.Contains(t, inv.Gaps[1], "unidentified executable")
+			require.Len(t, inv.Gaps, 101)
+			require.Contains(t, inv.Gaps[1], "/usr/bin/tool000: unidentified executable")
+			require.Equal(t, "Additional inspection gaps omitted.", inv.Gaps[100])
 		}
 	}
 }
@@ -207,9 +211,9 @@ func TestLifecycleLargeFilesUseBoundedProbes(t *testing.T) {
 	}{{"shared", shared, 0}, {"bundle", bundle, 2}} {
 		t.Run(test.name, func(t *testing.T) {
 			r := &sparseProbe{prefix: test.data}
-			s := newScanner()
-			s.inspect(t.Context(), "/data/blob", 0o644, 4<<30, r)
-			inv := s.finish(nil)
+			var s metadata
+			require.NoError(t, s.file(t.Context(), "/data/blob", 0o644, io.NewSectionReader(r, 0, 4<<30)))
+			inv := s.result()
 			require.Empty(t, inv.Gaps)
 			require.Len(t, inv.Components, test.want)
 			require.Less(t, r.read, 4<<20)
@@ -221,8 +225,12 @@ func TestLifecycleLargeFilesUseBoundedProbes(t *testing.T) {
 func TestLifecycleWorkerReturnsInventoryOnDeadline(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(workerDeadlineEnv, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano))
-	inv, err := workerInventory(root)
+	out := filepath.Join(t.TempDir(), "inventory.json")
+	require.NoError(t, runWorker(root, out))
+	data, err := os.ReadFile(out)
 	require.NoError(t, err)
+	var inv Inventory
+	require.NoError(t, json.Unmarshal(data, &inv))
 	require.Len(t, inv.Gaps, 1)
 	require.Contains(t, inv.Gaps[0], context.DeadlineExceeded.Error())
 }

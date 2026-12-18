@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	scanutils "github.com/aquasecurity/trivy/pkg/scan/utils"
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -633,18 +634,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 			if location == "" && r.Class == trivyTypes.ClassLangPkg && strings.Contains(r.Target, "/") {
 				location = r.Target
 			}
-			var purl string
-			if pkg.Identifier.PURL != nil {
-				purl = pkg.Identifier.PURL.ToString()
-			}
-			version := pkg.Version
-			if pkg.Release != "" {
-				version += "-" + pkg.Release
-			}
-			if pkg.Epoch > 0 {
-				version = strconv.Itoa(pkg.Epoch) + ":" + version
-			}
-			updates.Packages = append(updates.Packages, unversioned.ReportPackage{PURL: purl, Name: pkg.Name, Version: version, Path: location})
+			updates.Packages = append(updates.Packages, unversioned.ReportPackage{
+				PURL: pkg.Identifier.PURL, Name: pkg.Name, Version: scanutils.FormatVersion(*pkg), Path: location,
+			})
 		}
 
 		// Process OS packages

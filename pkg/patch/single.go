@@ -192,69 +192,36 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 
-	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
-
+	// Multi-platform inputs were assessed together before starting workers.
 	target := &lifecycleTarget{platform: &targetPlatform, updates: updates}
-	singleLifecycle := func(bk buildkitBuildClient, unavailable error) error {
-		// Multi-platform inputs were checked together before starting workers.
-		if multiPlatform {
-			return nil
-		}
-		err := lifecyclePreflight(ctx, opts, bk, []*lifecycleTarget{target}, unavailable)
-		if target.native {
-			return errors.Join(errNativeChiselTargetedPatch, err)
-		}
-		return err
+	bkClient, connectErr := bkNewClient(ctx, bkOpts)
+	if connectErr == nil {
+		defer bkClient.Close()
+	} else if reportFile == "" || !updates.Empty() {
+		return nil, connectErr
 	}
-
-	// Create the BuildKit client after report parsing to preserve parse-error
-	// behavior, then run a shell-less native Chisel preflight before handling an
-	// otherwise empty report.
-	bkClient, err := bkNewClient(ctx, bkOpts)
-	if err != nil {
-		if reportFile != "" && reportHasNoUpdates {
-			if policyErr := singleLifecycle(nil, err); policyErr != nil {
-				return nil, policyErr
-			}
-			log.Debugf("Unable to create a BuildKit client to preflight an empty report for native Chisel metadata: %v", err)
-			res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
-			if err != nil {
-				return nil, err
-			}
-			res.Summary = updates.CombinedSummary()
-			return res, types.ErrNoUpdatesFound
-		}
-		return nil, err
-	}
-	defer bkClient.Close()
-
-	// Resolve image reference
 	ref := ""
 	if sourceRef != nil {
 		ref = resolveImageReference(sourceRef)
 	}
-	if reportHasNoUpdates {
+	if updates.Empty() {
 		target.image = ref
-		if err := singleLifecycle(bkClient, nil); err != nil {
-			return nil, err
+		if !multiPlatform {
+			err = lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}, connectErr)
+			if target.chisel == nativeChisel {
+				return nil, errors.Join(errNativeChiselTargetedPatch, err)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
-	}
-	if reportFile != "" && reportHasNoUpdates && !target.chiselChecked {
-		if err := rejectTargetedNativeChiselPatch(ctx, bkClient, ref, &targetPlatform.Platform, opts.OCISource); err != nil {
-			// Preserve the historical ErrNoUpdatesFound result for non-native
-			// empty reports when BuildKit is unavailable to perform the preflight.
-			// A positively identified native image always returns the exact
-			// targeted-patching error.
+		// Only a positive native Chisel identification rejects an empty report.
+		if reportFile != "" && connectErr == nil && target.chisel == unchecked {
+			err = rejectTargetedNativeChiselPatch(ctx, bkClient, ref, &targetPlatform.Platform, opts.OCISource)
 			if errors.Is(err, errNativeChiselTargetedPatch) {
 				return nil, err
 			}
-			log.Debugf("Unable to preflight an empty report for native Chisel metadata: %v", err)
 		}
-	}
-
-	// Keep the existing empty-report behavior for non-native images. Native
-	// images have already returned the targeted-patching error above.
-	if reportHasNoUpdates {
 		res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
 		if err != nil {
 			return nil, err
@@ -358,11 +325,13 @@ func patchSingleArchImageWithSourceAndUpdates(
 		}
 	}
 
-	if buildkitImageRef != nil {
-		target.image = buildkitImageRef.String()
-	}
-	if err := singleLifecycle(bkClient, nil); err != nil {
-		return nil, err
+	if !multiPlatform {
+		if buildkitImageRef != nil {
+			target.image = buildkitImageRef.String()
+		}
+		if err := lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}, nil); err != nil {
+			return nil, err
+		}
 	}
 
 	// Create pipes for Docker export

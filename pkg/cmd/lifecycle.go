@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 )
@@ -14,33 +13,20 @@ func lifecycleDestination(name, report string, protected ...string) (string, err
 	if name == "" {
 		return "", nil
 	}
-	target, err := ocilayout.ResolveWritePath(name)
+	target, err := ocilayout.ReportFile(name, "lifecycle")
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(target)
-	if err != nil && !os.IsNotExist(err) {
-		return "", err
-	}
-	if info != nil && !info.Mode().IsRegular() {
-		return "", fmt.Errorf("lifecycle output %q must be a regular file", name)
-	}
-	if _, err := os.Stat(filepath.Dir(target)); err != nil {
-		return "", err
-	}
-	if report != "" {
-		protected = append(protected, report)
-		// The report loader reads each non-directory entry, following any
-		// symlink to a scanner artifact outside the report directory.
-		if dir, err := os.Stat(report); err == nil && dir.IsDir() {
-			entries, err := os.ReadDir(report)
-			if err != nil {
-				return "", err
-			}
-			for _, entry := range entries {
-				if !entry.IsDir() {
-					protected = append(protected, report+string(filepath.Separator)+entry.Name())
-				}
+	protected = append(protected, report)
+	// Directory entries may be symlinks to reports outside the directory.
+	if dir, err := os.Stat(report); err == nil && dir.IsDir() {
+		entries, err := os.ReadDir(report)
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				protected = append(protected, report+string(os.PathSeparator)+entry.Name())
 			}
 		}
 	}
@@ -52,8 +38,7 @@ func lifecycleDestination(name, report string, protected ...string) (string, err
 		if err != nil {
 			return "", err
 		}
-		existing, _ := os.Stat(dest)
-		if ocilayout.PathsOverlap(target, dest) || (info != nil && existing != nil && os.SameFile(info, existing)) {
+		if ocilayout.PathsOverlap(target, dest) {
 			return "", fmt.Errorf("--lifecycle-output must not overlap an input report, configuration file, working folder, VEX output or OCI layout: %q and %q", name, other)
 		}
 	}
