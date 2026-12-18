@@ -17,12 +17,12 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
-	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
 // for testing.
@@ -146,10 +146,14 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		}
 	}
 	image := opts.Image
-	// Configure EOL API if provided
-	if opts.EOLAPIBaseURL != "" {
-		utils.SetEOLAPIBaseURL(opts.EOLAPIBaseURL)
-		log.Debugf("Configured EOL API base URL: %s", opts.EOLAPIBaseURL)
+	if opts.Lifecycle == nil {
+		providers, err := lifecycle.NewProviders(nil, opts.EOLAPIBaseURL, opts.ExitOnEOL)
+		if err != nil {
+			return err
+		}
+		job := *opts
+		job.Lifecycle = &lifecycle.Run{Providers: providers}
+		opts = &job
 	}
 
 	reportPath := opts.Report
@@ -173,13 +177,16 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if err := source.ValidateTempDir(os.TempDir()); err != nil {
 			return err
 		}
-		for _, path := range []string{opts.Output, opts.WorkingFolder} {
+		for _, path := range []string{opts.Output, opts.LifecycleOutput, opts.WorkingFolder} {
 			if err := source.ValidateWritePath(path); err != nil {
 				return err
 			}
 			if err := ocilayout.ValidateOutputWritePath(opts.OCIDir, path); err != nil {
 				return err
 			}
+		}
+		if err := source.ValidateNotInputFile(opts.LifecycleOutput); err != nil {
+			return err
 		}
 		if opts.Output != "" {
 			// The VEX writer stages a new file beside its destination. Use the

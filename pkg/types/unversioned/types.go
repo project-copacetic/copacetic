@@ -7,7 +7,15 @@ type PatchSummary struct {
 	Skipped int `json:"skipped"` // vulns with no fix or fix excluded by patch-level
 }
 
+// ReportPackage retains scanner inventory for input verification. It is not
+// an update candidate and never appears in the scanner plugin or VEX wire formats.
+type ReportPackage struct {
+	PURL, Name, Version, Path string
+}
+
 type UpdateManifest struct {
+	ImageID        string             `json:"-"`
+	Packages       []ReportPackage    `json:"-"`
 	Metadata       Metadata           `json:"metadata"`
 	OSUpdates      UpdatePackages     `json:"osupdates"`
 	LangUpdates    LangUpdatePackages `json:"langupdates"`

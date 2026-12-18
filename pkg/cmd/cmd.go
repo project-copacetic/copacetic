@@ -12,6 +12,7 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/bulk"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -53,6 +54,8 @@ type patchArgs struct {
 	forceCompression    bool
 	eolAPIBaseURL       string
 	exitOnEOL           bool
+	lifecycleProviders  []string
+	lifecycleOutput     string
 	configFile          string
 	chiselRelease       string
 	chartRegistry       string
@@ -73,7 +76,7 @@ func NewPatchCmd() *cobra.Command {
 copa patch -i example.com/acme/app:1.0 --input-oci-layout ./input-layout --oci-dir ./patched-layout (OCI Layout Input)
 copa patch --config copa-bulk-config.yaml --push (Bulk Image Patching)
 copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/stakater/charts --chart-registry oci://ghcr.io/myorg/charts --push (Single Chart Patching)`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (runErr error) {
 			// Validate library patch level
 			if err := validateLibraryPatchLevel(ua.libraryPatchLevel, ua.pkgTypes); err != nil {
 				return err
@@ -170,6 +173,30 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			providers, err := lifecycle.NewProviders(ua.lifecycleProviders, ua.eolAPIBaseURL, ua.exitOnEOL)
+			if err != nil {
+				return err
+			}
+			opts.Lifecycle = &lifecycle.Run{Providers: providers}
+			opts.LifecycleOutput, err = lifecycleDestination(ua.lifecycleOutput, ua.report, ua.output, ua.ociDir, ua.configFile)
+			if err != nil {
+				return fmt.Errorf("validate lifecycle output: %w", err)
+			}
+			if opts.LifecycleOutput != "" {
+				defer func() {
+					if runErr != nil && !opts.Lifecycle.HasResults() {
+						return
+					}
+					if err := opts.Lifecycle.Write(opts.LifecycleOutput); err != nil {
+						// A failed report write is not a successful no-update exit.
+						if errors.Is(runErr, types.ErrNoUpdatesFound) {
+							runErr = nil
+						}
+						runErr = errors.Join(runErr, fmt.Errorf("write lifecycle output: %w", err))
+					}
+				}()
+			}
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
@@ -228,7 +255,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			"If platform flag is used, only specified platforms are patched and the rest are preserved. If not specified, all platforms present in the image are patched.")
 	flags.StringVarP(&ua.loader, "loader", "l", "", "Loader to use for loading images. Options: 'docker', 'podman', or empty for auto-detection based on buildkit address")
 	flags.StringVar(&ua.eolAPIBaseURL, "eol-api-url", "", "EOL API base URL, defaults to 'https://endoflife.date/api/v1/products'")
-	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Exit with error when EOL (End of Life) operating system is detected")
+	flags.StringArrayVar(&ua.lifecycleProviders, "lifecycle-providers", nil, "Lifecycle providers (repeat or comma-separate): endoflife (default), depsdev, plugin name, or none")
+	flags.StringVar(&ua.lifecycleOutput, "lifecycle-output", "", "Write a JSON lifecycle report for the input images, separately from VEX")
+	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Stop before patching if any selected platform has a confirmed EOL operating system, including with a report")
 	flags.StringVar(&ua.progress, "progress", "auto", "Set the buildkit display mode (auto, plain, tty, quiet or rawjson). Set to quiet to discard all output.")
 	flags.StringVar(&ua.compression, "compression", patch.DefaultLocalExportCompression,
 		"Layer compression for patched-platform local export (BuildKit values such as 'uncompressed', 'gzip', 'estargz', or 'zstd')")

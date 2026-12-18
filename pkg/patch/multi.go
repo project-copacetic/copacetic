@@ -238,6 +238,10 @@ func patchPreparedMultiPlatformImage(
 		}
 	}
 
+	if err := preflightPlatformLifecycle(ctx, opts, platforms, patchInputs); err != nil {
+		return err
+	}
+
 	// Display styled patching plan before starting
 	plan := buildPatchingPlan(opts, platforms)
 	fmt.Fprintln(os.Stderr, tui.RenderPatchingPlan(plan))

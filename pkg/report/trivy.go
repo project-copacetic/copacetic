@@ -581,6 +581,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	}
 
 	updates := unversioned.UpdateManifest{
+		ImageID: report.Metadata.ImageID,
 		Metadata: unversioned.Metadata{
 			OS: unversioned.OS{
 				Type:    osType,
@@ -624,6 +625,27 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 
 	for i := range report.Results {
 		r := &report.Results[i]
+
+		// Keep inventory even for a clean scan and before package-type filtering.
+		for j := range r.Packages {
+			pkg := &r.Packages[j]
+			location := pkg.FilePath
+			if location == "" && r.Class == trivyTypes.ClassLangPkg && strings.Contains(r.Target, "/") {
+				location = r.Target
+			}
+			var purl string
+			if pkg.Identifier.PURL != nil {
+				purl = pkg.Identifier.PURL.ToString()
+			}
+			version := pkg.Version
+			if pkg.Release != "" {
+				version += "-" + pkg.Release
+			}
+			if pkg.Epoch > 0 {
+				version = strconv.Itoa(pkg.Epoch) + ":" + version
+			}
+			updates.Packages = append(updates.Packages, unversioned.ReportPackage{PURL: purl, Name: pkg.Name, Version: version, Path: location})
+		}
 
 		// Process OS packages
 		if includeOS && r.Class == "os-pkgs" {

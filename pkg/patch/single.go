@@ -194,12 +194,24 @@ func patchSingleArchImageWithSourceAndUpdates(
 
 	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
 
+	target := &lifecycleTarget{platform: &targetPlatform, updates: updates}
+	singleLifecycle := func(bk buildkitBuildClient, unavailable error) error {
+		// Multi-platform inputs were checked together before starting workers.
+		if multiPlatform {
+			return nil
+		}
+		return lifecyclePreflight(ctx, opts, bk, []*lifecycleTarget{target}, unavailable)
+	}
+
 	// Create the BuildKit client after report parsing to preserve parse-error
 	// behavior, then run a shell-less native Chisel preflight before handling an
 	// otherwise empty report.
 	bkClient, err := bkNewClient(ctx, bkOpts)
 	if err != nil {
 		if reportFile != "" && reportHasNoUpdates {
+			if policyErr := singleLifecycle(nil, err); policyErr != nil {
+				return nil, policyErr
+			}
 			log.Debugf("Unable to create a BuildKit client to preflight an empty report for native Chisel metadata: %v", err)
 			res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
 			if err != nil {
@@ -217,7 +229,13 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if sourceRef != nil {
 		ref = resolveImageReference(sourceRef)
 	}
-	if reportFile != "" && reportHasNoUpdates {
+	if reportHasNoUpdates {
+		target.image = ref
+		if err := singleLifecycle(bkClient, nil); err != nil {
+			return nil, err
+		}
+	}
+	if reportFile != "" && reportHasNoUpdates && !target.chiselChecked {
 		if err := rejectTargetedNativeChiselPatch(ctx, bkClient, ref, &targetPlatform.Platform, opts.OCISource); err != nil {
 			// Preserve the historical ErrNoUpdatesFound result for non-native
 			// empty reports when BuildKit is unavailable to perform the preflight.
@@ -336,6 +354,13 @@ func patchSingleArchImageWithSourceAndUpdates(
 		}
 	}
 
+	if buildkitImageRef != nil {
+		target.image = buildkitImageRef.String()
+	}
+	if err := singleLifecycle(bkClient, nil); err != nil {
+		return nil, err
+	}
+
 	// Create pipes for Docker export
 	pipeR, pipeW := io.Pipe()
 
@@ -417,7 +442,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, toolchainPatchLevel, goVCSURL, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -831,6 +856,10 @@ func prepareOCISourceSolve(solveOpt *client.SolveOpt, source *ocilayout.Source) 
 	}
 }
 
+func hasNativeChiselManifest(ctx context.Context, c gwclient.Client, config *buildkit.Config, platform *ispec.Platform) (bool, error) {
+	return common.StateFileExists(ctx, c, currentSuppliedImageState(config), platform, pkgmgr.NativeChiselManifestPath)
+}
+
 func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuildClient, image string, platform *ispec.Platform, source *ocilayout.Source) error {
 	var manifestExists bool
 	solveOpt := authenticatedSolveOpt()
@@ -843,13 +872,7 @@ func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuild
 			return nil, err
 		}
 
-		manifestExists, err = common.StateFileExists(
-			ctx,
-			c,
-			currentSuppliedImageState(config),
-			platform,
-			pkgmgr.NativeChiselManifestPath,
-		)
+		manifestExists, err = hasNativeChiselManifest(ctx, c, config, platform)
 		if err != nil {
 			return nil, err
 		}
@@ -1055,7 +1078,6 @@ func executePatchBuild(
 	ignoreError bool,
 	reportFile, format, output, patchedImageName string,
 	buildChannel chan *client.SolveStatus,
-	exitOnEOL bool,
 	toolchainPatchLevel string,
 	goVCSURL string,
 	chiselRelease string,
@@ -1110,7 +1132,7 @@ func executePatchBuild(
 			WorkingFolder:        workingFolder,
 			IgnoreError:          ignoreError,
 			ReturnState:          false, // Always solve for Docker export
-			ExitOnEOL:            exitOnEOL,
+			lifecycleChecked:     true,
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
 			ChiselRelease:        chiselRelease,
