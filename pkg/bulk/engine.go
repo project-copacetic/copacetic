@@ -3,6 +3,7 @@ package bulk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -15,7 +16,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
 	"github.com/project-copacetic/copacetic/pkg/helm"
-	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
@@ -527,7 +527,7 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 				jobOpts.ChiselRelease = resolveChiselRelease(config.ChiselRelease, spec.ChiselRelease)
 
 				// Execute the patch operation.
-				err = patch.Patch(ctx, &jobOpts)
+				err = patchImage(ctx, &jobOpts)
 				mu.Lock()
 				jobResult := patchJobStatus{
 					Name:   spec.Name,
@@ -569,7 +569,9 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 
 	var multiErr *multierror.Error
 	for err := range errChan {
-		multiErr = multierror.Append(multiErr, err)
+		if !opts.IgnoreError || errors.Is(err, types.ErrLifecyclePolicy) {
+			multiErr = multierror.Append(multiErr, err)
+		}
 	}
 
 	// Sort results for consistent output.
@@ -586,12 +588,10 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 	if config.ChartTarget != nil && len(chartResolutions) > 0 {
 		if err := generateAndPushPatchedCharts(ctx, chartResolutions, imageMappings, failedSources, &config); err != nil {
 			log.Errorf("Failed to generate/push patched charts: %v", err)
-			multiErr = multierror.Append(multiErr, err)
+			if !opts.IgnoreError {
+				multiErr = multierror.Append(multiErr, err)
+			}
 		}
-	}
-
-	if opts.IgnoreError {
-		return nil
 	}
 	return multiErr.ErrorOrNil()
 }

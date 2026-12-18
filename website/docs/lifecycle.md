@@ -7,7 +7,7 @@ title: Software lifecycle checks
 ## Release notes for CI users
 
 - **New default network activity:** report-driven patches, including empty reports, now contact [endoflife.date](https://endoflife.date/docs/api/v1/) just like comprehensive patches. Copa also looks up known runtime releases and downloads a package catalog when needed. To prevent lifecycle traffic, use `--lifecycle-providers none`. For isolated environments, use a mirror or select only an internal plugin.
-- **New failure condition:** `-r report.json --exit-on-eol` now fails when any selected platform has a confirmed EOL operating system, even if there are no fixes. Previously the flag only applied without a report. Remove the flag to warn instead. `--ignore-errors` does not override this policy. Runtime and package findings are advisory.
+- **New failure condition:** `-r report.json --exit-on-eol` now fails when any selected platform has a confirmed EOL operating system, even if there are no fixes. Previously the flag only applied without a report. Remove the flag to warn instead. `--ignore-errors` does not override this policy, including in bulk and chart mode. A chart that references a blocked image is not published. Runtime and package findings are advisory.
 
 ```sh
 # Save the lifecycle assessment, separate from any VEX document.
@@ -37,17 +37,17 @@ Repeat `--lifecycle-providers` or separate names with commas. An explicit list r
 
 Copa checks selected Linux platforms in registry, daemon and OCI layout inputs. Bulk and chart runs include only image jobs that reach patching. The BuildKit frontend is unchanged. Copa inspects the supplied filesystem, including previous patches, without executing target programs. A static Linux CLI can run the inventory reader on the BuildKit worker with a read-only mount; otherwise Copa uses bounded gateway reads. Scanning may read additional layers even for an empty vulnerability report.
 
-Copa looks for OS release data, dpkg, RPM, APK and Chisel records, Go build information and modules, .NET shared and bundled runtimes and NuGet manifests, Python interpreters, virtual environments and distributions, and Node.js and npm installations. It searches hidden directories and files without execute permission. Framework references, orphaned Python package directories and `NODE_VERSION` alone are not proof of an installed runtime. Native AOT, stripped metadata and unidentified executables may leave gaps. Copa does not rewrite bundles or perform major upgrades based on these findings.
+Copa looks for OS release data, dpkg, RPM, APK and Chisel records, Go build information and modules, .NET shared and bundled runtimes and NuGet manifests, Python interpreters, virtual environments and distributions, and Node.js and npm installations. It searches hidden directories and files without execute permission. Framework references, orphaned Python package directories and `NODE_VERSION` alone are not proof of an installed runtime. Native AOT, stripped metadata and unidentified executables may leave gaps. An ordinary executable owned by a confirmed installed OS package does not by itself make the scan partial. Copa does not rewrite bundles or perform major upgrades based on these findings.
 
 Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
 
 If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive.
 
-After preparing any input layers required for an OS gate, all platforms share a lifecycle budget of 10% of the patch timeout, capped at 30 seconds, including retries. Copa keeps completed results when checks time out. A failed lifecycle check does not suppress a patch error or turn an otherwise successful empty report into a failure.
+After preparing the layers needed for patching, all platforms share a lifecycle budget of 10% of the patch timeout, capped at 30 seconds, including retries. For an empty report, Copa keeps the filesystem check within that budget and reserves time to check verified OS metadata when `--exit-on-eol` is set. The filesystem walk stops early to leave time to return the inventory and check the components already found. A failed lifecycle check does not suppress a patch error or turn an otherwise successful empty report into a failure.
 
 ## Reading the report
 
-`--lifecycle-output PATH` writes one `v1alpha1` JSON document with a `results` array, sorted by image and platform, even on a no-update or OS policy exit. Keep it separate from `-o` (VEX), the scan report or report directory, the bulk configuration and both OCI layouts. The file contains local paths and may disclose private inventory.
+`--lifecycle-output PATH` writes one `v1alpha1` JSON document with a `results` array, sorted by image and platform, even on a no-update or OS policy exit. Keep it separate from `-o` (VEX), the scan report or report directory, the bulk configuration, `--working-folder` and both OCI layouts. The file contains local paths and may disclose private inventory.
 
 Each entry describes `state: input` and includes `image`, `platform`, an optional `digest`, `components`, `findings`, `gaps` and `errors`. Join findings and provider errors to components using `id` **within that entry**. `inspection` is `complete`, `partial` (discovery gaps), `not-inspected` (filesystem unavailable) or `disabled`. A complete inspection can have unknown support status. Provider errors include a source, ID and reason; they are separate from discovery gaps.
 

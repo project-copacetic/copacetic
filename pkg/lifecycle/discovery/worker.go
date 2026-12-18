@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"time"
 
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
@@ -21,15 +22,16 @@ import (
 )
 
 const (
-	WorkerArg    = "__copa-lifecycle-worker"
-	workerMount  = "copa-lifecycle"
-	workerResult = "/inventory.json"
+	WorkerArg         = "__copa-lifecycle-worker"
+	workerMount       = "copa-lifecycle"
+	workerResult      = "/inventory.json"
+	workerDeadlineEnv = "COPA_LIFECYCLE_WORKER_DEADLINE"
 )
 
 // Worker runs only as a separate invocation in an isolated BuildKit exec. It
 // never receives provider configuration, credentials, or the patch report.
 func Worker() error {
-	inv, err := ScanRoot(context.Background(), "/target")
+	inv, err := workerInventory("/target")
 	if err != nil {
 		return err
 	}
@@ -38,6 +40,22 @@ func Worker() error {
 		return err
 	}
 	return errors.Join(json.NewEncoder(f).Encode(inv), f.Close())
+}
+
+// Stop the walk before BuildKit cancels the exec so the worker can encode
+// completed observations and return them along with the interruption gap.
+func workerInventory(root string) (Inventory, error) {
+	ctx := context.Background()
+	if raw := os.Getenv(workerDeadlineEnv); raw != "" {
+		deadline, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return Inventory{}, err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	return ScanRoot(ctx, root)
 }
 
 // workerFS exposes just the running executable, not its parent directory.
@@ -90,9 +108,12 @@ func Resolve(ctx context.Context, c gw.Client, state *llb.State, platform *specs
 	return res.SingleRef()
 }
 
-func scanWorker(ctx context.Context, c gw.Client, target *llb.State) (Inventory, error) {
+func scanWorker(ctx context.Context, c gw.Client, target *llb.State, cutoff time.Time) (Inventory, error) {
 	native := specs.Platform{OS: "linux", Architecture: runtime.GOARCH}
 	tool := llb.Local(workerMount, llb.Platform(native)).Network(llb.NetModeNone)
+	if !cutoff.IsZero() {
+		tool = tool.AddEnv(workerDeadlineEnv, cutoff.UTC().Format(time.RFC3339Nano))
+	}
 	out := tool.Run(llb.Args([]string{"/copa", WorkerArg}), llb.ReadonlyRootFS(), llb.Platform(native),
 		llb.AddMount("/target", *target, llb.Readonly), llb.AddMount("/tmp", llb.Scratch(), llb.Tmpfs()),
 		llb.WithCustomName("[copa] Inventory input software")).AddMount("/out", llb.Scratch())
@@ -118,13 +139,24 @@ func scanWorker(ctx context.Context, c gw.Client, target *llb.State) (Inventory,
 }
 
 func Scan(ctx context.Context, c gw.Client, target *llb.State, platform *specs.Platform, worker bool, prepared gw.Reference) (Inventory, error) {
+	// Reserve a fifth of the remaining budget for returning the inventory
+	// and checking it. The outer deadline still bounds the entire solve.
+	cutoff, limited := ctx.Deadline()
+	if limited {
+		cutoff = cutoff.Add(-time.Until(cutoff) / 5)
+	}
 	if worker {
-		inv, err := scanWorker(ctx, c, target)
+		inv, err := scanWorker(ctx, c, target, cutoff)
 		if err == nil {
 			log.Debug("Read lifecycle inventory from BuildKit worker")
 			return inv, nil
 		}
 		log.Debugf("Lifecycle worker unavailable, inspecting via gateway: %v", err)
+	}
+	if limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, cutoff)
+		defer cancel()
 	}
 	if err := ctx.Err(); err != nil {
 		return Inventory{}, err

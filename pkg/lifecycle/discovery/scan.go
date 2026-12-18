@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	gw "github.com/moby/buildkit/frontend/gateway/client"
@@ -19,11 +20,12 @@ import (
 // All formats are probed from bytes, never from a command in the input image.
 // Keep the binary cache separate from the per-installation metadata pass.
 type scanner struct {
-	inv       Inventory
-	meta      metadata
-	binaries  map[[sha256.Size]byte][]Component
-	detectors []BinaryDetector
-	buffer    []byte
+	inv          Inventory
+	meta         metadata
+	binaries     map[[sha256.Size]byte][]Component
+	detectors    []BinaryDetector
+	buffer       []byte
+	unidentified []string
 }
 
 func newScanner() *scanner {
@@ -43,8 +45,24 @@ func (s *scanner) finish(err error) Inventory {
 		s.gap("/", err)
 	}
 	s.meta.finish(&s.inv)
+	// File lists and installed package records can follow the binaries.
+	// Diagnostic slots go to read and parse errors before unknown programs.
+	slices.Sort(s.unidentified)
+	for _, name := range s.unidentified {
+		if _, owned := s.meta.owned[name]; !owned {
+			s.gap(name, fmt.Errorf("unidentified executable"))
+		}
+	}
 	s.inv.Components = combineRuntimeManifests(s.inv.Components)
 	return s.inv
+}
+
+func (s *scanner) unknownExecutable(name string) {
+	if err := s.meta.reserve(16 + len(name)); err != nil {
+		s.gap(name, err)
+		return
+	}
+	s.unidentified = append(s.unidentified, name)
 }
 
 func (s *scanner) add(name string, components []Component) {
@@ -104,15 +122,23 @@ func (s *scanner) inspect(ctx context.Context, name string, mode fs.FileMode, si
 	}
 	if !candidate {
 		if mode.Perm()&0o111 != 0 && !bytes.HasPrefix(header, []byte("#!")) && bytes.IndexByte(header, 0) >= 0 {
-			s.gap(name, fmt.Errorf("unidentified executable"))
+			s.unknownExecutable(name)
 		}
 		return
 	}
-	components, err := s.detect(ctx, r, size)
+	// A shared object can carry Go build information, but isn't a .NET
+	// apphost or an interpreter. Don't transfer the whole object to find out.
+	var components []Component
+	var err error
+	if executable {
+		components, err = s.detect(ctx, r, size)
+	} else {
+		components, err = (GoDetector{}).Detect(ctx, r, size)
+	}
 	if err != nil {
 		s.gap(name, err)
 	} else if len(components) == 0 && executable {
-		s.gap(name, fmt.Errorf("unidentified executable"))
+		s.unknownExecutable(name)
 	}
 	s.add(name, components)
 }
@@ -145,28 +171,21 @@ func binaryHeader(h []byte) (candidate, executable bool) {
 }
 
 func (s *scanner) detect(ctx context.Context, r io.ReaderAt, size int64) ([]Component, error) {
-	// Reuse a bounded buffer so small remote files are transferred once,
-	// not for every detector and every object-header read.
-	n := min(size, 8<<20)
-	if int64(cap(s.buffer)) < n {
-		s.buffer = make([]byte, n)
+	// For small binaries, read once and deduplicate by verified contents.
+	// Large files go directly to bounded format probes; hashing them first
+	// would transfer the entire file, even for a tiny embedded manifest.
+	const maxCachedBinary = 8 << 20
+	if size > maxCachedBinary {
+		return s.probe(ctx, r, size)
 	}
-	hash := sha256.New()
-	for off := int64(0); off < size; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		block := s.buffer[:min(n, size-off)]
-		if _, err := r.ReadAt(block, off); err != nil {
-			return nil, err
-		}
-		hash.Write(block)
-		off += int64(len(block))
+	if int64(cap(s.buffer)) < size {
+		s.buffer = make([]byte, size)
 	}
-	if size == n {
-		r = bytes.NewReader(s.buffer[:n])
+	data := s.buffer[:size]
+	if _, err := r.ReadAt(data, 0); err != nil {
+		return nil, err
 	}
-	key := [sha256.Size]byte(hash.Sum(nil))
+	key := sha256.Sum256(data)
 	if cached, ok := s.binaries[key]; ok {
 		return cached, nil
 	}
@@ -176,24 +195,28 @@ func (s *scanner) detect(ctx context.Context, r io.ReaderAt, size int64) ([]Comp
 	if err := s.meta.reserve(64); err != nil {
 		return nil, err
 	}
-	for _, detector := range s.detectors {
-		components, err := detector.Detect(ctx, r, size)
-		if err != nil {
-			return components, err
-		}
-		if len(components) > 0 {
-			// Charge the cache independently of the installations: even if
-			// adding a path fails, this slice lives for the whole walk.
-			for i := range components {
-				if err := s.meta.reserve(componentCost(&components[i])); err != nil {
-					return nil, err
-				}
-			}
-			s.binaries[key] = components
-			return components, nil
+	components, err := s.probe(ctx, bytes.NewReader(data), size)
+	if err != nil {
+		return components, err
+	}
+	// Charge the cache independently of the installations: even if adding
+	// a path fails, this slice lives for the whole walk.
+	for i := range components {
+		if err := s.meta.reserve(componentCost(&components[i])); err != nil {
+			return nil, err
 		}
 	}
-	s.binaries[key] = nil
+	s.binaries[key] = components
+	return components, nil
+}
+
+func (s *scanner) probe(ctx context.Context, r io.ReaderAt, size int64) ([]Component, error) {
+	for _, detector := range s.detectors {
+		components, err := detector.Detect(ctx, r, size)
+		if err != nil || len(components) > 0 {
+			return components, err
+		}
+	}
 	return nil, nil
 }
 

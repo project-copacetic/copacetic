@@ -178,7 +178,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				return err
 			}
 			opts.Lifecycle = &lifecycle.Run{Providers: providers}
-			opts.LifecycleOutput, err = lifecycleDestination(ua.lifecycleOutput, ua.report, ua.output, ua.ociDir, ua.configFile)
+			opts.LifecycleOutput, err = lifecycleDestination(ua.lifecycleOutput, ua.report, ua.output, ua.ociDir, ua.configFile, ua.workingFolder)
 			if err != nil {
 				return fmt.Errorf("validate lifecycle output: %w", err)
 			}
@@ -189,7 +189,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 					}
 					if err := opts.Lifecycle.Write(opts.LifecycleOutput); err != nil {
 						// A failed report write is not a successful no-update exit.
-						if errors.Is(runErr, types.ErrNoUpdatesFound) {
+						if errors.Is(runErr, types.ErrNoUpdatesFound) && !errors.Is(runErr, types.ErrLifecyclePolicy) {
 							runErr = nil
 						}
 						runErr = errors.Join(runErr, fmt.Errorf("write lifecycle output: %w", err))

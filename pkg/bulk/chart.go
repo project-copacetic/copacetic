@@ -2,6 +2,7 @@ package bulk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -95,7 +96,7 @@ func PatchChart(ctx context.Context, opts *types.Options) error {
 	var mappings []ChartImageMapping
 	for _, ref := range refs {
 		if err := runPatchJob(ctx, ref, opts); err != nil {
-			if !opts.IgnoreError {
+			if !opts.IgnoreError || errors.Is(err, types.ErrLifecyclePolicy) {
 				return err
 			}
 			continue

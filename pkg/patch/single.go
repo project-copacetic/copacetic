@@ -200,7 +200,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 		if multiPlatform {
 			return nil
 		}
-		return lifecyclePreflight(ctx, opts, bk, []*lifecycleTarget{target}, unavailable)
+		err := lifecyclePreflight(ctx, opts, bk, []*lifecycleTarget{target}, unavailable)
+		if target.native {
+			return errors.Join(errNativeChiselTargetedPatch, err)
+		}
+		return err
 	}
 
 	// Create the BuildKit client after report parsing to preserve parse-error

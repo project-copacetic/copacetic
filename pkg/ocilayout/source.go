@@ -67,7 +67,7 @@ func Open(ctx context.Context, inputPath, outputPath, selector string) (*Source,
 		if err != nil {
 			return nil, fmt.Errorf("resolve OCI layout output %q: %w", outputPath, err)
 		}
-		if pathsOverlap(input, output) {
+		if PathsOverlap(input, output) {
 			return nil, fmt.Errorf("OCI layout input %q and output %q must be distinct, non-overlapping directories", input, output)
 		}
 	}
@@ -156,7 +156,7 @@ func (s *Source) ValidateWritePath(path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve write path %q: %w", path, err)
 	}
-	if pathsOverlap(s.Path, target) {
+	if PathsOverlap(s.Path, target) {
 		return fmt.Errorf("write path %q must not overlap OCI layout input %q", path, s.Path)
 	}
 	return nil
@@ -335,7 +335,9 @@ func canonicalTargetPath(path string) (string, error) {
 	return continuityfs.RootPath(string(filepath.Separator), path)
 }
 
-func pathsOverlap(left, right string) bool {
+// PathsOverlap reports whether two canonical paths are equal or either
+// contains the other. Resolve both with ResolveWritePath before comparing.
+func PathsOverlap(left, right string) bool {
 	return pathWithin(left, right) || pathWithin(right, left)
 }
 

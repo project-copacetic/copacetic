@@ -3,10 +3,13 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/stretchr/testify/require"
@@ -147,4 +150,79 @@ func TestLifecycleBinaryCacheSharesInventoryLimit(t *testing.T) {
 	require.Empty(t, s.meta.components)
 	require.Len(t, s.inv.Gaps, 1)
 	require.Contains(t, s.inv.Gaps[0], errMetadataLimit.Error())
+}
+
+func TestLifecycleExecutableGapsWaitForPackageOwnership(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		s := newScanner()
+		binary := metadataELF("ordinary utility")
+		var list strings.Builder
+		for i := range 150 {
+			name := fmt.Sprintf("/usr/bin/tool%03d", i)
+			s.inspect(t.Context(), name, 0o755, int64(len(binary)), bytes.NewReader(binary))
+			fmt.Fprintln(&list, name)
+		}
+		if owned {
+			s.inspect(t.Context(), dpkgInfo+"tools.list", 0o644, int64(list.Len()), strings.NewReader(list.String()))
+		}
+		status := "Package: tools\nVersion: 1.0\nStatus: install ok installed\n\nPackage: damaged\nVersion: 1\nStatus: bogus\n"
+		s.inspect(t.Context(), dpkgStatus, 0o644, int64(len(status)), strings.NewReader(status))
+		inv := s.finish(nil)
+		require.NotEmpty(t, inv.Gaps)
+		require.Contains(t, inv.Gaps[0], dpkgStatus)
+		if owned {
+			require.Len(t, inv.Gaps, 1)
+		} else {
+			require.Contains(t, inv.Gaps[1], "unidentified executable")
+		}
+	}
+}
+
+// Simulate a large file whose payload must not be transferred for a probe.
+type sparseProbe struct {
+	prefix []byte
+	read   int
+}
+
+func (r *sparseProbe) ReadAt(p []byte, off int64) (int, error) {
+	r.read += len(p)
+	if r.read > 4<<20 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	clear(p)
+	if off < int64(len(r.prefix)) {
+		copy(p, r.prefix[off:])
+	}
+	return len(p), nil
+}
+
+func TestLifecycleLargeFilesUseBoundedProbes(t *testing.T) {
+	bundle, _ := dotnetFixture(t, 6, includedConfig)
+	shared := metadataELF("shared library")
+	shared[16] = 3
+	for _, test := range []struct {
+		name string
+		data []byte
+		want int
+	}{{"shared", shared, 0}, {"bundle", bundle, 2}} {
+		t.Run(test.name, func(t *testing.T) {
+			r := &sparseProbe{prefix: test.data}
+			s := newScanner()
+			s.inspect(t.Context(), "/data/blob", 0o644, 4<<30, r)
+			inv := s.finish(nil)
+			require.Empty(t, inv.Gaps)
+			require.Len(t, inv.Components, test.want)
+			require.Less(t, r.read, 4<<20)
+			require.Empty(t, s.binaries)
+		})
+	}
+}
+
+func TestLifecycleWorkerReturnsInventoryOnDeadline(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(workerDeadlineEnv, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano))
+	inv, err := workerInventory(root)
+	require.NoError(t, err)
+	require.Len(t, inv.Gaps, 1)
+	require.Contains(t, inv.Gaps[0], context.DeadlineExceeded.Error())
 }

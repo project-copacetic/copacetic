@@ -290,38 +290,127 @@ func (b lifecycleBuild) Build(ctx context.Context, opts client.SolveOpt, _ strin
 	return nil, err
 }
 
-func TestLifecycleMandatoryInputPreparedBeforeBudget(t *testing.T) {
+func TestLifecycleInputPreparedBeforeBudget(t *testing.T) {
+	for _, exit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exit=%t", exit), func(t *testing.T) {
+			source := openSolveTestSource(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+			defer server.Close()
+			providers, err := lifecycle.NewProviders(nil, server.URL, exit)
+			require.NoError(t, err)
+			opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: exit, Lifecycle: &lifecycle.Run{Providers: providers}}
+			platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+			gateway := new(mocks.MockGWClient)
+			ref := new(mocks.MockReference)
+			res := gw.NewResult()
+			res.SetRef(ref)
+			cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+			gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
+			// Even a cold solve uses the patch deadline. Only subsequent metadata reads
+			// and lookups use the shorter lifecycle deadline.
+			parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+			defer cancel()
+			deadline, _ := parent.Deadline()
+			patchBudget := mock.MatchedBy(func(ctx context.Context) bool { d, _ := ctx.Deadline(); return d.Equal(deadline) })
+			checkBudget := mock.MatchedBy(func(ctx context.Context) bool {
+				d, ok := ctx.Deadline()
+				return ok && time.Until(d) <= lifecycleTimeout(opts.Timeout)
+			})
+			gateway.On("Solve", patchBudget, mock.Anything).Return(res, nil).Once()
+			gateway.On("Solve", checkBudget, mock.Anything).Return(res, nil)
+			data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
+			ref.On("StatFile", checkBudget, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
+			ref.On("ReadFile", checkBudget, mock.Anything).Return(data, nil)
+			ref.On("ReadDir", checkBudget, mock.Anything).Return([]*fstypes.Stat{}, nil)
+			err = lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{{platform: &platform}}, nil)
+			if exit {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, lifecycle.EOL, readLifecycleResults(t, opts.Lifecycle)[0].OSStatus())
+			gateway.AssertExpectations(t)
+			ref.AssertExpectations(t)
+		})
+	}
+}
+
+func TestLifecycleSlowEmptyReportStillChecksVerifiedOS(t *testing.T) {
 	source := openSolveTestSource(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
 	defer server.Close()
 	providers, err := lifecycle.NewProviders(nil, server.URL, true)
 	require.NoError(t, err)
-	opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: true, Lifecycle: &lifecycle.Run{Providers: providers}}
-	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
-	gateway := new(mocks.MockGWClient)
-	ref := new(mocks.MockReference)
-	res := gw.NewResult()
-	res.SetRef(ref)
+	opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, Lifecycle: &lifecycle.Run{Providers: providers}}
 	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	gateway := new(mocks.MockGWClient)
 	gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
-	// Even a cold solve uses the patch deadline. Only subsequent metadata reads
-	// and lookups use the shorter lifecycle deadline.
+	gateway.On("Solve", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		ctx, ok := args.Get(0).(context.Context)
+		if ok {
+			<-ctx.Done()
+		}
+	}).Return((*gw.Result)(nil), context.DeadlineExceeded)
+	target := &lifecycleTarget{
+		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		updates: &unversioned.UpdateManifest{
+			ImageID:  digest.FromBytes(cfg).String(),
+			Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+		},
+	}
 	parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
 	defer cancel()
-	deadline, _ := parent.Deadline()
-	patchBudget := mock.MatchedBy(func(ctx context.Context) bool { d, _ := ctx.Deadline(); return d.Equal(deadline) })
-	checkBudget := mock.MatchedBy(func(ctx context.Context) bool {
-		d, ok := ctx.Deadline()
-		return ok && time.Until(d) <= lifecycleTimeout(opts.Timeout)
-	})
-	gateway.On("Solve", patchBudget, mock.Anything).Return(res, nil).Once()
-	gateway.On("Solve", checkBudget, mock.Anything).Return(res, nil)
-	data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
-	ref.On("StatFile", checkBudget, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
-	ref.On("ReadFile", checkBudget, mock.Anything).Return(data, nil)
-	ref.On("ReadDir", checkBudget, mock.Anything).Return([]*fstypes.Stat{}, nil)
-	err = lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{{platform: &platform}}, nil)
-	require.ErrorContains(t, err, "EOL operating system: ubuntu 20.04")
-	gateway.AssertExpectations(t)
-	ref.AssertExpectations(t)
+	err = lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{target}, nil)
+	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+	require.Equal(t, lifecycle.EOL, target.result.OSStatus())
+	require.False(t, target.chiselChecked)
+}
+
+func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
+	for _, tt := range []struct {
+		purl, version string
+		valid         bool
+	}{
+		{"pkg:deb/debian/passwd@4.13-1?arch=amd64&epoch=1", "1:4.13-1", true},
+		{"pkg:rpm/redhat/openssl-libs@3.0.1-2.el9?epoch=2", "2:3.0.1-2.el9", true},
+		{"pkg:rpm/redhat/openssl-libs@3.0.1-2.el9?epoch=2", "1:3.0.1-2.el9", false},
+		{"pkg:deb/debian/passwd@4.13-1?epoch=bogus", "4.13-1", false},
+		{"pkg:deb/debian/passwd@4.13-1?epoch=0", "4.13-1", true},
+		{"pkg:deb/debian/passwd@4.13-1", "1:4.13-1", false},
+	} {
+		c, ok := reportComponent(unversioned.ReportPackage{PURL: tt.purl, Version: tt.version})
+		require.Equal(t, tt.valid, ok, tt.purl)
+		if ok {
+			require.Equal(t, tt.version, c.Version)
+			require.Equal(t, lifecycle.OSPackage, c.Type)
+			// Once normalized, a provider must see the same full version on both fields.
+			again, valid := reportComponent(unversioned.ReportPackage{PURL: c.PURL, Version: tt.version})
+			require.True(t, valid)
+			require.Equal(t, c, again)
+		}
+	}
+}
+
+func TestLifecycleNativeChiselIsNotAnImageWidePolicy(t *testing.T) {
+	source := openSolveTestSource(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer server.Close()
+	for _, exit := range []bool{false, true} {
+		providers, err := lifecycle.NewProviders(nil, server.URL, exit)
+		require.NoError(t, err)
+		opts := &types.Options{Timeout: time.Minute, OCISource: source, IgnoreError: true, ExitOnEOL: exit, Lifecycle: &lifecycle.Run{Providers: providers}}
+		gateway, ref := nativeChiselOSReleaseClient(t, []byte("ID=ubuntu\nVERSION_ID=20.04\n"), nil)
+		cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+		gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
+		target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
+		err = lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, []*lifecycleTarget{target}, nil)
+		require.True(t, target.native, "the worker must retain the targeted Chisel rejection")
+		if exit {
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+		} else {
+			require.NoError(t, err)
+		}
+		gateway.AssertExpectations(t)
+		ref.AssertExpectations(t)
+	}
 }

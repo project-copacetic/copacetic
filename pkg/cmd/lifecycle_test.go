@@ -22,6 +22,8 @@ func TestLifecycleFlagsValidateBeforePatch(t *testing.T) {
 	require.NoError(t, os.WriteFile(report, []byte("keep"), 0o600))
 	require.NoError(t, os.Symlink(report, filepath.Join(dir, "link")))
 	require.NoError(t, os.Link(report, filepath.Join(dir, "hardlink")))
+	alias := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.Symlink(dir, alias))
 	reportDir := t.TempDir()
 	require.NoError(t, os.Symlink(report, filepath.Join(reportDir, "amd64.json")))
 	for _, args := range [][]string{
@@ -37,6 +39,8 @@ func TestLifecycleFlagsValidateBeforePatch(t *testing.T) {
 		{"--lifecycle-output", report, "-o", filepath.Join(dir, "link")},
 		{"--lifecycle-output", report, "-o", filepath.Join(dir, "hardlink")},
 		{"--lifecycle-output", report, "--oci-dir", dir},
+		{"--lifecycle-output", report, "--working-folder", dir},
+		{"--lifecycle-output", filepath.Join(alias, "new.json"), "-w", dir},
 	} {
 		cmd := NewPatchCmd()
 		cmd.SilenceUsage = true

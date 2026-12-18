@@ -60,7 +60,20 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 	if len(targets) == 0 {
 		return nil
 	}
-	return lifecyclePreflight(ctx, opts, nil, targets, nil)
+	if err := lifecyclePreflight(ctx, opts, nil, targets, nil); err != nil {
+		return err
+	}
+	// Native Chisel rejects a targeted report on that platform only. Feed
+	// the result through the same worker error path as other report errors.
+	for _, t := range targets {
+		if t.native {
+			key := buildkit.PlatformKey(t.platform.Platform)
+			input := inputs[key]
+			input.reportErr = errNativeChiselTargetedPatch
+			inputs[key] = input
+		}
+	}
+	return nil
 }
 
 // A single preflight, with no exporters, precedes every platform worker. The
@@ -82,10 +95,9 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 	if run.Providers.Disabled() {
 		return nil
 	}
-	// With a mandatory gate the patcher must first have the input layers it
-	// needs for patching. Don't charge a cold pull to OS lookup time. Empty
-	// reports never require a pull, so their entire inspection stays bounded.
-	prepare := opts.ExitOnEOL && slices.ContainsFunc(targets, (*lifecycleTarget).needsInput)
+	// Preparing layers required by patching is not lifecycle work. Keep
+	// empty-report-only jobs bounded even when the builder is unavailable.
+	prepare := slices.ContainsFunc(targets, (*lifecycleTarget).needsInput)
 	deadline := sync.OnceValue(func() time.Time { return time.Now().Add(lifecycleTimeout(opts.Timeout)) })
 	ctx := parent
 	if !prepare {
@@ -125,16 +137,11 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 		run.Record(r)
 		if opts.ExitOnEOL && r.OSStatus() == lifecycle.EOL {
 			os := r.Components[0]
-			policyErr = errors.Join(policyErr, fmt.Errorf("exiting due to EOL operating system: %s %s (%s)", os.Name, os.Version, r.Platform))
+			policyErr = errors.Join(policyErr, fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, os.Name, os.Version, r.Platform))
 		}
 	}
 	if parent.Err() != nil {
 		return parent.Err()
-	}
-	for _, t := range targets {
-		if t.native {
-			return errNativeChiselTargetedPatch
-		}
 	}
 	return policyErr
 }
@@ -180,7 +187,7 @@ func inspectLifecycle(ctx context.Context, bk buildkitBuildClient, opts *types.O
 	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
 		var wg sync.WaitGroup
 		for _, t := range targets {
-			if opts.ExitOnEOL && t.needsInput() {
+			if t.needsInput() {
 				wg.Go(func() {
 					t.resolveInput(ctx, c, opts)
 					if t.config != nil {
@@ -200,7 +207,7 @@ func inspectLifecycle(ctx context.Context, bk buildkitBuildClient, opts *types.O
 		// Check all operating systems before recursive walks or package lookups.
 		for _, t := range targets {
 			wg.Go(func() {
-				if !opts.ExitOnEOL || !t.needsInput() {
+				if !t.needsInput() {
 					t.resolveInput(checks, c, opts)
 				}
 				if t.config != nil {
@@ -277,9 +284,17 @@ func (t *lifecycleTarget) resolveInput(ctx context.Context, c gw.Client, opts *t
 }
 
 func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options) {
+	readCtx := ctx
 	if !t.needsInput() {
+		// An empty report doesn't otherwise need the layers. On a cold
+		// builder reserve time to check its verified OS if the reads stall.
+		if deadline, ok := ctx.Deadline(); ok && opts.ExitOnEOL && t.matchesReport() && t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != "" {
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+			defer cancel()
+		}
 		var err error
-		t.native, err = hasNativeChiselManifest(ctx, c, t.config, &t.platform.Platform)
+		t.native, err = hasNativeChiselManifest(readCtx, c, t.config, &t.platform.Platform)
 		t.chiselChecked = err == nil
 	}
 	if t.updates == nil && opts.ChiselRelease != "" {
@@ -289,10 +304,10 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 			return
 		}
 	}
-	data, exists, err := common.TryExtractOSReleaseFromState(ctx, c, currentSuppliedImageState(t.config))
+	data, exists, err := common.TryExtractOSReleaseFromState(readCtx, c, currentSuppliedImageState(t.config))
 	var os *common.OSInfo
 	if err == nil && exists {
-		os, err = common.GetOSInfo(ctx, data)
+		os, err = common.GetOSInfo(readCtx, data)
 	}
 	if err != nil {
 		t.result.Gaps = append(t.result.Gaps, "Cannot inspect OS metadata: "+err.Error())

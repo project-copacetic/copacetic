@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/containerd/platforms"
@@ -100,7 +101,27 @@ func (t *lifecycleTarget) withReportInventory(found []lifecycle.Component) []lif
 
 func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool) {
 	p, err := packageurl.FromString(entry.PURL)
-	if err != nil || p.Name == "" || p.Version == "" || (entry.Version != "" && entry.Version != p.Version) {
+	if err != nil || p.Name == "" || p.Version == "" {
+		return lifecycle.Component{}, false
+	}
+	// Trivy moves the epoch from the distribution version to a PURL
+	// qualifier. Restore it before comparing against the installed version
+	// or removing qualifiers, so different epochs never match by accident.
+	if p.Type == packageurl.TypeDebian || p.Type == packageurl.TypeRPM {
+		for _, q := range p.Qualifiers {
+			if q.Key != "epoch" {
+				continue
+			}
+			epoch, err := strconv.ParseUint(q.Value, 10, 32)
+			if err != nil || strings.Contains(p.Version, ":") {
+				return lifecycle.Component{}, false
+			}
+			if epoch != 0 {
+				p.Version = strconv.FormatUint(epoch, 10) + ":" + p.Version
+			}
+		}
+	}
+	if entry.Version != "" && entry.Version != p.Version {
 		return lifecycle.Component{}, false
 	}
 	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, Evidence: "Trivy package inventory"}

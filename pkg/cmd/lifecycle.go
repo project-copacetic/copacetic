@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 )
@@ -54,9 +53,8 @@ func lifecycleDestination(name, report string, protected ...string) (string, err
 			return "", err
 		}
 		existing, _ := os.Stat(dest)
-		if target == dest || strings.HasPrefix(target, dest+string(filepath.Separator)) || strings.HasPrefix(dest, target+string(filepath.Separator)) ||
-			(info != nil && existing != nil && os.SameFile(info, existing)) {
-			return "", fmt.Errorf("--lifecycle-output must not overlap an input report, configuration file, VEX output or OCI layout: %q and %q", name, other)
+		if ocilayout.PathsOverlap(target, dest) || (info != nil && existing != nil && os.SameFile(info, existing)) {
+			return "", fmt.Errorf("--lifecycle-output must not overlap an input report, configuration file, working folder, VEX output or OCI layout: %q and %q", name, other)
 		}
 	}
 	return target, nil

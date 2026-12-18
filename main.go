@@ -62,7 +62,7 @@ func main() {
 	rootCmd := newRootCmd()
 
 	if err := rootCmd.Execute(); err != nil {
-		if errors.Is(err, types.ErrNoUpdatesFound) {
+		if errors.Is(err, types.ErrNoUpdatesFound) && !errors.Is(err, types.ErrLifecyclePolicy) {
 			log.Info("Image is already up-to-date. No patch was applied.")
 			os.Exit(0)
 		}
