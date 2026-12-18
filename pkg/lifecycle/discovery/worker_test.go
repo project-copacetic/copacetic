@@ -19,9 +19,12 @@ import (
 
 type inventoryClient struct {
 	gw.Client
-	ref     gw.Reference
-	request gw.SolveRequest
+	ref      gw.Reference
+	request  gw.SolveRequest
+	builders []gw.WorkerInfo
 }
+
+func (c *inventoryClient) BuildOpts() gw.BuildOpts { return gw.BuildOpts{Workers: c.builders} }
 
 //nolint:gocritic // The gateway Client interface requires SolveRequest by value.
 func (c *inventoryClient) Solve(_ context.Context, req gw.SolveRequest) (*gw.Result, error) {
@@ -40,14 +43,15 @@ func (d directoryReference) StatFile(_ context.Context, req gw.StatRequest) (*fs
 func TestScanWorkerIsolatedAndFallback(t *testing.T) {
 	root, out := t.TempDir(), t.TempDir()
 	target := llb.OCILayout("input@sha256:"+strings.Repeat("a", 64), llb.OCIStore("", "input")).AddEnv("TARGET_ONLY", "ignored")
-	c := &inventoryClient{ref: directoryReference{root: out, t: t}}
+	c := &inventoryClient{ref: directoryReference{root: out, t: t}, builders: []gw.WorkerInfo{{Platforms: []specs.Platform{{OS: "linux", Architecture: "amd64"}}}}}
+	workers := Workers{map[string]workerFS{"amd64": {mount: "test-amd64"}, "arm64": {mount: "test-arm64"}}}
 	prepared := directoryReference{root: root, t: t}
 	result := filepath.Join(out, workerResult)
 	// More than one RPC. The reference rejects unbounded reads.
 	require.NoError(t, os.WriteFile(result, []byte(`{"gaps":["partial"]}`+strings.Repeat(" ", 1<<20)), 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	inv, err := Scan(ctx, c, &target, &specs.Platform{}, true, prepared)
+	inv, err := Scan(ctx, c, &target, &specs.Platform{OS: "linux", Architecture: "arm64"}, workers, prepared)
 	require.NoError(t, err)
 	require.Equal(t, []string{"partial"}, inv.Gaps)
 	require.True(t, c.request.Evaluate)
@@ -55,7 +59,12 @@ func TestScanWorkerIsolatedAndFallback(t *testing.T) {
 	for _, data := range c.request.Definition.Def {
 		var op pb.Op
 		require.NoError(t, op.Unmarshal(data))
+		if source := op.GetSource(); source != nil && strings.HasPrefix(source.Identifier, "local://") {
+			require.Equal(t, "local://test-amd64", source.Identifier)
+		}
 		if exec := op.GetExec(); exec != nil {
+			require.Equal(t, "linux", op.Platform.OS)
+			require.Equal(t, "amd64", op.Platform.Architecture)
 			execs = append(execs, exec)
 		}
 	}
@@ -74,7 +83,7 @@ func TestScanWorkerIsolatedAndFallback(t *testing.T) {
 	// Reject oversized worker output and walk the already-pinned reference.
 	require.NoError(t, os.Truncate(result, 64<<20+1))
 	require.NoError(t, os.WriteFile(filepath.Join(root, venvFile), []byte("version = 3.12.2"), 0o600))
-	inv, err = Scan(ctx, c, &target, &specs.Platform{}, true, prepared)
+	inv, err = Scan(ctx, c, &target, &specs.Platform{OS: "linux", Architecture: "arm64"}, workers, prepared)
 	require.NoError(t, err)
 	require.Len(t, inv.Components, 1)
 	require.Equal(t, "3.12.2", inv.Components[0].Version)
@@ -109,4 +118,23 @@ func TestScanGatewayRetainsPartialResults(t *testing.T) {
 	require.Equal(t, "3.11", inv.Components[0].Version)
 	require.Contains(t, inv.Gaps, "/short: "+io.ErrUnexpectedEOF.Error())
 	require.Contains(t, inv.Gaps, "/: "+context.Canceled.Error())
+}
+
+func TestWorkerArchitecture(t *testing.T) {
+	workers := Workers{map[string]workerFS{"amd64": {}, "arm64": {}}}
+	for _, tc := range []struct {
+		name      string
+		platforms []specs.Platform
+		want      string
+	}{
+		{"remote amd64", []specs.Platform{{OS: "linux", Architecture: "amd64"}}, "amd64"},
+		{"prefer advertised arm64", []specs.Platform{{OS: "linux", Architecture: "arm64"}, {OS: "linux", Architecture: "amd64"}}, "arm64"},
+		{"non-linux", []specs.Platform{{OS: "darwin", Architecture: "arm64"}}, ""},
+		{"no compatible worker", []specs.Platform{{OS: "linux", Architecture: "s390x"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, workers.architecture([]gw.WorkerInfo{{Platforms: tc.platforms}}))
+		})
+	}
+	require.Empty(t, Workers{}.architecture(nil))
 }

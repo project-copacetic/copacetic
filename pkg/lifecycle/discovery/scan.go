@@ -43,7 +43,8 @@ type metadata struct {
 	frameworks                  map[string]int
 	nodeLaunchers, unidentified []string
 	binaries                    map[[sha256.Size]byte][]Component
-	detectors                   []BinaryDetector
+	lastGoFile                  fs.FileInfo
+	lastGo                      []Component
 	buffer, window              []byte
 }
 
@@ -274,13 +275,36 @@ func binaryHeader(h []byte) binaryKind {
 }
 
 func (m *metadata) detect(ctx context.Context, r *io.SectionReader, kind binaryKind) ([]Component, error) {
-	if m.detectors == nil {
-		m.detectors = []BinaryDetector{GoDetector{}, DotnetDetector{}}
-	}
-	// Large files go straight to bounded probes, without a full digest read.
+	probes := []BinaryDetector{GoDetector{}, DotnetDetector{}}
 	if r.Size() > 8<<20 {
-		return m.probe(ctx, r, r.Size(), kind)
+		return m.probe(ctx, r, r.Size(), kind, probes)
 	}
+	// Random access is cheap on the worker, but costs an RPC per read on
+	// the gateway. Only the latter needs to buffer a small Go executable.
+	src, _, _ := r.Outer()
+	if f, local := src.(*os.File); local {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		// Reuse adjacent hard links, never just a matching size or header.
+		if m.lastGoFile != nil && os.SameFile(info, m.lastGoFile) {
+			return m.lastGo, nil
+		}
+		found, err := (GoDetector{}).Detect(ctx, r, r.Size())
+		if err != nil {
+			return nil, err
+		}
+		if len(found) > 0 {
+			m.lastGoFile, m.lastGo = info, found
+			return found, nil
+		}
+		probes = []BinaryDetector{DotnetDetector{}}
+	}
+	return m.buffered(ctx, r, kind, probes)
+}
+
+func (m *metadata) buffered(ctx context.Context, r *io.SectionReader, kind binaryKind, probes []BinaryDetector) ([]Component, error) {
 	m.buffer = slices.Grow(m.buffer, int(r.Size()))
 	data := m.buffer[:r.Size()]
 	if _, err := r.ReadAt(data, 0); err != nil {
@@ -293,7 +317,7 @@ func (m *metadata) detect(ctx context.Context, r *io.SectionReader, kind binaryK
 	if max(len(m.binaries), len(m.Components)) >= maxComponents || m.reserve(64) != nil {
 		return nil, errMetadataLimit
 	}
-	found, err := m.probe(ctx, bytes.NewReader(data), r.Size(), kind)
+	found, err := m.probe(ctx, bytes.NewReader(data), r.Size(), kind, probes)
 	if err != nil {
 		return found, err
 	}
@@ -307,8 +331,8 @@ func (m *metadata) detect(ctx context.Context, r *io.SectionReader, kind binaryK
 	return found, nil
 }
 
-func (m *metadata) probe(ctx context.Context, r io.ReaderAt, size int64, kind binaryKind) ([]Component, error) {
-	for _, d := range m.detectors {
+func (m *metadata) probe(ctx context.Context, r io.ReaderAt, size int64, kind binaryKind, probes []BinaryDetector) ([]Component, error) {
+	for _, d := range probes {
 		if found, err := d.Detect(ctx, r, size); err != nil || len(found) > 0 {
 			return found, err
 		}
@@ -353,14 +377,17 @@ func (m *metadata) probe(ctx context.Context, r io.ReaderAt, size int64, kind bi
 	return []Component{c}, nil
 }
 
-const nodeVersion = `(\d{1,4}\.\d{1,4}\.\d{1,4})`
+const (
+	pythonSuffix = `([23]\.\d{1,3})(?:[dmut]*\.so|[dmut]*\x00|/|\.\d+)`
+	nodeVersion  = `(\d{1,4}\.\d{1,4}\.\d{1,4})`
+)
 
 var (
-	pythonEntry  = regexp.MustCompile(`Py_(?:Bytes)?Main\x00`)
-	pythonSeries = regexp.MustCompile(`(?:python|Python )([23]\.\d{1,3})(?:[dmut]*\.so|[dmut]*\x00|/|\.\d+)`)
-	nodeRelease  = regexp.MustCompile(`https://nodejs\.org/download/release/v` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w+`)
-	nodeBanner   = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
-	nodeSONAME   = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
+	pythonLibrary = regexp.MustCompile(`python` + pythonSuffix)
+	pythonBanner  = regexp.MustCompile(`Python ` + pythonSuffix)
+	nodeRelease   = regexp.MustCompile(`https://nodejs\.org/download/release/v` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w+`)
+	nodeBanner    = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
+	nodeSONAME    = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
 )
 
 type interpreterHints struct {
@@ -368,14 +395,27 @@ type interpreterHints struct {
 	pythonMain, nodeMain, libnode bool
 }
 
+// Keep literal prefixes so regexp can skip unrelated binary data. As with
+// a single alternation, the earliest valid version wins, regardless of case.
+func pythonSeries(b []byte) string {
+	first := pythonLibrary.FindSubmatchIndex(b)
+	if upper := pythonBanner.FindSubmatchIndex(b); upper != nil && (first == nil || upper[0] < first[0]) {
+		first = upper
+	}
+	if first == nil {
+		return ""
+	}
+	return string(b[first[2]:first[3]])
+}
+
 func (h *interpreterHints) observe(b []byte) bool {
-	h.pythonMain = h.pythonMain || pythonEntry.Match(b)
+	h.pythonMain = h.pythonMain || bytes.Contains(b, []byte("Py_Main\x00")) || bytes.Contains(b, []byte("Py_BytesMain\x00"))
 	h.nodeMain = h.nodeMain || bytes.Contains(b, []byte("_ZN4node5StartEi")) || bytes.Contains(b, []byte("node_module_register\x00"))
-	h.libnode = h.libnode || nodeSONAME.Match(b)
-	if bytes.Contains(b, []byte(pythonRuntime)) || bytes.Contains(b, []byte("Python ")) {
-		if match := pythonSeries.FindSubmatch(b); match != nil {
-			h.python = cmp.Or(h.python, string(match[1]))
-		}
+	if !h.libnode && bytes.Contains(b, []byte("libnode.so.")) {
+		h.libnode = nodeSONAME.Match(b)
+	}
+	if h.python == "" {
+		h.python = pythonSeries(b)
 	}
 	if match := nodeRelease.FindSubmatch(b); match != nil && bytes.Equal(match[1], match[2]) {
 		h.node = string(match[1])

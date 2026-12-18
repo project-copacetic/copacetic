@@ -20,7 +20,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
-func writeSolveTestBlob(t *testing.T, root, mediaType string, data []byte) ispec.Descriptor {
+func writeSolveTestBlob(t testing.TB, root, mediaType string, data []byte) ispec.Descriptor {
 	t.Helper()
 	dgst := digest.FromBytes(data)
 	path := filepath.Join(root, "blobs", dgst.Algorithm().String(), dgst.Encoded())

@@ -57,10 +57,25 @@ BINS_OUT_DIR      ?= $(OUT_DIR)/$(GOOS)_$(GOARCH)/$(BUILDTYPE_DIR)
 .PHONY: build
 build: $(CLI_BINARY)
 
-$(CLI_BINARY):
+# Only ship trusted, static binaries from this tree. Never use a target
+# image's shell, a client-side toolchain at runtime, or a public helper image.
+WORKER_DIR := pkg/lifecycle/discovery/workerbin
+.PHONY: lifecycle-workers
+lifecycle-workers:
+	@mkdir -p $(WORKER_DIR)
+	@set -eu; tmp=$$(mktemp -d "$(WORKER_DIR)/.build.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	for arch in amd64 arm64; do \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch GOAMD64=v1 GOARM64=v8.0 \
+			go build -tags='' -trimpath -buildvcs=false -ldflags='-s -w' -o "$$tmp/worker" ./cmd/lifecycle-worker; \
+		gzip -nc "$$tmp/worker" > "$$tmp/$$arch.gz"; \
+		mv "$$tmp/$$arch.gz" "$(WORKER_DIR)/$$arch.gz"; \
+	done
+
+$(CLI_BINARY): lifecycle-workers
 	$(info $(INFOMARK) Building $(CLI_BINARY) ...)
 	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) \
-	go build $(GCFLAGS) -ldflags $(LDFLAGS) -o $(BINS_OUT_DIR)/$(CLI_BINARY);
+	go build -tags=copa_workers $(GCFLAGS) -ldflags $(LDFLAGS) -o $(BINS_OUT_DIR)/$(CLI_BINARY);
 
 ################################################################################
 # Target: frontend (frontend image)                                            #
@@ -137,7 +152,8 @@ test:
 .PHONY: clean
 clean:
 	$(info $(INFOMARK) Cleaning $(OUT_DIR) folder ...)
-	rm -r $(OUT_DIR)
+	rm -rf $(OUT_DIR)
+	rm -f $(WORKER_DIR)/amd64.gz $(WORKER_DIR)/arm64.gz
 
 ################################################################################
 # Target: setup                                                                #

@@ -5,6 +5,7 @@
 
 # Build artifacts
 dist/
+pkg/lifecycle/discovery/workerbin/
 copa
 copacetic
 *.exe

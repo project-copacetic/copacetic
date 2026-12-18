@@ -35,7 +35,11 @@ Repeat `--lifecycle-providers` or separate names with commas. An explicit list r
 
 ## Coverage and limitations
 
-Copa checks selected Linux platforms in registry, daemon and OCI layout inputs. Bulk and chart runs include only image jobs that reach patching. The BuildKit frontend is unchanged. Copa inspects the supplied filesystem, including previous patches, without executing target programs. A static Linux CLI can run the inventory reader on the BuildKit worker with a read-only mount; otherwise Copa uses bounded gateway reads. Scanning may read additional layers even for an empty vulnerability report.
+Copa checks selected Linux platforms in registry, daemon and OCI layout inputs. Bulk and chart runs include only image jobs that reach patching. The BuildKit frontend is unchanged. Copa inspects the supplied filesystem, including previous patches, without executing target programs. Scanning may read additional layers even for an empty vulnerability report.
+
+Release binaries and `make build` include Linux amd64 and arm64 inventory readers. Even from macOS, Copa sends the reader for the BuildKit worker's architecture, not the image's. It scans a read-only mount without network access or a helper image. Look for `Read lifecycle inventory from BuildKit worker` with `--debug`.
+
+A plain `go build` does not bundle readers. A static Linux build can use its own executable. If no compatible reader is available or the worker cannot run it, Copa uses bounded gateway reads instead. This can be slower on images with many files.
 
 Copa looks for OS release data, dpkg, RPM, APK and Chisel records, Go build information and modules, .NET shared and bundled runtimes and NuGet manifests, Python interpreters, virtual environments and distributions, and Node.js and npm installations. It searches hidden directories and files without execute permission. Framework references, orphaned Python package directories and `NODE_VERSION` alone are not proof of an installed runtime. Native AOT, stripped metadata and unidentified executables may leave gaps. An ordinary executable owned by a confirmed installed OS package does not by itself make the scan partial. Copa does not rewrite bundles or perform major upgrades based on these findings.
 

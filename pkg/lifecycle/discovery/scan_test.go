@@ -72,25 +72,17 @@ func TestLifecycleWorkerAndGatewayAgree(t *testing.T) {
 	require.Equal(t, "dotnet", worker.Components[1].Name)
 }
 
-type countingDetector struct{ calls int }
-
-func (d *countingDetector) Detect(context.Context, io.ReaderAt, int64) ([]Component, error) {
-	d.calls++
-	return []Component{{Name: "go", Type: lifecycle.Runtime, Version: "go1.24.3"}}, nil
-}
-
 func TestLifecycleVerifiedDigestBeforeBinaryReuse(t *testing.T) {
-	d := new(countingDetector)
 	var s metadata
-	s.detectors = []BinaryDetector{d}
-	for _, item := range []struct{ path, suffix string }{{"/a", "a"}, {"/data/.x/duplicate", "a"}, {"/b", "b"}} {
-		data := []byte("\x7fELF" + item.suffix)
-		inspectMetadata(t, &s, item.path, data)
+	for _, item := range []struct{ path, version string }{{"/a", "3.12"}, {"/data/.x/duplicate", "3.12"}, {"/b", "3.13"}} {
+		inspectMetadata(t, &s, item.path, metadataELF("Py_Main\x00libpython"+item.version+".so"))
 	}
 	inv := s.result()
-	require.Equal(t, 2, d.calls)
+	require.Len(t, s.binaries, 2)
 	require.Len(t, inv.Components, 3)
 	require.Equal(t, []string{"/data/.x/duplicate"}, inv.Components[1].Paths)
+	require.Equal(t, "3.12", inv.Components[1].Version)
+	require.Equal(t, "3.13", inv.Components[2].Version)
 }
 
 func TestLifecycleRuntimeCopiesKeepIndependentEvidence(t *testing.T) {
@@ -144,9 +136,8 @@ func TestLifecycleBundleCopiesKeepPathsAndOwnership(t *testing.T) {
 
 func TestLifecycleBinaryCacheSharesInventoryLimit(t *testing.T) {
 	var s metadata
-	s.detectors = []BinaryDetector{new(countingDetector)}
 	s.retained = maxRetainedBytes - 100
-	data := []byte("\x7fELF data")
+	data := metadataELF("Py_Main\x00libpython3.12.so")
 	inspectMetadata(t, &s, "/worker", data)
 	require.Empty(t, s.binaries)
 	require.Empty(t, s.Components)
@@ -233,4 +224,58 @@ func TestLifecycleWorkerReturnsInventoryOnDeadline(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &inv))
 	require.Len(t, inv.Gaps, 1)
 	require.Contains(t, inv.Gaps[0], context.DeadlineExceeded.Error())
+}
+
+func TestLocalGoProbeSkipsFullBuffer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds stripped Go fixture")
+	}
+	root := t.TempDir()
+	tool := goFixture(t)
+	for _, name := range []string{"original", "renamed"} {
+		file := filepath.Join(root, name)
+		require.NoError(t, os.WriteFile(file, tool, 0o600))
+		require.NoError(t, os.Truncate(file, 8<<20))
+	}
+	require.NoError(t, os.Link(filepath.Join(root, "original"), filepath.Join(root, "original-link")))
+	dir, err := os.OpenRoot(root)
+	require.NoError(t, err)
+	defer dir.Close()
+	src := mount{dir}
+	entries, err := src.entries("/")
+	require.NoError(t, err)
+	var m metadata
+	for _, e := range entries {
+		require.NoError(t, m.scan(t.Context(), src, "/"+e.Name(), e))
+	}
+	require.Empty(t, m.Gaps)
+	require.Len(t, m.Components, 3)
+	require.Equal(t, []string{"/original"}, m.Components[0].Paths)
+	require.Equal(t, []string{"/original-link"}, m.Components[1].Paths)
+	require.Equal(t, []string{"/renamed"}, m.Components[2].Paths)
+	require.Zero(t, cap(m.buffer), "Go build metadata should not require buffering and hashing 8 MiB")
+	gateway := ScanGateway(t.Context(), directoryReference{root: root, t: t})
+	require.ElementsMatch(t, m.Components, gateway.Components)
+	require.Empty(t, gateway.Gaps)
+}
+
+func TestPythonSeriesFirstEvidence(t *testing.T) {
+	for _, tc := range []struct{ data, want string }{
+		{"Python 3.11.9\x00libpython3.10.so\x00", "3.11"},
+		{"libpython3.10.so\x00Python 3.11.9\x00", "3.10"},
+		{"python tool\x00Python documentation\x00python3.12/", "3.12"},
+		{"python3.1000/\x00Python 4.0.0\x00", ""},
+	} {
+		var h interpreterHints
+		require.False(t, h.observe([]byte(tc.data)), "a version alone is not runtime evidence")
+		require.Equal(t, tc.want, h.python)
+		if tc.want != "" {
+			require.True(t, h.observe([]byte("Py_Main\x00Python 2.7.0\x00")))
+			require.Equal(t, tc.want, h.python)
+		}
+	}
+	var m metadata
+	inspectMetadata(t, &m, "/worker", metadataELF("Py_Main\x00"+strings.Repeat("x", 1<<20-80)+"Python 3.10.7\x00"))
+	require.Len(t, m.Components, 1)
+	require.Equal(t, "3.10", m.Components[0].Version)
 }

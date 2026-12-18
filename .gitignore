@@ -23,6 +23,7 @@ vendor/
 
 # Distribution folder
 dist/
+pkg/lifecycle/discovery/workerbin/
 
 # VS Code
 .vscode/

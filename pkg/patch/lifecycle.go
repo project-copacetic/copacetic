@@ -142,7 +142,7 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 	if err != nil {
 		return err
 	}
-	worker := discovery.AttachWorker(&solve)
+	workers := discovery.AttachWorkers(&solve)
 	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
 		ts.each(func(t *lifecycleTarget) {
 			if t.needsInput() {
@@ -153,17 +153,17 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 		defer cancel()
 		// Every OS gets a chance to answer before the first recursive walk.
 		ts.each(func(t *lifecycleTarget) { t.resolveOS(checks, c, opts) })
-		ts.each(func(t *lifecycleTarget) { t.scan(checks, c, opts.Lifecycle, worker) })
+		ts.each(func(t *lifecycleTarget) { t.scan(checks, c, opts.Lifecycle, workers) })
 		return gw.NewResult(), nil
 	}, nil)
 	return err
 }
 
-func (t *lifecycleTarget) scan(ctx context.Context, c gw.Client, run *lifecycle.Run, worker bool) {
+func (t *lifecycleTarget) scan(ctx context.Context, c gw.Client, run *lifecycle.Run, workers discovery.Workers) {
 	if t.config == nil || t.chisel == nativeChisel {
 		return
 	}
-	inv, err := discovery.Scan(ctx, c, &t.config.ImageState, &t.platform.Platform, worker, t.ref)
+	inv, err := discovery.Scan(ctx, c, &t.config.ImageState, &t.platform.Platform, workers, t.ref)
 	t.result.Gap(err)
 	if err == nil {
 		t.result.Inspection = lifecycle.Complete
