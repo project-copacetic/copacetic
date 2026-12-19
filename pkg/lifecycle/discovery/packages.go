@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	purl "github.com/package-url/packageurl-go"
@@ -25,7 +27,7 @@ const (
 var (
 	osName           = regexp.MustCompile(`^[a-zA-Z0-9_+][a-zA-Z0-9_.+@-]*$`)
 	osVersion        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:_~^%-]*$`)
-	runtimeVersion   = regexp.MustCompile(`^(?:\d+:)?(\d+\.\d+(?:\.\d+)?)(?:$|[-+~_])`)
+	runtimeVersion   = regexp.MustCompile(`^(?:\d+:)?((\d+\.\d+)(?:\.\d+)?)(?:$|[-+~_])`)
 	runtimePackage   = regexp.MustCompile(`^(?:(python)(?:[23](?:\.\d+)?)?(?:-minimal)?|(nodejs)(?:\d+|-current|-lts)?)$`)
 	debChecksum      = regexp.MustCompile(`^[a-fA-F0-9]{32}  `)
 	errPackageRecord = errors.New("malformed package metadata")
@@ -42,16 +44,110 @@ func (m *metadata) osPackage(file, source, ecosystem, name, version string) erro
 	})
 }
 
-func packageRuntime(pkg *Component) (Component, bool) {
-	name := runtimePackage.FindStringSubmatch(pkg.Name)
-	version := runtimeVersion.FindStringSubmatch(pkg.Version)
-	if name == nil || version == nil {
-		return Component{}, false
+// A distribution can describe a single interpreter in multiple databases
+// or split it across default, versioned and -minimal packages.
+type runtimeInstall struct {
+	Component
+	specific bool
+	observed *Component
+}
+
+func (r *runtimeInstall) addPackage(pkg *Component, version, series string) {
+	// A versioned Python package describes the interpreter more precisely
+	// than the distribution's python3 defaults package.
+	specific := strings.TrimSuffix(pkg.Name, "-minimal") == pythonRuntime+series
+	if r.Version == "" || specific && !r.specific {
+		r.Version, r.specific = version, specific
+		r.Evidence = pkg.Evidence + ": " + pkg.Name
+	} else if specific == r.specific {
+		r.Evidence = min(r.Evidence, pkg.Evidence+": "+pkg.Name)
+		if version != r.Version {
+			r.Version = series // Conflicting patch levels only establish the series.
+		}
 	}
-	return Component{
-		Type: lifecycle.Runtime, Owner: lifecycle.DistributionOwner, Name: cmp.Or(name[1], name[2]), Version: version[1],
-		Paths: pkg.Paths, Evidence: pkg.Evidence + ": " + pkg.Name,
-	}, true
+	r.Paths = append(r.Paths, pkg.Paths...)
+}
+
+type runtimeOwner struct{ pkg, version string }
+
+// Keep exact release evidence even if the package name alone is ambiguous.
+func runtimePackages(components []Component) (map[string]*runtimeInstall, map[runtimeOwner]*runtimeInstall) {
+	installs := make(map[string]*runtimeInstall)
+	owners := make(map[runtimeOwner]*runtimeInstall)
+	register := func(owner runtimeOwner, r *runtimeInstall) {
+		if prev, ok := owners[owner]; ok && prev != r {
+			r = nil
+		}
+		owners[owner] = r
+	}
+	for i := range components {
+		pkg := &components[i]
+		if pkg.Type != lifecycle.OSPackage {
+			continue
+		}
+		name := runtimePackage.FindStringSubmatch(pkg.Name)
+		version := runtimeVersion.FindStringSubmatch(pkg.Version)
+		if name == nil || version == nil {
+			continue
+		}
+		kind := cmp.Or(name[1], name[2])
+		// Python binaries identify their major.minor series. Node embeds
+		// a full release, or only a launcher ABI with no usable version.
+		identity, release := kind, version[2]
+		if kind == nodeRuntime {
+			identity, release = pkg.Name, version[1]
+		}
+		key := pkg.Ecosystem + ":" + identity + "@" + release
+		r := installs[key]
+		if r == nil {
+			r = &runtimeInstall{Component: Component{Type: lifecycle.Runtime, Owner: lifecycle.DistributionOwner, Name: kind}}
+			installs[key] = r
+		}
+		r.addPackage(pkg, version[1], version[2])
+		register(runtimeOwner{pkg.Name, release}, r)
+		if kind == nodeRuntime {
+			register(runtimeOwner{pkg.Name, ""}, r)
+		}
+	}
+	return installs, owners
+}
+
+func (m *metadata) runtimes() {
+	installs, owners := runtimePackages(m.Components)
+	for i := range m.Components {
+		c := &m.Components[i]
+		if c.Type != lifecycle.Runtime || c.Evidence == venvFile || len(c.Paths) != 1 {
+			continue
+		}
+		r := owners[runtimeOwner{m.owned[c.Paths[0]], c.Version}]
+		if r == nil || r.Name != c.Name {
+			continue
+		}
+		r.observed = c
+		if c.Name == pythonRuntime && strings.HasPrefix(r.Version, c.Version+".") {
+			c.Version = r.Version
+			c.Evidence += "; " + r.Evidence
+		}
+	}
+	for _, file := range m.nodeLaunchers {
+		r := owners[runtimeOwner{m.owned[file], ""}]
+		switch {
+		case r == nil || r.Name != nodeRuntime:
+			m.gap(file, errors.New("missing Node.js version"))
+		case r.observed != nil:
+			r.observed.Paths = append(r.observed.Paths, file)
+		default:
+			r.Paths = append(r.Paths, file)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(installs)) {
+		r := installs[key]
+		if r.observed == nil {
+			slices.Sort(r.Paths)
+			r.Paths = slices.Compact(r.Paths)
+			m.gap(r.Paths[0], m.add(&r.Component))
+		}
+	}
 }
 
 func (m *metadata) own(pkg, file string) error {

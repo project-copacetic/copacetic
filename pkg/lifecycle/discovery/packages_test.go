@@ -118,7 +118,7 @@ func TestMetadataPackageRecords(t *testing.T) {
 			require.ErrorIs(t, m.inspect(t.Context(), test.file, strings.NewReader(data), int64(len(data))), errPackageRecord)
 			inv := Inventory{Components: []Component{{Paths: []string{"/app/broken"}}}}
 			m.finish(&inv)
-			require.Len(t, inv.Components, 5)
+			require.Len(t, inv.Components, 4, "repeated package records describe only one runtime")
 			require.Empty(t, inv.Components[0].Owner)
 			for _, c := range inv.Components[1:3] {
 				require.Equal(t, lifecycle.OSPackage, c.Type)
@@ -159,4 +159,89 @@ func TestMetadataPackageLimits(t *testing.T) {
 	m.finish(&inv)
 	require.Len(t, inv.Components, 1)
 	require.Empty(t, inv.Components[0].Owner)
+}
+
+func TestPythonRuntimePackageAliases(t *testing.T) {
+	for _, binary := range []bool{false, true} {
+		var m metadata
+		for _, pkg := range []struct{ name, version string }{
+			{"python3", "3.11.2-1"},
+			{"python3-minimal", "3.11.2-1"},
+			{"python3.11", "3.11.9-2"},
+			{"python3.11-minimal", "3.11.9-2"},
+			{"python3.12", "3.12.1-1"},
+		} {
+			inspectMetadata(t, &m, dpkgStatusDir+pkg.name, []byte("Package: "+pkg.name+"\nVersion: "+pkg.version))
+		}
+		if binary {
+			inspectMetadata(t, &m, dpkgInfo+"python3.11-minimal.list", []byte("/usr/bin/python3.11\n"))
+			inspectMetadata(t, &m, "/usr/bin/python3.11", metadataELF("Py_Main\x00libpython3.11.so\x00"))
+		}
+		inspectMetadata(t, &m, "/app/python", metadataELF("Py_Main\x00libpython3.11.so\x00"))
+		inv := m.result()
+		require.Empty(t, inv.Gaps)
+		var versions []string
+		var packages, bundled int
+		for _, c := range inv.Components {
+			switch {
+			case c.Type == lifecycle.OSPackage:
+				packages++
+			case c.Owner == lifecycle.DistributionOwner:
+				versions = append(versions, c.Version)
+			default:
+				bundled++
+				require.Equal(t, []string{"/app/python"}, c.Paths)
+			}
+		}
+		require.Equal(t, 5, packages)
+		require.Equal(t, 1, bundled)
+		require.ElementsMatch(t, []string{"3.11.9", "3.12.1"}, versions)
+	}
+}
+
+func TestNodeRuntimeMultiplePackageSources(t *testing.T) {
+	var m metadata
+	inspectMetadata(t, &m, dpkgStatus, []byte("Package: nodejs\nStatus: install ok installed\nVersion: 18.20.4+dfsg-1\n"))
+	inspectMetadata(t, &m, dpkgStatusDir+"nodejs", []byte("Package: nodejs\nVersion: 18.20.4+dfsg-1\n"))
+	inspectMetadata(t, &m, dpkgInfo+"nodejs.list", []byte("/usr/bin/node\n"))
+	inspectMetadata(t, &m, "/usr/bin/node", metadataELF("\x00_ZN4node5StartEiPPc\x00libnode.so.108\x00"))
+	inv := m.result()
+	require.Empty(t, inv.Gaps)
+	require.Len(t, inv.Components, 3)
+	require.Equal(t, "18.20.4", inv.Components[2].Version)
+	require.ElementsMatch(t, []string{dpkgStatus, dpkgStatusDir + "nodejs", "/usr/bin/node"}, inv.Components[2].Paths)
+}
+
+func TestRuntimePackageConflicts(t *testing.T) {
+	var m metadata
+	for _, record := range []string{"python3.11\nVersion: 3.11.2", "python3.11-minimal\nVersion: 3.11.8", "nodejs\nVersion: 18.0.0", "nodejs\nVersion: 20.0.0"} {
+		inspectMetadata(t, &m, dpkgStatus, []byte("Package: "+record+"\nStatus: install ok installed\n"))
+	}
+	inspectMetadata(t, &m, dpkgInfo+"nodejs.list", []byte("/usr/bin/node\n"))
+	inspectMetadata(t, &m, "/usr/bin/node", metadataELF("\x00_ZN4node5StartEiPPc\x00libnode.so.108\x00"))
+	inv := m.result()
+	require.Equal(t, []string{"/usr/bin/node: missing Node.js version"}, inv.Gaps)
+	var versions []string
+	for _, c := range inv.Components {
+		if c.Type == lifecycle.Runtime {
+			versions = append(versions, c.Version)
+			require.Equal(t, []string{dpkgStatus}, c.Paths)
+		}
+	}
+	require.ElementsMatch(t, []string{"3.11", "18.0.0", "20.0.0"}, versions)
+}
+
+func TestRuntimeSeriesDisambiguatesOwner(t *testing.T) {
+	var m metadata
+	for _, version := range []string{"3.11.9", "3.12.1"} {
+		inspectMetadata(t, &m, dpkgStatus, []byte("Package: python3\nStatus: install ok installed\nVersion: "+version+"\n"))
+	}
+	inspectMetadata(t, &m, dpkgInfo+"python3.list", []byte("/usr/bin/python3\n"))
+	inspectMetadata(t, &m, "/usr/bin/python3", metadataELF("Py_Main\x00libpython3.11.so\x00"))
+	inv := m.result()
+	require.Empty(t, inv.Gaps)
+	require.Len(t, inv.Components, 4)
+	require.Equal(t, "3.11.9", inv.Components[2].Version)
+	require.Equal(t, []string{"/usr/bin/python3"}, inv.Components[2].Paths)
+	require.Equal(t, "3.12.1", inv.Components[3].Version)
 }

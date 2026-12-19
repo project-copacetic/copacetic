@@ -153,22 +153,16 @@ func (m *metadata) result() Inventory {
 			m.owned[file] = name
 		}
 	}
-	observed := make(map[string]bool)
 	for i := range m.Components {
 		c := &m.Components[i]
 		for _, file := range c.Paths {
 			c.Private = c.Private || c.Ecosystem == purl.TypePyPi && m.directPython[file]
-			pkg, owned := m.owned[file]
-			if !owned {
-				continue
-			}
-			c.Owner = lifecycle.DistributionOwner
-			if c.Type == lifecycle.Runtime && (c.Name == pythonRuntime || c.Name == nodeRuntime) {
-				observed[pkg] = true
+			if _, owned := m.owned[file]; owned {
+				c.Owner = lifecycle.DistributionOwner
 			}
 		}
 	}
-	m.runtimes(observed)
+	m.runtimes()
 	m.Components = combineRuntimeManifests(m.Components)
 	// Only report unknowns after ownership is complete and parse gaps have priority.
 	slices.Sort(m.unidentified)
@@ -178,35 +172,6 @@ func (m *metadata) result() Inventory {
 		}
 	}
 	return m.Inventory
-}
-
-func (m *metadata) runtimes(observed map[string]bool) {
-	// Use package versions only for interpreters not already identified.
-	nodes := make(map[string]int)
-	for i := range m.Components {
-		c := &m.Components[i]
-		if c.Type != lifecycle.OSPackage {
-			continue
-		}
-		rt, ok := packageRuntime(c)
-		if !ok || observed[c.Name] {
-			continue
-		}
-		if rt.Name == nodeRuntime {
-			nodes[c.Name] = len(m.Components)
-		}
-		m.Components = append(m.Components, rt)
-	}
-	// libnode's ABI number isn't a release. Require exact ownership.
-	for _, file := range m.nodeLaunchers {
-		pkg := m.owned[file]
-		if i, ok := nodes[pkg]; ok {
-			c := &m.Components[i]
-			c.Paths = append(c.Paths, file)
-		} else if !observed[pkg] && len(m.Gaps) < 100 {
-			m.Gaps = append(m.Gaps, file+": Node.js version unavailable")
-		}
-	}
 }
 
 func metadataPath(s string) bool {
