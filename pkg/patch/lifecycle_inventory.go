@@ -138,6 +138,10 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 	switch p.Type {
 	case packageurl.TypeDebian, packageurl.TypeRPM, packageurl.TypeApk:
 		c.Type, c.Owner = lifecycle.OSPackage, lifecycle.DistributionOwner
+		// Trivy lowercases APK PURLs, but the installed name can be mixed case.
+		if p.Type == packageurl.TypeApk && strings.EqualFold(entry.Name, p.Name) {
+			c.Name = entry.Name
+		}
 	case packageurl.TypePyPi:
 		c.Name = pythonNameSeparators.ReplaceAllString(strings.ToLower(c.Name), "-")
 		entry.Name = pythonNameSeparators.ReplaceAllString(entry.Name, "-")

@@ -34,7 +34,12 @@ var (
 )
 
 func (m *metadata) osPackage(file, source, ecosystem, name, version string) error {
-	if len(name) > maxMetadataField || len(version) > maxMetadataField || !osName.MatchString(name) || !osVersion.MatchString(version) {
+	// APK virtual packages such as .python-rundeps use one leading dot.
+	base := name
+	if ecosystem == purl.TypeApk {
+		base = strings.TrimPrefix(name, ".")
+	}
+	if len(name) > maxMetadataField || len(version) > maxMetadataField || !osName.MatchString(base) || !osVersion.MatchString(version) {
 		return errPackageRecord
 	}
 	return m.add(&Component{
@@ -224,6 +229,11 @@ func (m *metadata) dpkg(ctx context.Context, file string, r *io.SectionReader) e
 		fields := map[string]*string{"package": &name, "version": &version, "architecture": &arch, "status": &status}
 		if err := stanza(ctx, s, fields, nil); err != nil {
 			return err
+		}
+		// Microsoft chiseled images retain control paragraphs rather than
+		// dpkg state. Inventory these without trusting auxiliary file lists.
+		if file == dpkgStatus && status == "" && arch != "" {
+			return m.osPackage(file, "dpkg control inventory", purl.TypeDebian, name, version)
 		}
 		// Distroless status.d files frequently omit Status.
 		if status == "" && dir == dpkgStatusDir {

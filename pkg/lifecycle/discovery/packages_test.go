@@ -245,3 +245,43 @@ func TestRuntimeSeriesDisambiguatesOwner(t *testing.T) {
 	require.Equal(t, []string{"/usr/bin/python3"}, inv.Components[2].Paths)
 	require.Equal(t, "3.12.1", inv.Components[3].Version)
 }
+
+func TestStatuslessFullDPKGInventory(t *testing.T) {
+	var m metadata
+	inspectMetadata(t, &m, dpkgStatus, []byte(`Package: zlib1g
+Source: zlib
+Version: 1:1.3.dfsg-3.1ubuntu2.3
+Architecture: amd64
+
+Package: libc6
+Version: 2.39-1
+Architecture: amd64
+
+Package: removed
+Status: deinstall ok config-files
+
+Package: malformed
+Status:
+Version: 1.0
+Architecture: amd64
+`))
+	inv := m.result()
+	require.Len(t, inv.Components, 2)
+	require.Equal(t, "zlib1g", inv.Components[0].Name)
+	require.Equal(t, "1:1.3.dfsg-3.1ubuntu2.3", inv.Components[0].Version)
+	require.Equal(t, "libc6", inv.Components[1].Name)
+	require.Len(t, inv.Gaps, 1, "explicitly empty Status is not an omitted field")
+}
+
+func TestAPKVirtualPackageNames(t *testing.T) {
+	var m metadata
+	inspectMetadata(t, &m, "/lib/apk/db/installed", []byte("P:.python-rundeps\nV:20261216.025244\nA:noarch\nT:virtual meta package\n"))
+	inv := m.result()
+	require.Empty(t, inv.Gaps)
+	require.Len(t, inv.Components, 1)
+	require.Equal(t, "pkg:apk/.python-rundeps@20261216.025244", inv.Components[0].PURL)
+	for _, name := range []string{".", "..", "../bad", "..bad"} {
+		require.ErrorIs(t, m.osPackage("/db", "test", "apk", name, "1"), errPackageRecord)
+	}
+	require.ErrorIs(t, m.osPackage("/db", "test", "deb", ".hidden", "1"), errPackageRecord)
+}

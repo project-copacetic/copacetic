@@ -598,3 +598,23 @@ func TestLifecycleSlowBuilderStillChecksVerifiedLayoutOS(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleTrivyAPKPreservesPackageCase(t *testing.T) {
+	id := digest.FromString("wolfi")
+	target := &lifecycleTarget{
+		result:       lifecycle.NewResult("wolfi", "linux/amd64"),
+		configDigest: id, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		updates: &unversioned.UpdateManifest{
+			ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
+			Packages: []unversioned.ReportPackage{{PURL: parsedPURL(t, "pkg:apk/wolfi/pqc-mldsa@1-r0?arch=x86_64"), Name: "PQC-MLDSA", Version: "1-r0"}},
+		},
+	}
+	found := target.withReportInventory([]lifecycle.Component{{Type: lifecycle.OSPackage, Ecosystem: "apk", Name: "PQC-MLDSA", Version: "1-r0", Paths: []string{"/usr/lib/apk/db/installed"}}})
+	require.Empty(t, target.result.Gaps)
+	require.Len(t, found, 1)
+	require.Equal(t, "PQC-MLDSA", found[0].Name)
+	require.Equal(t, []string{"/usr/lib/apk/db/installed"}, found[0].Paths)
+	target.updates.Packages[0].Name = "unrelated"
+	require.Empty(t, target.withReportInventory(nil))
+	require.Len(t, target.result.Gaps, 1)
+}
