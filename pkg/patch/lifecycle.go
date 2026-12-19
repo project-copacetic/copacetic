@@ -45,6 +45,10 @@ func (ts lifecycleTargets) each(fn func(*lifecycleTarget)) {
 func (t *lifecycleTarget) needsInput() bool                { return !t.updates.Empty() }
 func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
 
+func (t *lifecycleTarget) hasReportOS() bool {
+	return t.matchesReport() && t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != ""
+}
+
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
 	var targets lifecycleTargets
 	for i := range platforms {
@@ -86,19 +90,18 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 	if run.Disabled() {
 		return nil
 	}
+	fallback, cancel := context.WithTimeout(parent, lifecycleTimeout(opts.Timeout))
+	defer cancel()
+	deadline, _ := fallback.Deadline()
 	ctx := parent
 	if !slices.ContainsFunc(targets, (*lifecycleTarget).needsInput) {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
-		defer cancel()
+		ctx = fallback
 	}
-	if unavailable := targets.inspect(ctx, bk, opts); unavailable != nil {
-		checks, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
-		defer cancel()
+	if unavailable := targets.inspect(ctx, bk, opts, deadline); unavailable != nil {
 		targets.each(func(t *lifecycleTarget) {
 			if t.config == nil && len(t.result.Components) == 0 {
 				t.result.Gap(unavailable)
-				t.reportOnly(checks, opts)
+				t.reportOnly(fallback, opts)
 			}
 		})
 	}
@@ -114,7 +117,24 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 	return cmp.Or(parent.Err(), policy)
 }
 
-func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options) error {
+func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options, deadline time.Time) error {
+	// A local layout can verify a report even if BuildKit never reaches the
+	// gateway callback. Reserve time for that fallback, not a second budget.
+	var startup *time.Timer
+	if opts.ExitOnEOL && opts.OCISource != nil {
+		for _, t := range ts {
+			if t.updates != nil && t.updates.ImageID != "" {
+				t.configDigest, _ = opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
+			}
+		}
+	}
+	if opts.ExitOnEOL && slices.ContainsFunc(ts, (*lifecycleTarget).hasReportOS) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		startup = time.AfterFunc(time.Until(deadline)/2, cancel)
+		defer startup.Stop()
+	}
 	if bk == nil {
 		client, err := bkNewClient(ctx, buildkit.Opts{Addr: opts.BkAddr, CACertPath: opts.BkCACertPath, CertPath: opts.BkCertPath, KeyPath: opts.BkKeyPath})
 		if err != nil {
@@ -133,6 +153,9 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 	}
 	workers := discovery.AttachWorkers(&solve)
 	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
+		if startup != nil && !startup.Stop() {
+			return nil, context.DeadlineExceeded
+		}
 		ts.each(func(t *lifecycleTarget) {
 			if t.needsInput() {
 				t.resolve(ctx, c, opts)
@@ -202,23 +225,26 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 }
 
 func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options) {
-	if !t.needsInput() {
+	read := ctx
+	// Layout identity is available locally. Registry identity must first be
+	// resolved through the builder; a tag alone cannot verify the report.
+	if !t.needsInput() && opts.OCISource == nil {
 		t.resolve(ctx, c, opts)
+	}
+	if opts.ExitOnEOL && t.hasReportOS() {
+		deadline, _ := ctx.Deadline()
+		var cancel context.CancelFunc
+		read, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	if !t.needsInput() && opts.OCISource != nil {
+		t.resolve(read, c, opts)
 	}
 	if t.config == nil {
 		t.reportOnly(ctx, opts)
 		return
 	}
-	read := ctx
 	if !t.needsInput() {
-		// Leave time for verified scanner evidence when an optional pull stalls.
-		os := t.updates.Metadata.OS
-		if opts.ExitOnEOL && t.matchesReport() && os.Type != "" && os.Version != "" {
-			deadline, _ := ctx.Deadline() // set by the image-wide inspection
-			var cancel context.CancelFunc
-			read, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
-			defer cancel()
-		}
 		// Only positive evidence rejects a targeted patch. Do not retry an
 		// inconclusive check outside the shared image budget.
 		t.nativeChisel, _ = hasNativeChiselManifest(read, c, t.config, &t.platform.Platform)

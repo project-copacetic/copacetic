@@ -525,3 +525,64 @@ func TestLifecycleTrivyRepositoryPolicy(t *testing.T) {
 	require.Equal(t, lifecycle.Supported, r.Findings[1].Status)
 	require.Equal(t, lifecycle.Unknown, r.Findings[2].Status)
 }
+
+func TestLifecycleSlowBuilderStillChecksVerifiedLayoutOS(t *testing.T) {
+	for _, stage := range []string{"connection", "configuration", "unverified", "mixed"} {
+		t.Run(stage, func(t *testing.T) {
+			source := openSolveTestSource(t)
+			platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+			id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+			require.NoError(t, err)
+			if stage == "unverified" {
+				id = digest.FromString("different input")
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, `{"result":{"isEol":true}}`)
+			}))
+			defer server.Close()
+			providers, err := lifecycle.NewRun(nil, server.URL, true)
+			require.NoError(t, err)
+			opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, Lifecycle: providers}
+			target := &lifecycleTarget{platform: &platform, updates: &unversioned.UpdateManifest{
+				ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+			}}
+			var bk buildkitBuildClient
+			if stage == "configuration" {
+				gateway := new(mocks.MockGWClient)
+				gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+					if ctx, ok := args.Get(0).(context.Context); ok {
+						<-ctx.Done()
+					}
+				}).Return("", digest.Digest(""), []byte(nil), context.DeadlineExceeded).Once()
+				bk = lifecycleBuild{gateway}
+			} else {
+				old := bkNewClient
+				t.Cleanup(func() { bkNewClient = old })
+				bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+			targets := lifecycleTargets{target}
+			if stage == "mixed" {
+				targets = append(targets, &lifecycleTarget{
+					platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}},
+					updates:  &unversioned.UpdateManifest{OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}}},
+				})
+			}
+			parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+			defer cancel()
+			err = lifecyclePreflight(parent, opts, bk, targets)
+			if stage == "unverified" {
+				require.NoError(t, err)
+				require.Zero(t, calls.Load())
+				return
+			}
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			require.EqualValues(t, 1, calls.Load())
+			require.Equal(t, "scan report OS metadata", target.result.Components[0].Evidence)
+		})
+	}
+}
