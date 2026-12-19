@@ -102,6 +102,14 @@ func captureSourceAnnotationsWith(
 		}
 		return buildkit.MergeImageSourceAnnotations(annotations, manifestAnnotations)
 	}
+	manifest, err := readCapturedManifest(ctx, child, descriptor)
+	if err != nil {
+		return nil, err
+	}
+	return buildkit.MergeImageSourceAnnotations(annotations, manifest.Annotations)
+}
+
+func readCapturedManifest(ctx context.Context, child string, descriptor *specs.Descriptor) (*specs.Manifest, error) {
 	ref, err := name.NewDigest(child)
 	if err != nil {
 		return nil, err
@@ -121,7 +129,7 @@ func captureSourceAnnotationsWith(
 		(manifest.MediaType != "" && manifest.MediaType != descriptor.MediaType) {
 		return nil, fmt.Errorf("source manifest media type does not match captured descriptor")
 	}
-	return buildkit.MergeImageSourceAnnotations(annotations, manifest.Annotations)
+	return &manifest, nil
 }
 
 // Existing origin metadata is a recovery claim, including partial tuples.

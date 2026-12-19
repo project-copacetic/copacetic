@@ -17,12 +17,12 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
-	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
 // for testing.
@@ -69,7 +69,7 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	}()
 	select {
 	case err := <-ch:
-		if err != nil {
+		if err != nil && !types.IsNoUpdates(err) {
 			// Display styled error
 			fmt.Fprintln(os.Stderr, tui.RenderError(getErrorInfo(err)))
 		}
@@ -77,10 +77,10 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	case <-timeoutCtx.Done():
 		canceled := ctx.Err() == context.Canceled
 		finished, err := waitForPatchShutdown(ch, canceled)
-		// The patch can finish on its own just as the deadline passes. Report
-		// that outcome rather than a timeout. Other errors here are usually
+		// Preserve completed outcomes, including a policy rejection that
+		// finished cleanup after the deadline. Other errors here are usually
 		// the cancellation itself, which is reported below.
-		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound)) {
+		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound) || errors.Is(err, types.ErrLifecyclePolicy)) {
 			return err
 		}
 
@@ -146,10 +146,10 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		}
 	}
 	image := opts.Image
-	// Configure EOL API if provided
-	if opts.EOLAPIBaseURL != "" {
-		utils.SetEOLAPIBaseURL(opts.EOLAPIBaseURL)
-		log.Debugf("Configured EOL API base URL: %s", opts.EOLAPIBaseURL)
+	if opts.ExitOnEOL {
+		if err := lifecycle.ValidateEndpoint(lifecycleEndpoint(opts)); err != nil {
+			return err
+		}
 	}
 
 	reportPath := opts.Report
@@ -280,6 +280,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 			if len(discoveredPlatforms) == 1 {
 				// Use the discovered platform from the manifest
 				patchPlatform = discoveredPlatforms[0]
+				if !isSupportedPatchPlatform(&patchPlatform.Platform) {
+					return fmt.Errorf("unsupported patch platform %q", buildkit.FormatPlatform(patchPlatform.Platform))
+				}
 				log.Debugf("Using discovered platform from manifest: %s/%s", patchPlatform.OS, patchPlatform.Architecture)
 			} else {
 				// No platforms discovered, use default
@@ -436,6 +439,9 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 		return types.PatchPlatform{}, fmt.Errorf("a single report file can target only one platform; got %d: %s", len(targetPlatforms), strings.Join(targetPlatforms, ", "))
 	}
 
+	if err := report.ValidatePlatformOS(updates, LINUX); err != nil {
+		return types.PatchPlatform{}, err
+	}
 	platform := common.GetDefaultLinuxPlatform()
 	if len(targetPlatforms) == 1 {
 		target := targetPlatforms[0]
@@ -460,10 +466,6 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 			}
 		}
 	}
-	if platform.OS != LINUX {
-		platform.OS = LINUX
-	}
-
 	return types.PatchPlatform{Platform: platform}, nil
 }
 
@@ -563,10 +565,11 @@ func containsIgnoreCase(s, substr string) bool {
 }
 
 func resolveOCIReportPlatform(discovered []types.PatchPlatform, targets []string, updates *unversioned.UpdateManifest) (types.PatchPlatform, error) {
-	// Platform resolution uses only the report's architecture, so a report for
-	// another OS family, such as Windows, would otherwise select the Linux
-	// sibling. Apply the strict report-directory rule; OS-less reports, such as
-	// language-only ones, remain valid.
+	// Check the image OS even when a sole child or --platform supplies the
+	// architecture. The distro family is a separate, optional report field.
+	if err := report.ValidatePlatformOS(updates, LINUX); err != nil {
+		return types.PatchPlatform{}, err
+	}
 	if updates != nil {
 		if osType := strings.TrimSpace(updates.Metadata.OS.Type); osType != "" && !buildkit.IsSupportedOSType(osType) {
 			return types.PatchPlatform{}, fmt.Errorf("unsupported scan report OS %q", osType)

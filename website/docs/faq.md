@@ -271,19 +271,17 @@ Visit [endoflife.date](https://endoflife.date/) to easily check the End-of-Life 
 
 ## How does Copa check for EOL status?
 
-Copa automatically checks if an image's operating system is End-of-Life by querying the [endoflife.date API](https://endoflife.date/). This check:
+Without a scanner report, Copa checks the operating system against [endoflife.date](https://endoflife.date/) and warns if patching may fail. With a report, Copa makes **no lifecycle request by default**.
 
-- Runs before attempting to patch the image
-- Warns you if the OS is EOL and patching may fail
-- Can optionally exit with an error if EOL is detected (using `--exit-on-eol`)
-- Has built-in retry logic for 15s for rate limiting (HTTP 429 responses)
+Use `--exit-on-eol` with or without a report to stop before patching, loading, exporting or pushing any selected platform if a selected Linux OS is confirmed EOL. This includes reports with no fixes. `--ignore-errors` cannot override that decision. The policy applies per image: other images in a bulk or chart job can still be patched.
 
-### EOL Check Configuration
+```shell
+copa patch -i example.org/app:1 -r trivy.json --exit-on-eol
+```
 
-You can customize the EOL check behavior using these flags:
+Copa checks the supplied image, not a previous base image or a Chisel release override. If the OS version is unavailable, it can use Trivy metadata only when the image configuration digest and platform match. Missing evidence or an inconclusive lookup produces a warning, not a support verdict. Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
 
-- `--exit-on-eol`: Exit with an error when an EOL operating system is detected (default: false)
-- `--eol-api-url`: Specify a custom EOL API base URL (default: `https://endoflife.date/api/v1/products`)
+`--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
 
 ### Retry Behavior
 

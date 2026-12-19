@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/distribution/reference"
+	"github.com/moby/buildkit/client"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -22,7 +23,7 @@ type platformPatchInput struct {
 }
 
 func (input *platformPatchInput) needsPatch() bool {
-	return input.reportErr == nil && (input.updates == nil || len(input.updates.OSUpdates) > 0 || len(input.updates.LangUpdates) > 0)
+	return input.reportErr == nil && !input.updates.Empty()
 }
 
 // All selected patching children must recover and validate their complete origin
@@ -48,19 +49,11 @@ func preflightMultiPlatformOrigins(ctx context.Context, opts *types.Options, pla
 	if err != nil {
 		return err
 	}
-	solveOpt := authenticatedSolveOpt()
-	solveOpt.SourcePolicy, err = readSourcePolicy()
-	if err != nil {
-		return err
-	}
-	if err := validateSourcePolicy(solveOpt.SourcePolicy); err != nil {
-		return err
-	}
 	pinned := make([]string, 0, len(selected))
 	for _, p := range selected {
 		pinned = append(pinned, inputs[buildkit.PlatformKey(p.Platform)].image)
 	}
-	solveOpt.SourcePolicy, err = authorizePinnedInput(ctx, solveOpt.SourcePolicy, opts.Image, pinned...)
+	solveOpt, err := preflightSolve(ctx, opts, pinned)
 	if err != nil {
 		return err
 	}
@@ -87,4 +80,24 @@ func preflightMultiPlatformOrigins(ctx context.Context, opts *types.Options, pla
 		return gwclient.NewResult(), nil
 	}, nil)
 	return err
+}
+
+// Origin validation and lifecycle inspection use the same authenticated,
+// export-free solve and source policy for the same pinned inputs.
+func preflightSolve(ctx context.Context, opts *types.Options, pinned []string) (client.SolveOpt, error) {
+	solve := authenticatedSolveOpt()
+	policy, err := readSourcePolicy()
+	if err != nil {
+		return solve, err
+	}
+	if err = validateSourcePolicy(policy); err != nil {
+		return solve, err
+	}
+	if opts.OCISource != nil {
+		opts.OCISource.AddToSolveOpt(&solve)
+	} else {
+		policy, err = authorizePinnedInput(ctx, policy, opts.Image, pinned...)
+	}
+	solve.SourcePolicy = policy
+	return solve, err
 }

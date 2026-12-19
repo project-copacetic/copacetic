@@ -3,11 +3,16 @@ package patch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -172,4 +177,107 @@ func TestPatchMultiPlatformPinsAllSelectionsBeforeWork(t *testing.T) {
 		[]types.PatchPlatform{{Platform: amd64}, {Platform: specs.Platform{OS: "linux", Architecture: "arm64"}}})
 	require.ErrorContains(t, err, "capture source platform linux/arm64")
 	require.Zero(t, builds)
+}
+
+func TestUnsupportedRegistryPlatformsStopBeforeBuildKit(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///copa-platform-fixture-no-daemon.sock")
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+	ref, err := name.NewTag(server.Listener.Addr().String()+"/fixture/unsupported:test", name.Insecure)
+	require.NoError(t, err)
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+		t.Fatal("an unsupported image must not reach BuildKit")
+		return nil, errors.New("unexpected connection")
+	}
+	opts := &types.Options{Image: ref.Name(), Scanner: "trivy", PkgTypes: "os"}
+	var children []mutate.IndexAddendum
+	for _, platform := range []v1.Platform{{OS: "linux", Architecture: "loong64"}, {OS: "freebsd", Architecture: "amd64"}} {
+		image, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: platform.OS, Architecture: platform.Architecture})
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(ref, image))
+		require.ErrorContains(t, patchWithContext(t.Context(), opts), "unsupported patch platform")
+		children = append(children, mutate.IndexAddendum{Add: image, Descriptor: v1.Descriptor{Platform: &platform}})
+	}
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "no supported patch platforms")
+	// A directory may contain reports for both supported and unsupported
+	// children. Only the supported one should reach origin preflight.
+	opts.Report = t.TempDir()
+	for _, arch := range []string{"loong64", "amd64"} {
+		data := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":%q}},"Results":[]}`, arch)
+		require.NoError(t, os.WriteFile(filepath.Join(opts.Report, arch+".json"), []byte(data), 0o600))
+	}
+	linux := &v1.Platform{OS: "linux", Architecture: "amd64"}
+	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: linux.OS, Architecture: linux.Architecture})
+	require.NoError(t, err)
+	children = append(children, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: linux}})
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	preflight := preflightPlatformOrigins
+	t.Cleanup(func() { preflightPlatformOrigins = preflight })
+	stop := errors.New("checked selection")
+	preflightPlatformOrigins = func(_ context.Context, _ *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput, _ digest.Digest) error {
+		require.Len(t, inputs, 1)
+		require.Contains(t, inputs, buildkit.PlatformKey(specs.Platform{OS: "linux", Architecture: "amd64"}))
+		for _, p := range platforms {
+			require.Equal(t, !isSupportedPatchPlatform(&p.Platform), p.ShouldPreserve, p.String())
+		}
+		return stop
+	}
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), stop)
+	opts.Report = ""
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), stop)
+}
+
+func TestLifecycleOfflineBuilderRegistryReport(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///copa-platform-fixture-no-daemon.sock")
+	offlineLifecycleClient(t)
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+	ref, err := name.NewTag(server.Listener.Addr().String()+"/fixture/report:test", name.Insecure)
+	require.NoError(t, err)
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer mirror.Close()
+	opts := &types.Options{Image: ref.Name(), Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: mirror.URL, Report: filepath.Join(t.TempDir(), "report.json"), Scanner: "trivy", PkgTypes: "os"}
+	var children []mutate.IndexAddendum
+	for _, arch := range []string{"arm64", "amd64"} {
+		platform := &v1.Platform{OS: "linux", Architecture: arch}
+		img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: platform.OS, Architecture: arch})
+		require.NoError(t, err)
+		children = append(children, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: platform}})
+		if arch == "amd64" {
+			require.NoError(t, remote.Write(ref, img))
+			id, err := img.ConfigName()
+			require.NoError(t, err)
+			data := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"ImageID":%q,"OS":{"Family":"debian","Name":"9"},"ImageConfig":{"os":"linux","architecture":"amd64"}},"Results":[]}`, id.String())
+			require.NoError(t, os.WriteFile(opts.Report, []byte(data), 0o600))
+			require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
+		}
+	}
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
+	// A second child needs patches. The offline origin check cannot mask
+	// the first child's policy error, even with --ignore-errors.
+	mixed := *opts
+	mixed.IgnoreError = true
+	mixed.Report = filepath.Dir(opts.Report)
+	fixes := `{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":"arm64"}},
+ "Results":[{"Class":"os-pkgs","Type":"debian","Vulnerabilities":[{"PkgName":"libc6","InstalledVersion":"1","FixedVersion":"2","VulnerabilityID":"CVE-2099-1"}]}]}`
+	require.NoError(t, os.WriteFile(filepath.Join(mixed.Report, "arm64.json"), []byte(fixes), 0o600))
+	require.ErrorIs(t, patchWithContext(t.Context(), &mixed), types.ErrLifecyclePolicy)
+	data, err := os.ReadFile(opts.Report)
+	require.NoError(t, err)
+	// The same policy applies if the only report has fixes and BuildKit
+	// cannot even open a connection.
+	_, updates, ok := strings.Cut(fixes, `"Results":`)
+	require.True(t, ok)
+	require.NoError(t, os.WriteFile(opts.Report, []byte(strings.Replace(string(data), `"Results":[]}`, `"Results":`+updates, 1)), 0o600))
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
+	require.ErrorIs(t, patchWithContext(t.Context(), &mixed), types.ErrLifecyclePolicy)
+	require.NoError(t, os.WriteFile(opts.Report, data, 0o600))
+	other, ok := children[0].Add.(v1.Image)
+	require.True(t, ok)
+	require.NoError(t, remote.Write(ref, other))
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrNoUpdatesFound)
 }

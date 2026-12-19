@@ -1,0 +1,393 @@
+package patch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/moby/buildkit/client"
+	gw "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/project-copacetic/copacetic/mocks"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	fstypes "github.com/tonistiigi/fsutil/types"
+
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/ocilayout"
+	"github.com/project-copacetic/copacetic/pkg/types"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/utils"
+)
+
+func offlineLifecycleClient(t *testing.T) {
+	t.Helper()
+	old := bkNewClient
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) { return nil, errors.New("no BuildKit") }
+	t.Cleanup(func() { bkNewClient = old })
+}
+
+func TestLifecyclePolicyPrecedesAllPlatformWorkers(t *testing.T) {
+	offlineLifecycleClient(t)
+	root, _, _ := writeTwoPlatformLayout(t)
+	source, err := ocilayout.Open(t.Context(), root, "", "")
+	require.NoError(t, err)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprintf(w, `{"result":{"isEol":%t}}`, r.URL.Path == "/ubuntu/releases/20.04")
+	}))
+	defer server.Close()
+	opts := &types.Options{
+		OCISource: source, OCIDir: filepath.Join(t.TempDir(), "out"), Report: t.TempDir(),
+		Scanner: "trivy", PkgTypes: "os", Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, EOLAPIBaseURL: server.URL,
+	}
+	var platforms []types.PatchPlatform
+	for i, arch := range []string{"amd64", "arm64"} {
+		file := filepath.Join(opts.Report, arch+".json")
+		results := "[]"
+		if i == 0 {
+			results = `[{"Class":"os-pkgs","Type":"ubuntu","Vulnerabilities":[{"PkgName":"libc6","InstalledVersion":"1","FixedVersion":"2","VulnerabilityID":"CVE-2099-1"}]}]`
+		}
+		id, err := source.PlatformConfigDigest(t.Context(), &ispec.Platform{OS: "linux", Architecture: arch})
+		require.NoError(t, err)
+		data := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"ImageID":"%s","OS":{"Family":"ubuntu","Name":"%s"},"ImageConfig":{"architecture":"%s","os":"linux"}},"Results":%s}`,
+			id, []string{"24.04", "20.04"}[i], arch, results)
+		require.NoError(t, os.WriteFile(file, []byte(data), 0o600))
+		platforms = append(platforms, types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: arch}, ReportFile: file})
+	}
+	old := patchPlatformImage
+	t.Cleanup(func() { patchPlatformImage = old })
+	var workers atomic.Int32
+	patchPlatformImage = func(context.Context, *types.Options, types.PatchPlatform, bool, chan<- *client.SolveStatus,
+		*unversioned.UpdateManifest, string, string, map[string]string, digest.Digest,
+	) (*types.PatchResult, error) {
+		workers.Add(1)
+		return nil, errors.New("unexpected worker")
+	}
+	err = patchPreparedMultiPlatformImage(t.Context(), opts, platforms)
+	require.ErrorContains(t, err, "EOL operating system: ubuntu 20.04 (linux/arm64)")
+	require.Zero(t, workers.Load())
+	require.EqualValues(t, 2, calls.Load())
+	require.NoDirExists(t, opts.OCIDir)
+}
+
+func TestLifecycleBudget(t *testing.T) {
+	require.Equal(t, 30*time.Second, lifecycleTimeout(time.Hour))
+	require.Equal(t, time.Second, lifecycleTimeout(10*time.Second))
+}
+
+func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
+	offlineLifecycleClient(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debian/releases/9" {
+			fmt.Fprint(w, `{"result":{"isEol":true}}`)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	for _, parentDeadline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parentDeadline=%t", parentDeadline), func(t *testing.T) {
+			opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
+			var targets []*lifecycleTarget
+			for _, v := range []struct{ arch, version string }{{"amd64", "12"}, {"arm64", "9"}} {
+				targets = append(targets, &lifecycleTarget{
+					platform:     &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: v.arch}},
+					configDigest: digest.FromString(v.arch),
+					updates: &unversioned.UpdateManifest{ImageID: digest.FromString(v.arch).String(), Metadata: unversioned.Metadata{
+						Config: unversioned.Config{OS: "linux", Arch: v.arch}, OS: unversioned.OS{Type: "debian", Version: v.version},
+					}},
+				})
+			}
+			ctx := t.Context()
+			if parentDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+				defer cancel()
+			}
+			err := lifecyclePreflight(ctx, opts, nil, targets)
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			require.Equal(t, parentDeadline, errors.Is(err, context.DeadlineExceeded))
+			require.ErrorContains(t, err, "EOL operating system: debian 9")
+		})
+	}
+}
+
+func TestLifecycleUnverifiedReportCannotBlockInput(t *testing.T) {
+	offlineLifecycleClient(t)
+	source := openSolveTestSource(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer server.Close()
+	for _, id := range []string{"", digest.FromString("stale").String()} {
+		opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
+		target := &lifecycleTarget{
+			platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+			updates:  &unversioned.UpdateManifest{ImageID: id, Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}}},
+		}
+		require.NoError(t, lifecyclePreflight(t.Context(), opts, nil, []*lifecycleTarget{target}))
+	}
+	require.Zero(t, calls.Load())
+}
+
+type lifecycleBuild struct{ client gw.Client }
+
+//nolint:gocritic // The BuildKit interface passes SolveOpt by value.
+func (b lifecycleBuild) Build(ctx context.Context, opts client.SolveOpt, _ string, fn gw.BuildFunc, _ chan *client.SolveStatus) (*client.SolveResponse, error) {
+	if len(opts.Exports) > 0 {
+		return nil, errors.New("preflight may not export")
+	}
+	_, err := fn(ctx, b.client)
+	return nil, err
+}
+
+func TestLifecycleInputPreparedBeforeBudget(t *testing.T) {
+	source := openSolveTestSource(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer server.Close()
+	previous := utils.GetEOLAPIBaseURL()
+	utils.SetEOLAPIBaseURL(server.URL)
+	t.Cleanup(func() { utils.SetEOLAPIBaseURL(previous) })
+	opts := &types.Options{Timeout: time.Minute, OCISource: source, ExitOnEOL: true}
+	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	gateway := new(mocks.MockGWClient)
+	ref := new(mocks.MockReference)
+	res := gw.NewResult()
+	res.SetRef(ref)
+	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
+	// Even a cold solve uses the patch deadline. Only subsequent metadata reads
+	// and lookups use the shorter lifecycle deadline.
+	parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+	defer cancel()
+	deadline, _ := parent.Deadline()
+	patchBudget := mock.MatchedBy(func(ctx context.Context) bool { d, _ := ctx.Deadline(); return d.Equal(deadline) })
+	checkBudget := mock.MatchedBy(func(ctx context.Context) bool {
+		d, ok := ctx.Deadline()
+		return ok && time.Until(d) <= lifecycleTimeout(opts.Timeout)
+	})
+	gateway.On("Solve", patchBudget, mock.Anything).Return(res, nil).Once()
+	gateway.On("Solve", checkBudget, mock.Anything).Return(res, nil)
+	data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
+	ref.On("StatFile", checkBudget, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
+	ref.On("ReadFile", checkBudget, mock.Anything).Return(data, nil)
+	err := lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{{platform: &platform}})
+	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+	gateway.AssertExpectations(t)
+	ref.AssertExpectations(t)
+}
+
+func TestLifecycleSlowEmptyReportStillChecksVerifiedOS(t *testing.T) {
+	source := openSolveTestSource(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer server.Close()
+	opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
+	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	gateway := new(mocks.MockGWClient)
+	gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
+	gateway.On("Solve", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		ctx, ok := args.Get(0).(context.Context)
+		if ok {
+			<-ctx.Done()
+		}
+	}).Return((*gw.Result)(nil), context.DeadlineExceeded)
+	target := &lifecycleTarget{
+		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		updates: &unversioned.UpdateManifest{
+			ImageID:  digest.FromBytes(cfg).String(),
+			Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+		},
+	}
+	parent, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	// A required sibling consumes its full patch deadline. The empty
+	// report must still be checked in time to retain the rejection.
+	sibling := &lifecycleTarget{platform: target.platform}
+	fixable := *target.updates
+	fixable.OSUpdates = unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}}
+	stalled := &lifecycleTarget{platform: target.platform, updates: &fixable}
+	err := lifecyclePreflight(parent, opts, lifecycleBuild{gateway}, []*lifecycleTarget{target, sibling, stalled})
+	require.ErrorIs(t, stalled.policy, types.ErrLifecyclePolicy)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+	require.ErrorIs(t, target.policy, types.ErrLifecyclePolicy)
+	require.False(t, target.nativeChisel)
+}
+
+func TestLifecycleNativeChiselIsNotAnImageWidePolicy(t *testing.T) {
+	source := openSolveTestSource(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+	defer server.Close()
+
+	opts := &types.Options{Timeout: time.Minute, OCISource: source, IgnoreError: true, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
+	gateway, ref := nativeChiselOSReleaseClient(t, []byte("ID=ubuntu\nVERSION_ID=20.04\n"), nil)
+	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return("", source.Descriptor.Digest, cfg, nil)
+	target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
+	err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, []*lifecycleTarget{target})
+	require.True(t, target.nativeChisel, "the worker must retain the targeted Chisel rejection")
+	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+	gateway.AssertExpectations(t)
+	ref.AssertExpectations(t)
+}
+
+func TestLifecycleChiselOverrideDoesNotReplaceInputOS(t *testing.T) {
+	for _, version := range []string{"20.04", ""} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"result":{"isEol":%t}}`, r.URL.Path == "/ubuntu/releases/20.04")
+		}))
+		t.Cleanup(server.Close)
+		opts := &types.Options{ChiselRelease: "ubuntu-24.04", EOLAPIBaseURL: server.URL, ExitOnEOL: true}
+		gateway := new(mocks.MockGWClient)
+		ref := new(mocks.MockReference)
+		gateway.On("Solve", mock.Anything, mock.Anything).Return(&gw.Result{Ref: ref}, nil)
+		ref.On("StatFile", mock.Anything, mock.Anything).Return(&fstypes.Stat{Size: 32}, nil)
+		ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte("ID=ubuntu\nVERSION_ID="+version+"\n"), nil)
+		platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+		target := &lifecycleTarget{platform: platform, config: &buildkit.Config{Platform: &platform.Platform}}
+		target.resolveOS(t.Context(), gateway, opts)
+		if version == "" {
+			require.NoError(t, target.policy, "a patch override is not OS evidence")
+		} else {
+			require.ErrorIs(t, target.policy, types.ErrLifecyclePolicy)
+		}
+	}
+}
+
+func TestLifecycleEmptyReportUsesOneBoundedConnection(t *testing.T) {
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	calls := 0
+	bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+		calls++
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), time.Second)
+		return nil, context.DeadlineExceeded
+	}
+	opts := &types.Options{OCISource: openSolveTestSource(t), PatchedTag: "example.org/a:b", Report: "parsed", PkgTypes: "os", ExitOnEOL: true, Timeout: 10 * time.Second}
+	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	for _, multi := range []bool{false, true} {
+		_, err := patchSingleArchImageWithUpdates(t.Context(), opts, platform, multi, nil, &unversioned.UpdateManifest{})
+		require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+		require.Equal(t, 1, calls, "a platform worker must not retry a completed preflight")
+	}
+}
+
+// Use an in-memory transport so the timeout checks can run entirely on
+// the test clock, including the time reserved for the report fallback.
+type lifecycleTestMirror struct{ atomic.Int32 }
+
+func (m *lifecycleTestMirror) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if req.URL.String() != "https://mirror.invalid/products/ubuntu/releases/20.04" {
+		return nil, errors.New("unexpected OS lookup")
+	}
+	m.Add(1)
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"result":{"isEol":true}}`))}, nil
+}
+
+func TestLifecycleSlowBuilderStillChecksVerifiedLayoutOS(t *testing.T) {
+	for _, stage := range []string{"connection", "configuration", "unverified", "mixed"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				source := openSolveTestSource(t)
+				platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+				id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+				require.NoError(t, err)
+				if stage == "unverified" {
+					id = digest.FromString("different input")
+				}
+				var calls lifecycleTestMirror
+				original := http.DefaultTransport
+				http.DefaultTransport = &calls
+				t.Cleanup(func() { http.DefaultTransport = original })
+				opts := &types.Options{Timeout: 4 * time.Second, OCISource: source, ExitOnEOL: true, EOLAPIBaseURL: "https://mirror.invalid/products"}
+				target := &lifecycleTarget{platform: &platform, updates: &unversioned.UpdateManifest{
+					ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+				}}
+				var bk buildkitBuildClient
+				if stage == "configuration" {
+					gateway := new(mocks.MockGWClient)
+					gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+						if ctx, ok := args.Get(0).(context.Context); ok {
+							<-ctx.Done()
+						}
+					}).Return("", digest.Digest(""), []byte(nil), context.DeadlineExceeded).Once()
+					bk = lifecycleBuild{gateway}
+				} else {
+					old := bkNewClient
+					t.Cleanup(func() { bkNewClient = old })
+					bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+						if stage == "mixed" {
+							// A cold connection can outlast the entire optional check budget.
+							select {
+							case <-time.After(lifecycleTimeout(opts.Timeout) + 100*time.Millisecond):
+								return nil, errors.New("builder unavailable")
+							case <-ctx.Done():
+								t.Fatal("required startup was cut short")
+							}
+						}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+				}
+				targets := lifecycleTargets{target}
+				if stage == "mixed" {
+					targets = append(targets, &lifecycleTarget{
+						platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}},
+						updates:  &unversioned.UpdateManifest{OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}}},
+					})
+				}
+				parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+				defer cancel()
+				err = lifecyclePreflight(parent, opts, bk, targets)
+				if stage == "unverified" {
+					require.NoError(t, err)
+					require.Zero(t, calls.Load())
+					return
+				}
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.EqualValues(t, 1, calls.Load())
+			})
+		})
+	}
+}
+
+func TestLifecycleSkipsUnsupportedTargetsBeforeBuildKit(t *testing.T) {
+	opts := &types.Options{Image: "example.invalid/app:1", ExitOnEOL: true, Timeout: time.Minute}
+	var targets lifecycleTargets
+	for _, p := range []ispec.Platform{
+		{OS: "freebsd", Architecture: "amd64"},
+		{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.6019"},
+		{OS: "linux", Architecture: "loong64"},
+	} {
+		targets = append(targets, &lifecycleTarget{platform: &types.PatchPlatform{Platform: p}, image: opts.Image})
+	}
+	bk := new(recordingBuildClient)
+	require.NoError(t, lifecyclePreflight(t.Context(), opts, bk, targets))
+	require.Empty(t, bk.solveOpts, "unsupported inputs must not even start a BuildKit session")
+}
+
+func TestReportsDoNotEnablePreflight(t *testing.T) {
+	bk := new(recordingBuildClient)
+	for _, updates := range []*unversioned.UpdateManifest{nil, {}, {OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}}}} {
+		target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: updates}
+		require.NoError(t, lifecyclePreflight(t.Context(), &types.Options{Timeout: time.Minute}, bk, lifecycleTargets{target}))
+	}
+	require.Empty(t, bk.solveOpts)
+}

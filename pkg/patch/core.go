@@ -1,6 +1,7 @@
 package patch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	copachisel "github.com/project-copacetic/copacetic/pkg/chisel"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/langmgr"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -66,7 +68,9 @@ type Options struct {
 	GoVCSURL            string
 
 	// EOL configuration
-	ExitOnEOL bool
+	ExitOnEOL        bool
+	lifecycleChecked bool // CLI preflight already handled policy.
+	eolAPIBaseURL    string
 }
 
 // Result contains the result of the core patching operation.
@@ -596,8 +600,8 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 		// Local and Git release overrides do not encode an Ubuntu version. The
 		// native Chisel flow validates and materializes those definitions later,
 		// so only run the EOL lookup when a concrete version is available.
-		if osVersion != "" {
-			isEOL, eolDate, checkErr := utils.CheckEOSL(osType, osVersion)
+		if !opts.lifecycleChecked && osVersion != "" {
+			isEOL, eolDate, checkErr := lifecycle.CheckEOSL(cmp.Or(opts.eolAPIBaseURL, utils.GetEOLAPIBaseURL()), osType, osVersion)
 			if checkErr != nil {
 				log.Warnf("Failed to check EOL status for %s %s: %v. Patch attempt will proceed.", osType, osVersion, checkErr)
 			} else if isEOL {

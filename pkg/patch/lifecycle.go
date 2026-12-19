@@ -1,0 +1,328 @@
+package patch
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/containerd/platforms"
+	"github.com/moby/buildkit/client/llb"
+	gw "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
+	"github.com/project-copacetic/copacetic/pkg/types"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/utils"
+	log "github.com/sirupsen/logrus"
+)
+
+type lifecycleTarget struct {
+	platform     *types.PatchPlatform
+	image        string
+	updates      *unversioned.UpdateManifest
+	policy       error
+	checked      bool
+	configDigest digest.Digest
+	config       *buildkit.Config
+	nativeChisel bool
+}
+
+type lifecycleTargets []*lifecycleTarget
+
+func (ts lifecycleTargets) each(fn func(*lifecycleTarget)) {
+	var wg sync.WaitGroup
+	for _, t := range ts {
+		wg.Go(func() { fn(t) })
+	}
+	wg.Wait()
+}
+
+func (t *lifecycleTarget) needsInput() bool { return !t.updates.Empty() }
+
+func lifecycleEndpoint(opts *types.Options) string {
+	return cmp.Or(opts.EOLAPIBaseURL, utils.GetEOLAPIBaseURL())
+}
+
+func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
+
+func (t *lifecycleTarget) hasReportOS() bool {
+	return t.canVerifyReport() && t.matchesReport()
+}
+
+func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
+	if !opts.ExitOnEOL {
+		return nil
+	}
+	var targets lifecycleTargets
+	for i := range platforms {
+		p := &platforms[i]
+		in := inputs[buildkit.PlatformKey(p.Platform)]
+		if !p.ShouldPreserve {
+			targets = append(targets, &lifecycleTarget{platform: p, image: in.image, updates: in.updates})
+		}
+	}
+	if err := lifecyclePreflight(ctx, opts, nil, targets); err != nil {
+		return err
+	}
+	// Targeted Chisel rejection belongs to its worker, not the image-wide gate.
+	for _, t := range targets {
+		if t.nativeChisel {
+			key := buildkit.PlatformKey(t.platform.Platform)
+			in := inputs[key]
+			in.reportErr = errNativeChiselTargetedPatch
+			inputs[key] = in
+		}
+	}
+	return nil
+}
+
+// An empty-report-only run budgets even the builder connection. Otherwise
+// required pulls use the patch deadline. Checks overlap; none may outlive the patch.
+func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, targets lifecycleTargets) error {
+	if !opts.ExitOnEOL {
+		return nil
+	}
+	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool { return !isSupportedPatchPlatform(&t.platform.Platform) })
+	if len(targets) == 0 {
+		return nil
+	}
+	budget := lifecycleTimeout(opts.Timeout)
+	ctx := parent
+	if !slices.ContainsFunc(targets, (*lifecycleTarget).needsInput) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, budget)
+		defer cancel()
+	}
+	if err := targets.inspect(ctx, bk, opts); err != nil {
+		log.Warnf("Could not inspect image OS: %v", err)
+		fallback, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		targets.each(func(t *lifecycleTarget) {
+			if !t.checked {
+				t.reportOnly(fallback, opts)
+			}
+		})
+	}
+	var policy error
+	for _, t := range targets {
+		policy = errors.Join(policy, t.policy)
+	}
+	// A deadline on a sibling must not turn a confirmed rejection into
+	// an ordinary timeout that bulk or chart mode can ignore.
+	return errors.Join(policy, parent.Err())
+}
+
+func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options) error {
+	// Empty reports share a short budget. If any child actually needs its
+	// layers, allow cold startup until the patch deadline, reserving only
+	// the last half-check for verified reports if BuildKit is unavailable.
+	var startup *time.Timer
+	if deadline, ok := ctx.Deadline(); ok && slices.ContainsFunc(ts, (*lifecycleTarget).canVerifyReport) {
+		remaining := time.Until(deadline)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		startup = time.AfterFunc(remaining-min(remaining, lifecycleTimeout(opts.Timeout))/2, cancel)
+		defer startup.Stop()
+	}
+	if bk == nil {
+		client, err := bkNewClient(ctx, buildkit.Opts{Addr: opts.BkAddr, CACertPath: opts.BkCACertPath, CertPath: opts.BkCertPath, KeyPath: opts.BkKeyPath})
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		bk = client
+	}
+	var images []string
+	for _, t := range ts {
+		images = append(images, t.image)
+	}
+	solve, err := preflightSolve(ctx, opts, images)
+	if err != nil {
+		return err
+	}
+	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
+		if startup != nil && !startup.Stop() {
+			return nil, context.DeadlineExceeded
+		}
+		ts.each(func(t *lifecycleTarget) {
+			if t.needsInput() {
+				pull, release := t.reserveReportTime(ctx, opts)
+				t.resolve(pull, c, opts)
+				release()
+			}
+			// Start as soon as this child is ready. A stalled sibling must
+			// not consume the time reserved for a verified report.
+			checks, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
+			defer cancel()
+			t.resolveOS(checks, c, opts)
+		})
+		return gw.NewResult(), nil
+	}, nil)
+	return err
+}
+
+func (t *lifecycleTarget) canVerifyReport() bool {
+	return t.updates != nil && t.updates.ImageID != "" && t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != ""
+}
+
+// A required pull or connection can use the patch deadline, except for
+// the final slice needed to verify report evidence if that operation stalls.
+func (t *lifecycleTarget) reserveReportTime(ctx context.Context, opts *types.Options) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok || !opts.ExitOnEOL || !t.canVerifyReport() {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline.Add(-min(time.Until(deadline), lifecycleTimeout(opts.Timeout))/2))
+}
+
+func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
+	if t.configDigest == "" && t.canVerifyReport() {
+		if opts.OCISource != nil {
+			t.configDigest, _ = opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
+		} else {
+			t.verifyRegistryReport(ctx, opts.Image)
+		}
+	}
+	t.assessOS(ctx, opts, nil)
+}
+
+// A builder outage need not hide an EOL decision for a registry
+// report. Never substitute a remote image for a daemon-local input.
+func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string) {
+	if _, local, _ := localPlatformDescriptor(ctx, image, &t.platform.Platform); local {
+		return
+	}
+	source, err := resolveImageSource(ctx, t.image)
+	if err != nil || !source.Registry {
+		return
+	}
+	if _, pinned, ok := strings.Cut(t.image, "@"); ok && pinned != source.Descriptor.Digest.String() {
+		return
+	}
+	child, err := platformSourceReference(source, &t.platform.Platform)
+	if err != nil {
+		return
+	}
+	desc, err := sourcePlatformDescriptor(source, &t.platform.Platform)
+	if err != nil {
+		return
+	}
+	manifest, err := readCapturedManifest(ctx, child, desc)
+	if err == nil && manifest.Config.Digest.Validate() == nil {
+		t.configDigest = manifest.Config.Digest
+	}
+}
+
+// A tag or architecture alone cannot bind observations to the input.
+func (t *lifecycleTarget) matchesReport() bool {
+	if t.updates == nil || t.configDigest == "" || t.updates.ImageID != t.configDigest.String() {
+		return false
+	}
+	cfg := t.updates.Metadata.Config
+	reported := ispec.Platform{OS: cfg.OS, Architecture: cfg.Arch, Variant: cfg.Variant}
+	return cfg.OS != "" && cfg.Arch != "" && platforms.Format(platforms.Normalize(reported)) == platforms.Format(platforms.Normalize(t.platform.Platform))
+}
+
+func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *types.Options) (*buildkit.Config, error) {
+	p := &t.platform.Platform
+	source := opts.OCISource
+	if source == nil {
+		return buildkit.ReadSuppliedImage(ctx, c, t.image, p)
+	}
+	data, err := source.ResolveImageConfig(ctx, c, p)
+	if err != nil {
+		return nil, err
+	}
+	state, err := source.State(ctx, p, data)
+	return &buildkit.Config{Client: c, Platform: p, ConfigData: data, ImageState: state}, err
+}
+
+// Inspect the supplied child, never a prior patch's recorded base. The original
+// config bytes (before adding labels) identify the supplied scanner report.
+func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.Options) {
+	p := &t.platform.Platform
+	cfg, err := suppliedConfig(ctx, c, t, opts)
+	if err != nil {
+		log.Warnf("Could not read image OS for %s: %v", buildkit.FormatPlatform(t.platform.Platform), err)
+		return
+	}
+	if opts.OCISource == nil {
+		_, actual, _ := strings.Cut(cfg.SuppliedImage, "@")
+		if _, selected, pinned := strings.Cut(t.image, "@"); pinned && selected != actual {
+			log.Warn("Resolved image digest differs from selected input")
+			return
+		}
+	}
+	t.config, t.configDigest = cfg, digest.FromBytes(cfg.ConfigData)
+	if t.needsInput() {
+		// This pull is necessary for the patch itself. Do not charge it to the OS check.
+		if def, err := cfg.ImageState.Marshal(ctx, llb.Platform(*p)); err == nil {
+			_, _ = c.Solve(ctx, gw.SolveRequest{Definition: def.ToPB(), Evaluate: true})
+		}
+	}
+}
+
+func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options) {
+	read := ctx
+	// Leave time to verify report evidence independent of the gateway.
+	if t.canVerifyReport() {
+		deadline, _ := ctx.Deadline()
+		var cancel context.CancelFunc
+		read, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	if !t.needsInput() {
+		t.resolve(read, c, opts)
+	}
+	if t.config == nil {
+		t.reportOnly(ctx, opts)
+		return
+	}
+	if !t.needsInput() {
+		// Only positive evidence rejects a targeted patch. Do not retry an
+		// inconclusive check outside the shared image budget.
+		t.nativeChisel, _ = hasNativeChiselManifest(read, c, t.config, &t.platform.Platform)
+	}
+	// --chisel-release selects patch inputs, not the installed OS.
+	data, exists, err := common.TryExtractOSReleaseFromState(read, c, &t.config.ImageState)
+	var os *common.OSInfo
+	if err == nil && exists {
+		os, err = common.GetOSInfo(read, data)
+	}
+	if err != nil {
+		log.Debugf("Could not read os-release: %v", err)
+	}
+	t.assessOS(ctx, opts, os)
+}
+
+func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os *common.OSInfo) {
+	t.checked = true
+	platform := buildkit.FormatPlatform(t.platform.Platform)
+	if os == nil || os.Version == "" {
+		if !t.hasReportOS() {
+			log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
+			return
+		}
+		report := t.updates.Metadata.OS
+		os = &common.OSInfo{Type: report.Type, Version: report.Version}
+	}
+	name := strings.ToLower(strings.TrimSpace(os.Type))
+	if name != "rhel" {
+		name = utils.CanonicalOSType(name)
+	}
+	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, os.Version)
+	if err != nil {
+		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, os.Version, platform, err)
+	} else if eol {
+		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, os.Version, platform)
+	}
+}

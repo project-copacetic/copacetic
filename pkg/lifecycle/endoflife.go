@@ -1,0 +1,185 @@
+package lifecycle
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+)
+
+const DefaultEOLAPIBaseURL = "https://endoflife.date/api/v1/products"
+
+type endOfLifeProvider struct {
+	client http.Client
+	base   string
+}
+
+func newEndOfLife(base string) (*endOfLifeProvider, error) {
+	u, err := url.Parse(cmp.Or(base, DefaultEOLAPIBaseURL))
+	if err != nil || !slices.Contains([]string{"http", "https"}, u.Scheme) || u.Hostname() == "" || !cleanProductsURL(u) {
+		return nil, errors.New("invalid endoflife products base URL")
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	p := &endOfLifeProvider{base: u.String()}
+	p.client.Timeout = 10 * time.Second
+	p.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		target := req.URL
+		if len(via) >= 10 || target.Scheme != u.Scheme || !strings.EqualFold(target.Host, u.Host) || !cleanProductsURL(target) ||
+			!strings.HasPrefix(target.Path+"/", u.Path+"/") {
+			return errors.New("disallowed endoflife redirect")
+		}
+		return nil
+	}
+	return p, nil
+}
+
+// Only an origin and a clean, unescaped path are allowed. JoinPath cleans
+// dot segments and repeated slashes while preserving a trailing slash.
+func cleanProductsURL(u *url.URL) bool {
+	plain := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+	return *u == plain && u.EscapedPath() == u.Path && (u.Path == "" || u.JoinPath().Path == u.Path)
+}
+
+type eolRelease struct {
+	Name, EOLFrom string
+	IsEOL         *bool
+	IsMaintained  bool
+}
+
+// ValidateEndpoint rejects a malformed mirror before attempting a patch.
+func ValidateEndpoint(base string) error {
+	_, err := newEndOfLife(base)
+	return err
+}
+
+// CheckOS requires an explicit isEol decision for the requested release.
+// Missing data and API failures never establish support or end of life.
+func CheckOS(ctx context.Context, base, name, version string) (bool, error) {
+	p, err := newEndOfLife(base)
+	if err != nil {
+		return false, err
+	}
+	legacy, route := productRoutes(name, strings.ToLower(strings.TrimSpace(version)))
+	if route.product == "" {
+		return false, errors.New("unknown OS release")
+	}
+	if p.base != DefaultEOLAPIBaseURL && legacy != route {
+		r, err := p.release(ctx, legacy)
+		if !errors.Is(err, errProviderNotFound) {
+			return decision(legacy, r, err)
+		}
+	}
+	r, err := p.release(ctx, route)
+	return decision(route, r, err)
+}
+
+func decision(route eolRoute, r eolRelease, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	if r.IsEOL == nil || cmp.Or(r.Name, route.cycle) != route.cycle {
+		return false, errors.New("missing or mismatched OS release decision")
+	}
+	return *r.IsEOL, nil
+}
+
+func (p *endOfLifeProvider) release(ctx context.Context, route eolRoute) (eolRelease, error) {
+	var response struct{ Result eolRelease }
+	endpoint := p.base + "/" + route.product + "/releases/" + route.cycle
+	err := providerJSON(ctx, &p.client, endpoint, 1<<20, &response)
+	return response.Result, err
+}
+
+// CheckEOSL preserves the single-route and maintenance policy of utils.CheckEOSL.
+func CheckEOSL(base, name, version string) (bool, string, error) {
+	if name == "" || version == "" {
+		return false, "", errors.New("internal error: OS type and version must be provided for EOL check")
+	}
+	legacy, _ := productRoutes(strings.ToLower(name), strings.ToLower(version))
+	if !legacySegment.MatchString(legacy.product) || !legacySegment.MatchString(legacy.cycle) {
+		log.Warn("Unable to determine OS product and version; skipping EOL check")
+		return false, "Normalization Failed", nil
+	}
+	p, err := newEndOfLife(base)
+	if err != nil {
+		return false, "", err
+	}
+	// Four backoffs (15s total) plus a final request.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second+p.client.Timeout)
+	defer cancel()
+	r, err := p.release(ctx, legacy)
+	switch {
+	case errors.Is(err, errProviderNotFound):
+		log.Warnf("EOL Check: OS/Version %s/%s not found in the database (404).", legacy.product, legacy.cycle)
+		return false, "Not in EOL DB", nil
+	case errors.Is(err, errProviderRateLimited), ctx.Err() != nil:
+		return false, "API Rate Limited", errors.New("rate limited by EOL API, retry timeout exceeded")
+	case err != nil:
+		return false, "", err
+	}
+	if r.EOLFrom == "" || strings.EqualFold(r.EOLFrom, "null") {
+		r.EOLFrom = "Unknown"
+	}
+	return !r.IsMaintained || (r.IsEOL != nil && *r.IsEOL), r.EOLFrom, nil
+}
+
+type providerStatus int
+
+func (status providerStatus) Error() string {
+	return fmt.Sprintf("provider returned HTTP %d", int(status))
+}
+
+const (
+	errProviderNotFound    providerStatus = http.StatusNotFound
+	errProviderRateLimited providerStatus = http.StatusTooManyRequests
+)
+
+// Use the caller's budget, including retries. Never include
+// response bodies, redirect targets or request data in reported errors.
+func providerJSON[T any](ctx context.Context, client *http.Client, endpoint string, limit int64, dst *T) error {
+	for delay := time.Second; ; delay *= 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return errors.New("invalid provider request")
+		}
+		req.Header.Set("User-Agent", "copacetic")
+		resp, err := client.Do(req)
+		if err != nil {
+			return errors.New("provider request failed")
+		}
+
+		err = readProviderJSON(resp, limit, dst)
+		if !errors.Is(err, errProviderRateLimited) || delay > 8*time.Second {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func readProviderJSON[T any](resp *http.Response, limit int64, dst *T) error {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return providerStatus(resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, dst) != nil {
+		return errors.New("invalid or oversized provider response")
+	}
+	return nil
+}
