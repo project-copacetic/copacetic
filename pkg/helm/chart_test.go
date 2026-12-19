@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,7 +20,8 @@ func TestDownloadChartUsesOCIHelmPull(t *testing.T) {
 	orig := RunHelm
 	t.Cleanup(func() { RunHelm = orig })
 	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
-		assert.Equal(t, []string{"pull", "--destination", args[2], "--version", "1.0.0", "oci://example.com/charts/app"}, args)
+		require.Len(t, args, 7)
+		assert.Equal(t, []string{"pull", "--destination", args[2], "--version", "1.0.0", "--", "oci://example.com/charts/app"}, args)
 		return nil, os.WriteFile(filepath.Join(args[2], "app-1.0.0.tgz"), archive, 0o600)
 	}
 	chart, err := DownloadChart(context.Background(), "app", "1.0.0", "oci://example.com/charts")
@@ -34,23 +36,62 @@ func TestDownloadChartUsesHTTPHelmPull(t *testing.T) {
 	orig := RunHelm
 	t.Cleanup(func() { RunHelm = orig })
 	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
-		assert.Equal(t, "app", args[5])
-		assert.Equal(t, []string{"--repo", "https://example.com/charts"}, args[6:])
+		require.Len(t, args, 9)
+		assert.Equal(t, []string{"pull", "--destination", args[2], "--version", "1.0.0", "--repo", "https://example.com/charts", "--", "app"}, args)
 		return nil, os.WriteFile(filepath.Join(args[2], "app-1.0.0.tgz"), archive, 0o600)
 	}
 	_, err := DownloadChart(context.Background(), "app", "1.0.0", "https://example.com/charts")
 	require.NoError(t, err)
 }
 
-func TestRenderChartUsesIncludeCRDs(t *testing.T) {
+func TestDownloadChartValidatesArchiveName(t *testing.T) {
+	archive := testChartArchive(t, "--invalid", "1.0.0", "")
 	orig := RunHelm
 	t.Cleanup(func() { RunHelm = orig })
 	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
-		assert.Equal(t, "template", args[0])
-		assert.Equal(t, []string{"--include-crds"}, args[3:])
+		require.Len(t, args, 9)
+		require.Equal(t, "pull", args[0])
+		return nil, os.WriteFile(filepath.Join(args[2], "app-1.0.0.tgz"), archive, 0o600)
+	}
+
+	// The requested name and the metadata inside the archive are independent.
+	_, err := DownloadChart(context.Background(), "app", "1.0.0", "https://example.com/charts")
+	require.ErrorContains(t, err, "invalid chart name")
+}
+
+func TestInvalidChartNamesStopBeforeHelm(t *testing.T) {
+	orig := RunHelm
+	t.Cleanup(func() { RunHelm = orig })
+	RunHelm = func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("unexpected Helm invocation")
+		return nil, nil
+	}
+
+	for _, name := range []string{"", "-invalid", "--", "a/b", "a\\b", "a b", ".", "app..test", "app-", "App", strings.Repeat("a", 54)} {
+		_, err := DownloadChart(context.Background(), name, "1.0.0", "https://example.com/charts")
+		require.ErrorContains(t, err, "invalid chart name", "pull %q", name)
+
+		// Callers can also construct a Chart without going through DownloadChart.
+		_, err = RenderChart(context.Background(), &Chart{Metadata: Metadata{Name: name}})
+		require.ErrorContains(t, err, "invalid chart name", "render %q", name)
+	}
+}
+
+func TestRenderChartUsesIncludeCRDs(t *testing.T) {
+	orig := RunHelm
+	t.Cleanup(func() { RunHelm = orig })
+	name := "app-1." + strings.Repeat("a", 47)
+	archive := testChartArchive(t, name, "1.0.0", "")
+	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
+		require.Len(t, args, 5)
+		assert.Equal(t, []string{"template", "--include-crds", "--", name}, args[:4])
+		assert.Equal(t, "chart.tgz", filepath.Base(args[4]))
+		data, err := os.ReadFile(args[4])
+		require.NoError(t, err)
+		assert.Equal(t, archive, data)
 		return []byte("apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - image: nginx:1\n"), nil
 	}
-	chart := &Chart{Metadata: Metadata{Name: "app"}, Archive: testChartArchive(t, "app", "1.0.0", "")}
+	chart := &Chart{Metadata: Metadata{Name: name}, Archive: archive}
 	rendered, err := RenderChart(context.Background(), chart)
 	require.NoError(t, err)
 	assert.Contains(t, rendered, "nginx:1")

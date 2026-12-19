@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -41,8 +42,25 @@ type Dependency struct {
 	Repository string `yaml:"repository"`
 }
 
+// Copa uses the chart name as the Helm release name when rendering.
+// Match Helm's ValidateReleaseName rules, including dotted names.
+const releaseNameLabel = `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
+
+var releaseNamePattern = regexp.MustCompile(`^` + releaseNameLabel + `(\.` + releaseNameLabel + `)*$`)
+
+func validateChartName(name string) error {
+	const maxReleaseNameLen = 53
+	if len(name) > maxReleaseNameLen || !releaseNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid chart name %q: expected a DNS subdomain of at most %d characters", name, maxReleaseNameLen)
+	}
+	return nil
+}
+
 // DownloadChart downloads and reads a chart archive with the Helm CLI.
 var DownloadChart = func(ctx context.Context, name, version, repository string) (*Chart, error) {
+	if err := validateChartName(name); err != nil {
+		return nil, err
+	}
 	tmpDir, err := utils.MkdirTemp("copa-helm-pull-*")
 	if err != nil {
 		return nil, fmt.Errorf("create chart download directory: %w", err)
@@ -50,11 +68,13 @@ var DownloadChart = func(ctx context.Context, name, version, repository string) 
 	defer os.RemoveAll(tmpDir)
 
 	args := []string{"pull", "--destination", tmpDir, "--version", version}
+	ref := name
 	if strings.HasPrefix(repository, "oci://") {
-		args = append(args, strings.TrimSuffix(repository, "/")+"/"+name)
+		ref = strings.TrimSuffix(repository, "/") + "/" + name
 	} else {
-		args = append(args, name, "--repo", repository)
+		args = append(args, "--repo", repository)
 	}
+	args = append(args, "--", ref)
 	if _, err := RunHelm(ctx, args...); err != nil {
 		return nil, fmt.Errorf("pull chart %q v%s from %s: %w", name, version, repository, err)
 	}
@@ -98,6 +118,9 @@ func loadChart(archive []byte) (*Chart, error) {
 	}
 	if metadata.Name == "" || metadata.Version == "" {
 		return nil, fmt.Errorf("chart.yaml must contain name and version")
+	}
+	if err := validateChartName(metadata.Name); err != nil {
+		return nil, err
 	}
 	values := map[string]interface{}{}
 	if valuesYAML, ok := files["values.yaml"]; ok {
@@ -146,16 +169,19 @@ func chartFiles(archive []byte) (map[string][]byte, error) {
 
 // RenderChart renders default chart values, including CRDs and hooks, with the Helm CLI.
 var RenderChart = func(ctx context.Context, ch *Chart) (string, error) {
+	if err := validateChartName(ch.Metadata.Name); err != nil {
+		return "", err
+	}
 	tmpDir, err := utils.MkdirTemp("copa-helm-template-*")
 	if err != nil {
 		return "", fmt.Errorf("create chart render directory: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
-	archivePath := filepath.Join(tmpDir, ch.Metadata.Name+".tgz")
+	archivePath := filepath.Join(tmpDir, "chart.tgz")
 	if err := os.WriteFile(archivePath, ch.Archive, 0o600); err != nil {
 		return "", fmt.Errorf("write chart archive for rendering: %w", err)
 	}
-	output, err := RunHelm(ctx, "template", ch.Metadata.Name, archivePath, "--include-crds")
+	output, err := RunHelm(ctx, "template", "--include-crds", "--", ch.Metadata.Name, archivePath)
 	if err != nil {
 		return "", fmt.Errorf("render chart %q: %w", ch.Metadata.Name, err)
 	}

@@ -22,6 +22,8 @@ Chart-aware patching discovers the images rendered by a Helm chart, patches them
 
 Chart patching requires the `helm` CLI in `PATH`. Copa invokes Helm directly for chart pull, rendering, packaging, and OCI push operations, so the CLI uses your existing Helm repository and registry credentials.
 
+Copa uses the chart name as the release name when rendering. Both the requested name and the name in `Chart.yaml` must follow Helm's release naming rules. Each name can contain up to 53 lowercase letters, digits, hyphens and dots. Each dot-separated part must start and end with a letter or digit.
+
 ### Single chart
 
 ```bash
