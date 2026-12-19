@@ -55,7 +55,7 @@ func TestLifecycleFlagsValidateBeforePatch(t *testing.T) {
 func TestLifecycleWritesSeparatelyOnNoUpdatesAndPolicyFailure(t *testing.T) {
 	old := patchImage
 	t.Cleanup(func() { patchImage = old })
-	for _, outcome := range []error{types.ErrNoUpdatesFound, errors.New("EOL operating system")} {
+	for _, outcome := range []error{types.ErrNoUpdatesFound, types.ErrLifecyclePolicy, errors.Join(types.ErrNoUpdatesFound, types.ErrLifecyclePolicy)} {
 		dir := t.TempDir()
 		file := filepath.Join(dir, "input.json")
 		vex := filepath.Join(dir, "vex.json")
@@ -70,10 +70,41 @@ func TestLifecycleWritesSeparatelyOnNoUpdatesAndPolicyFailure(t *testing.T) {
 		cmd := NewPatchCmd()
 		cmd.SilenceUsage = true
 		cmd.SetArgs([]string{"-i", "example.org/a:1", "--lifecycle-output", file, "--lifecycle-providers", "corp", "--lifecycle-providers", "corp,other", "--scanner", "grype", "-o", vex})
-		require.ErrorIs(t, cmd.Execute(), outcome)
+		err := cmd.Execute()
+		if outcome == types.ErrNoUpdatesFound {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+		}
 		data, err := os.ReadFile(file)
 		require.NoError(t, err)
 		require.Contains(t, string(data), `"state": "input"`)
 		require.NoFileExists(t, vex)
 	}
+}
+
+func TestNoUpdatesIsNotACLIError(t *testing.T) {
+	old := patchImage
+	t.Cleanup(func() { patchImage = old })
+	patchImage = func(context.Context, *types.Options) error { return types.ErrNoUpdatesFound }
+	cmd := NewPatchCmd()
+	cmd.SetArgs([]string{"-i", "example.org/app:1"})
+	require.NoError(t, cmd.Execute())
+}
+
+func TestNoUpdatesDoesNotHideLifecycleWriteFailure(t *testing.T) {
+	old := patchImage
+	t.Cleanup(func() { patchImage = old })
+	file := filepath.Join(t.TempDir(), "report.json")
+	patchImage = func(_ context.Context, opts *types.Options) error {
+		opts.Lifecycle.Record(lifecycle.NewResult(opts.Image, "linux/amd64"))
+		require.NoError(t, os.Mkdir(file, 0o700))
+		return types.ErrNoUpdatesFound
+	}
+	cmd := NewPatchCmd()
+	cmd.SilenceUsage = true
+	cmd.SetArgs([]string{"-i", "example.org/app:1", "--lifecycle-output", file})
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "write lifecycle output")
+	require.NotErrorIs(t, err, types.ErrNoUpdatesFound)
 }

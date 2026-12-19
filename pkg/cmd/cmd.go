@@ -182,20 +182,22 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			if err != nil {
 				return fmt.Errorf("validate lifecycle output: %w", err)
 			}
-			if opts.LifecycleOutput != "" {
-				defer func() {
-					if runErr != nil && !opts.Lifecycle.HasResults() {
-						return
-					}
+			// Handle the no-update sentinel before Cobra renders it as an error.
+			// A policy rejection or failed report write must still fail the command.
+			defer func() {
+				noUpdates := types.IsNoUpdates(runErr)
+				if noUpdates {
+					runErr = nil
+				}
+				if opts.LifecycleOutput != "" && (runErr == nil || opts.Lifecycle.HasResults()) {
 					if err := opts.Lifecycle.Write(opts.LifecycleOutput); err != nil {
-						// A failed report write is not a successful no-update exit.
-						if errors.Is(runErr, types.ErrNoUpdatesFound) && !errors.Is(runErr, types.ErrLifecyclePolicy) {
-							runErr = nil
-						}
 						runErr = errors.Join(runErr, fmt.Errorf("write lifecycle output: %w", err))
 					}
-				}()
-			}
+				}
+				if noUpdates && runErr == nil {
+					log.Info("Image is already up-to-date. No patch was applied.")
+				}
+			}()
 
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {

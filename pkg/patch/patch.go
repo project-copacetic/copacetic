@@ -69,7 +69,7 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	}()
 	select {
 	case err := <-ch:
-		if err != nil {
+		if err != nil && !types.IsNoUpdates(err) {
 			// Display styled error
 			fmt.Fprintln(os.Stderr, tui.RenderError(getErrorInfo(err)))
 		}
