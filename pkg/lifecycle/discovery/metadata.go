@@ -145,6 +145,20 @@ func (m *metadata) library(file, ecosystem, name, version string, private bool) 
 	})
 }
 
+// Prefer the exact package record and retain the path seen by the walker.
+func (m *metadata) owner(file string) string {
+	if pkg := m.owned[file]; pkg != "" || len(m.mergedUsr) == 0 {
+		return pkg
+	}
+	if rel, ok := strings.CutPrefix(file, "/usr/"); ok {
+		dir, _, _ := strings.Cut(rel, "/")
+		if m.mergedUsr[dir] {
+			return m.owned[strings.TrimPrefix(file, "/usr")]
+		}
+	}
+	return ""
+}
+
 // File lists, installation records and binaries can arrive in any order.
 func (m *metadata) result() Inventory {
 	for pkg := range m.installedDeb {
@@ -157,7 +171,7 @@ func (m *metadata) result() Inventory {
 		c := &m.Components[i]
 		for _, file := range c.Paths {
 			c.Private = c.Private || c.Ecosystem == purl.TypePyPi && m.directPython[file]
-			if _, owned := m.owned[file]; owned {
+			if m.owner(file) != "" {
 				c.Owner = lifecycle.DistributionOwner
 			}
 		}
@@ -167,7 +181,7 @@ func (m *metadata) result() Inventory {
 	// Only report unknowns after ownership is complete and parse gaps have priority.
 	slices.Sort(m.unidentified)
 	for _, name := range m.unidentified {
-		if _, owned := m.owned[name]; !owned {
+		if m.owner(name) == "" {
 			m.gap(name, errors.New("unidentified executable"))
 		}
 	}

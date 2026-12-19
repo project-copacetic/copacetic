@@ -39,6 +39,7 @@ type metadata struct {
 	retained                    int
 	owned                       map[string]string
 	installedDeb, directPython  map[string]bool
+	mergedUsr                   map[string]bool
 	debFiles                    map[string][]string
 	frameworks                  map[string]int
 	nodeLaunchers, unidentified []string
@@ -62,6 +63,7 @@ func (m *metadata) gap(name string, err error) {
 // The same immutable walk serves both mounts and gateway references.
 type tree interface {
 	entries(string) ([]fs.DirEntry, error)
+	rootLink(fs.DirEntry) (string, error)
 	open(string) (reader, error)
 }
 type reader interface {
@@ -79,6 +81,21 @@ type (
 func (m mount) entries(dir string) ([]fs.DirEntry, error) {
 	return fs.ReadDir(m.FS(), path.Clean(dir[1:]))
 }
+func (m mount) rootLink(e fs.DirEntry) (string, error) { return m.Readlink(e.Name()) }
+
+// ReadDir already carries the symlink target; do not resolve it with StatFile.
+func (gateway) rootLink(e fs.DirEntry) (string, error) {
+	info, err := e.Info()
+	if err != nil {
+		return "", err
+	}
+	st, ok := info.(*fsutil.StatInfo)
+	if !ok {
+		return "", fs.ErrInvalid
+	}
+	return st.Linkname, nil
+}
+
 func (m mount) open(name string) (reader, error)   { return m.Open(name[1:]) }
 func (g gateway) open(name string) (reader, error) { return gatewayFile{g.ctx, g.ref, name}, nil }
 func (gatewayFile) Close() error                   { return nil }
@@ -127,6 +144,8 @@ func walk(ctx context.Context, im tree) Inventory {
 			switch {
 			case e.IsDir():
 				dirs = append(dirs, name)
+			case dir == "/" && e.Type()&fs.ModeSymlink != 0:
+				m.gap(name, m.recordUsrLink(im, e))
 			case e.Type().IsRegular(): // Never follow symlinks or open devices.
 				m.gap(name, m.scan(ctx, im, name, e))
 			}
@@ -134,6 +153,27 @@ func walk(ctx context.Context, im tree) Inventory {
 	}
 	m.gap("/", ctx.Err())
 	return m.result()
+}
+
+// Only a direct root alias such as /bin -> usr/bin establishes equivalence.
+// Never walk through a symlink or infer an alias just because a file is absent.
+func (m *metadata) recordUsrLink(im tree, e fs.DirEntry) error {
+	switch e.Name() {
+	case "bin", "sbin", "lib", "lib32", "lib64", "libx32":
+	default:
+		return nil
+	}
+	target, err := im.rootLink(e)
+	if err != nil {
+		return err
+	}
+	if target == "usr/"+e.Name() || target == "/usr/"+e.Name() {
+		if m.mergedUsr == nil {
+			m.mergedUsr = make(map[string]bool)
+		}
+		m.mergedUsr[e.Name()] = true
+	}
+	return nil
 }
 
 func (m *metadata) scan(ctx context.Context, im tree, name string, e fs.DirEntry) error {

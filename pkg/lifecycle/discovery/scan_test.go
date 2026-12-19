@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,14 @@ func (d directoryReference) ReadDir(_ context.Context, req gw.ReadDirRequest) ([
 		if err != nil {
 			return nil, err
 		}
-		stats = append(stats, &fstypes.Stat{Path: entry.Name(), Size: info.Size(), Mode: uint32(info.Mode())})
+		st := &fstypes.Stat{Path: entry.Name(), Size: info.Size(), Mode: uint32(info.Mode())}
+		if entry.Type()&os.ModeSymlink != 0 {
+			st.Linkname, err = os.Readlink(filepath.Join(d.root, req.Path, entry.Name()))
+			if err != nil {
+				return nil, err
+			}
+		}
+		stats = append(stats, st)
 	}
 	return stats, nil
 }
@@ -292,5 +300,59 @@ func TestNodeReleaseRequiresCompleteEmbeddedURL(t *testing.T) {
 		var h interpreterHints
 		h.observe([]byte("node_module_register\x00" + tc.value + "\x00"))
 		require.Equal(t, tc.want, h.node, tc.value)
+	}
+}
+
+func TestMergedUsrOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		merged       bool
+	}{
+		{"relative", "usr/bin", true},
+		{"absolute", "/usr/bin", true},
+		{"split", "", false},
+		{"different target", "opt/bin", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(name string, data []byte) {
+				file := filepath.Join(root, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+				require.NoError(t, os.WriteFile(file, data, 0o600))
+			}
+			if tc.target != "" {
+				require.NoError(t, os.Symlink(tc.target, filepath.Join(root, "bin")))
+			} else {
+				require.NoError(t, os.Mkdir(filepath.Join(root, "bin"), 0o755))
+			}
+			write(dpkgStatus, []byte("Package: nodejs\nStatus: install ok installed\nVersion: 18.20.4-1\n\nPackage: tools\nStatus: install ok installed\nVersion: 1.0\n"))
+			write(dpkgInfo+"nodejs.list", []byte("/bin/node\n"))
+			write(dpkgInfo+"tools.list", []byte("/bin/helper\n/bin/unknown\n"))
+			write("/usr/bin/node", metadataELF("\x00_ZN4node5StartEiPPc\x00libnode.so.108\x00"))
+			write("/usr/bin/helper", metadataELF("Py_Main\x00libpython3.11.so\x00"))
+			write("/usr/bin/unknown", metadataELF("unclassified"))
+			inv, err := ScanRoot(t.Context(), root)
+			require.NoError(t, err)
+			require.Equal(t, inv, ScanGateway(t.Context(), directoryReference{root: root, t: t}))
+			require.Len(t, inv.Components, 4)
+			for _, c := range inv.Components {
+				if c.Type != lifecycle.Runtime {
+					continue
+				}
+				switch c.Name {
+				case pythonRuntime:
+					require.Equal(t, tc.merged, c.Owner == lifecycle.DistributionOwner)
+					require.Equal(t, []string{"/usr/bin/helper"}, c.Paths)
+				case nodeRuntime:
+					require.Equal(t, tc.merged, slices.Contains(c.Paths, "/usr/bin/node"))
+				}
+			}
+			if tc.merged {
+				require.Empty(t, inv.Gaps)
+			} else {
+				require.Len(t, inv.Gaps, 2)
+				require.Contains(t, inv.Gaps, "/usr/bin/unknown: unidentified executable")
+			}
+		})
 	}
 }

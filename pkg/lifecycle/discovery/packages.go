@@ -119,7 +119,7 @@ func (m *metadata) runtimes() {
 		if c.Type != lifecycle.Runtime || c.Evidence == venvFile || len(c.Paths) != 1 {
 			continue
 		}
-		r := owners[runtimeOwner{m.owned[c.Paths[0]], c.Version}]
+		r := owners[runtimeOwner{m.owner(c.Paths[0]), c.Version}]
 		if r == nil || r.Name != c.Name {
 			continue
 		}
@@ -130,7 +130,7 @@ func (m *metadata) runtimes() {
 		}
 	}
 	for _, file := range m.nodeLaunchers {
-		r := owners[runtimeOwner{m.owned[file], ""}]
+		r := owners[runtimeOwner{m.owner(file), ""}]
 		switch {
 		case r == nil || r.Name != nodeRuntime:
 			m.gap(file, errors.New("missing Node.js version"))
