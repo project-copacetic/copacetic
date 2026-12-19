@@ -279,3 +279,18 @@ func TestPythonSeriesFirstEvidence(t *testing.T) {
 	require.Len(t, m.Components, 1)
 	require.Equal(t, "3.10", m.Components[0].Version)
 }
+
+func TestNodeReleaseRequiresCompleteEmbeddedURL(t *testing.T) {
+	const release = "https://nodejs.org/download/release/v22.2.1/node-v22.2.1-headers.tar.gz"
+	for _, tc := range []struct{ value, want string }{
+		{release, "22.2.1"},
+		{"https://example.org/" + release, ""},
+		{release + ".other", ""},
+		{strings.Replace(release, "node-v22", "node-v21", 1), ""},
+		{"prefix" + release + "\x00" + release, "22.2.1"},
+	} {
+		var h interpreterHints
+		h.observe([]byte("node_module_register\x00" + tc.value + "\x00"))
+		require.Equal(t, tc.want, h.node, tc.value)
+	}
+}

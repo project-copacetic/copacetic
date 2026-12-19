@@ -99,6 +99,10 @@ func lifecycleCLIFixture(t testing.TB, files int) func(testing.TB, string) {
 			"--debug", "patch", "-w", filepath.Join(dir, "work"), "--input-oci-layout", root, "--oci-dir", layout, "--tag", "example.org/sample:patched",
 			"--eol-api-url", server.URL, "--exit-on-eol", "--lifecycle-output", file, "-o", vex,
 		}
+		addr := os.Getenv("COPA_BUILDKIT_ADDR")
+		if addr != "" {
+			args = append(args, "--addr", addr)
+		}
 		if mode == "empty-report" {
 			args = append(args, "-r", report)
 		}
@@ -107,6 +111,9 @@ func lifecycleCLIFixture(t testing.TB, files int) func(testing.TB, string) {
 		t.Logf("%s in %s: %s", mode, time.Since(start), text)
 		require.Error(t, err)
 		require.Contains(t, string(text), "EOL operating system: ubuntu 20.04")
+		if addr != "" {
+			require.Contains(t, string(text), "Read lifecycle inventory from BuildKit worker")
+		}
 		require.NoDirExists(t, layout)
 		require.NoFileExists(t, vex)
 		encoded, err := os.ReadFile(file)

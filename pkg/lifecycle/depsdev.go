@@ -126,7 +126,7 @@ func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsReques
 		for _, row := range reply.Responses {
 			if f, ok := answers[row.Request]; ok {
 				if f.Status == "" && row.Version.IsDeprecated {
-					f.Status, f.Reason = Deprecated, row.Version.DeprecatedReason
+					f.Status, f.Reason = Deprecated, providerReason(row.Version.DeprecatedReason)
 				} else {
 					f.Status, f.Reason = Unknown, "" // Including duplicate answers.
 				}

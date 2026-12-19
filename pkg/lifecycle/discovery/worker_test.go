@@ -2,9 +2,12 @@ package discovery
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -137,4 +140,20 @@ func TestWorkerArchitecture(t *testing.T) {
 		})
 	}
 	require.Empty(t, Workers{}.architecture(nil))
+}
+
+func TestStaticWorkerMountUsesExecutableDigest(t *testing.T) {
+	if runtime.GOOS != workerOS {
+		t.Skip("only Linux uses /proc/self/exe")
+	}
+	w, ok := staticCLI().mounts[runtime.GOARCH]
+	require.True(t, ok)
+	r, err := w.Open("copa")
+	require.NoError(t, err)
+	defer r.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, r)
+	require.NoError(t, err)
+	require.Equal(t, n, w.size)
+	require.Equal(t, fmt.Sprintf("%s-%s-%x", workerMount, runtime.GOARCH, h.Sum(nil)), w.mount)
 }

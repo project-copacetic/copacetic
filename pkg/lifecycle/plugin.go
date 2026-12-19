@@ -95,7 +95,7 @@ func decodePluginOutput(data []byte) (LookupResult, error) {
 			if dec.Decode(&f) != nil {
 				f.Status = ""
 			}
-			f.Reason = pluginReason(f.Reason)
+			f.Reason = providerReason(f.Reason)
 			result.Findings = append(result.Findings, f)
 		}},
 		{response.Errors, func(dec *json.Decoder) {
@@ -103,7 +103,7 @@ func decodePluginOutput(data []byte) (LookupResult, error) {
 			if dec.Decode(&e) != nil {
 				e.Reason = "invalid lifecycle component error"
 			}
-			e.Reason = pluginReason(e.Reason)
+			e.Reason = providerReason(e.Reason)
 			result.Errors = append(result.Errors, e)
 		}},
 	}
@@ -123,11 +123,4 @@ func decodePluginOutput(data []byte) (LookupResult, error) {
 		}
 	}
 	return result, nil
-}
-
-func pluginReason(reason string) string {
-	if len(reason) > 1024 {
-		reason = reason[:1024] + "…"
-	}
-	return display(reason)
 }

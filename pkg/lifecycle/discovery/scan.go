@@ -385,7 +385,7 @@ const (
 var (
 	pythonLibrary = regexp.MustCompile(`python` + pythonSuffix)
 	pythonBanner  = regexp.MustCompile(`Python ` + pythonSuffix)
-	nodeRelease   = regexp.MustCompile(`https://nodejs\.org/download/release/v` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w+`)
+	nodeArchive   = regexp.MustCompile(`^` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w{1,16}\x00`)
 	nodeBanner    = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
 	nodeSONAME    = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
 )
@@ -408,6 +408,25 @@ func pythonSeries(b []byte) string {
 	return string(b[first[2]:first[3]])
 }
 
+// Node embeds its release URL as a NUL-delimited string in the executable.
+// Match the whole string, not a URL embedded in another host's path.
+func nodeReleaseVersion(b []byte) string {
+	for {
+		// Search for the literal first: NULs are common in binary padding.
+		before, tail, ok := bytes.Cut(b, []byte("https://nodejs.org/download/release/v"))
+		if !ok {
+			return ""
+		}
+		b = tail
+		if len(before) == 0 || before[len(before)-1] != 0 {
+			continue
+		}
+		if match := nodeArchive.FindSubmatch(tail); match != nil && bytes.Equal(match[1], match[2]) {
+			return string(match[1])
+		}
+	}
+}
+
 func (h *interpreterHints) observe(b []byte) bool {
 	h.pythonMain = h.pythonMain || bytes.Contains(b, []byte("Py_Main\x00")) || bytes.Contains(b, []byte("Py_BytesMain\x00"))
 	h.nodeMain = h.nodeMain || bytes.Contains(b, []byte("_ZN4node5StartEi")) || bytes.Contains(b, []byte("node_module_register\x00"))
@@ -417,8 +436,8 @@ func (h *interpreterHints) observe(b []byte) bool {
 	if h.python == "" {
 		h.python = pythonSeries(b)
 	}
-	if match := nodeRelease.FindSubmatch(b); match != nil && bytes.Equal(match[1], match[2]) {
-		h.node = string(match[1])
+	if release := nodeReleaseVersion(b); release != "" {
+		h.node = release
 	} else if match := nodeBanner.FindSubmatch(b); match != nil {
 		h.node = cmp.Or(h.node, string(match[1]))
 	}

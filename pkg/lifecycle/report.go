@@ -65,10 +65,11 @@ func installations(cs []Component) []Component {
 		}
 	}
 	compare := func(a, b Component) int {
-		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Ecosystem, b.Ecosystem), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version), slices.Compare(a.Paths, b.Paths))
+		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Ecosystem, b.Ecosystem), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version),
+			slices.Compare(a.Paths, b.Paths), cmp.Compare(a.packageIdentity(), b.packageIdentity()))
 	}
 	slices.SortFunc(cs, func(a, b Component) int {
-		return cmp.Or(compare(a, b), cmp.Compare(a.Evidence, b.Evidence), cmp.Compare(a.PURL, b.PURL))
+		return cmp.Or(compare(a, b), cmp.Compare(a.Evidence, b.Evidence))
 	})
 	out := cs[:0]
 	for _, c := range cs {
@@ -77,7 +78,7 @@ func installations(cs []Component) []Component {
 			continue
 		}
 		prev := &out[len(out)-1]
-		prev.Owner, prev.PURL = cmp.Or(prev.Owner, c.Owner), cmp.Or(prev.PURL, c.PURL)
+		prev.Owner = cmp.Or(prev.Owner, c.Owner)
 		prev.Private = prev.Private || c.Private
 		if !strings.HasSuffix(prev.Evidence, c.Evidence) {
 			prev.Evidence = strings.TrimPrefix(prev.Evidence+"; "+c.Evidence, "; ")
@@ -138,6 +139,13 @@ var controls = regexp.MustCompile(`[^\pL\pM\pN\pP\pS ]`)
 
 func display(s string) string { return controls.ReplaceAllString(s, " ") }
 
+func providerReason(reason string) string {
+	if len(reason) > 1024 {
+		reason = reason[:1024] + "…"
+	}
+	return display(reason)
+}
+
 func (r *Result) summary() {
 	prefix := fmt.Sprintf("Lifecycle for %s (%s, input image)", r.Image, r.Platform)
 	if r.OSStatus() == Unknown {
@@ -178,6 +186,7 @@ func (r *Result) printFindings(prefix string) {
 		return
 	}
 	counts := map[Status]map[string]bool{EOL: {}, Deprecated: {}}
+	show := log.IsLevelEnabled(log.InfoLevel)
 	var buf strings.Builder
 	rows := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(rows, "COMPONENT\tVERSION\tSTATUS\tSCOPE\tEOL DATE\tLOCATION\tSOURCE\tREASON")
@@ -192,11 +201,14 @@ func (r *Result) printFindings(prefix string) {
 			} else if ids := counts[f.Status]; ids != nil {
 				ids[c.ID] = true
 			}
+			if !show {
+				continue
+			}
 			fmt.Fprintf(rows, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", display(c.Name), display(c.Version), status, f.Scope, f.EOLDate,
 				display(strings.Join(c.Paths, ", ")), strings.Join(sources[f], ", "), display(f.Reason))
 		}
 	}
-	if log.IsLevelEnabled(log.InfoLevel) {
+	if show {
 		_ = rows.Flush()
 		log.Info(prefix)
 		fmt.Fprint(log.StandardLogger().Out, buf.String())

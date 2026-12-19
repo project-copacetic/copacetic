@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 
 	packageurl "github.com/package-url/packageurl-go"
@@ -19,6 +20,25 @@ type eolProduct struct {
 
 // Package versions, installation qualifiers and subpaths are not identity.
 type packageKey struct{ kind, namespace, name, repository, tag string }
+
+// SetPackageURL separates the public PURL from repository-specific identity.
+// Even URL paths can carry credentials, so qualifiers never leave the client.
+func (c *Component) SetPackageURL(raw *packageurl.PackageURL) {
+	p := *raw
+	p.Subpath = ""
+	p.Qualifiers = slices.DeleteFunc(slices.Clone(p.Qualifiers), func(q packageurl.Qualifier) bool {
+		return q.Key != "repository_url" && q.Key != "tag_id"
+	})
+	c.catalogPURL = ""
+	if len(p.Qualifiers) > 0 {
+		c.catalogPURL = p.ToString()
+		c.Private = true
+	}
+	p.Qualifiers = nil
+	c.PURL = p.ToString()
+}
+
+func (c *Component) packageIdentity() string { return cmp.Or(c.catalogPURL, c.PURL) }
 
 // Catalog entries (no observed version) must identify a whole package.
 func eolPackageKey(raw, version string) (packageKey, bool) {
@@ -66,7 +86,7 @@ func (p *endOfLifeProvider) loadCatalog(ctx context.Context) (eolCatalog, error)
 var distroVersion = regexp.MustCompile(`^(?:[0-9]+:)?([0-9]+(?:\.[0-9]+)*)(?:[-+~][a-zA-Z0-9.+~_-]+)?$`)
 
 func (p *endOfLifeProvider) lookupPackage(ctx context.Context, c *Component, dist *Distribution) (eolRelease, error) {
-	key, ok := eolPackageKey(c.PURL, c.Version)
+	key, ok := eolPackageKey(c.packageIdentity(), c.Version)
 	version := c.Version
 	switch key.kind {
 	case packageurl.TypeDebian, packageurl.TypeRPM, packageurl.TypeApk:

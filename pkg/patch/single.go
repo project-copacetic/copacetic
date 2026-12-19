@@ -194,12 +194,6 @@ func patchSingleArchImageWithSourceAndUpdates(
 
 	// Multi-platform inputs were assessed together before starting workers.
 	target := &lifecycleTarget{platform: &targetPlatform, updates: updates}
-	bkClient, connectErr := bkNewClient(ctx, bkOpts)
-	if connectErr == nil {
-		defer bkClient.Close()
-	} else if reportFile == "" || !updates.Empty() {
-		return nil, connectErr
-	}
 	ref := ""
 	if sourceRef != nil {
 		ref = resolveImageReference(sourceRef)
@@ -207,19 +201,23 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if updates.Empty() {
 		target.image = ref
 		if !multiPlatform {
-			err = lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}, connectErr)
-			if target.chisel == nativeChisel {
+			err = lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target})
+			if target.nativeChisel {
 				return nil, errors.Join(errNativeChiselTargetedPatch, err)
 			}
 			if err != nil {
 				return nil, err
 			}
 		}
-		// Only a positive native Chisel identification rejects an empty report.
-		if reportFile != "" && connectErr == nil && target.chisel == unchecked {
-			err = rejectTargetedNativeChiselPatch(ctx, bkClient, ref, &targetPlatform.Platform, opts.OCISource)
-			if errors.Is(err, errNativeChiselTargetedPatch) {
-				return nil, err
+		// An enabled preflight already checked Chisel for every selected
+		// platform. Keep the original check only when discovery is disabled.
+		if reportFile != "" && (opts.Lifecycle == nil || opts.Lifecycle.Disabled()) {
+			if bk, err := bkNewClient(ctx, bkOpts); err == nil {
+				defer bk.Close()
+				err = rejectTargetedNativeChiselPatch(ctx, bk, ref, &targetPlatform.Platform, opts.OCISource)
+				if errors.Is(err, errNativeChiselTargetedPatch) {
+					return nil, err
+				}
 			}
 		}
 		res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
@@ -229,6 +227,12 @@ func patchSingleArchImageWithSourceAndUpdates(
 		res.Summary = updates.CombinedSummary()
 		return res, types.ErrNoUpdatesFound
 	}
+
+	bkClient, err := bkNewClient(ctx, bkOpts)
+	if err != nil {
+		return nil, err
+	}
+	defer bkClient.Close()
 
 	// Validate against the selected BuildKit workers instead of the Copa host.
 	// Remote and multi-node builders may support the target natively or through
@@ -329,7 +333,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 		if buildkitImageRef != nil {
 			target.image = buildkitImageRef.String()
 		}
-		if err := lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}, nil); err != nil {
+		if err := lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}); err != nil {
 			return nil, err
 		}
 	}

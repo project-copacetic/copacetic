@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sync"
 
 	"github.com/moby/buildkit/client"
@@ -69,8 +70,8 @@ func AttachWorkers(opt *client.SolveOpt) Workers {
 		return Workers{}
 	}
 	available := packaged()
-	if len(available.mounts) == 0 && runtime.GOOS == workerOS {
-		available = staticCLI(info)
+	if len(available.mounts) == 0 && runtime.GOOS == workerOS && slices.Contains(info.Settings, debug.BuildSetting{Key: "CGO_ENABLED", Value: "0"}) {
+		available = staticCLI()
 	}
 	for _, w := range available.mounts {
 		if opt.LocalMounts == nil {
@@ -81,24 +82,26 @@ func AttachWorkers(opt *client.SolveOpt) Workers {
 	return available
 }
 
-// A plain, unbundled static Linux build can still run itself.
-func staticCLI(info *debug.BuildInfo) Workers {
-	for _, setting := range info.Settings {
-		if setting.Key != "CGO_ENABLED" || setting.Value != "0" {
-			continue
-		}
-		stat, err := os.Stat("/proc/self/exe")
-		if err != nil {
-			break
-		}
-		return Workers{map[string]workerFS{runtime.GOARCH: {
-			mount: fmt.Sprintf("%s-%s-%d", workerMount, runtime.GOARCH, stat.ModTime().UnixNano()),
-			size:  stat.Size(),
-			open:  func() (io.ReadCloser, error) { return os.Open("/proc/self/exe") },
-		}}}
+// A plain static Linux CLI can run itself. Hash the running executable once,
+// even when a bulk invocation creates several BuildKit sessions.
+var staticCLI = sync.OnceValue(func() Workers {
+	const executable = "/proc/self/exe"
+	f, err := os.Open(executable)
+	if err != nil {
+		return Workers{}
 	}
-	return Workers{}
-}
+	defer f.Close()
+	digest := sha256.New()
+	size, err := io.Copy(digest, f)
+	if err != nil {
+		return Workers{}
+	}
+	return Workers{map[string]workerFS{runtime.GOARCH: {
+		mount: fmt.Sprintf("%s-%s-%x", workerMount, runtime.GOARCH, digest.Sum(nil)),
+		size:  size,
+		open:  func() (io.ReadCloser, error) { return os.Open(executable) },
+	}}}
+})
 
 // Use the builder's advertised order, not the target image's architecture.
 func (w Workers) architecture(builders []gw.WorkerInfo) string {

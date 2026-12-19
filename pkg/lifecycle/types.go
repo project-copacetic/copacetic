@@ -40,7 +40,10 @@ type Distribution struct {
 // Component represents an observed installation. Paths and evidence stay local.
 type Component struct {
 	// Keep the original distribution alias solely for legacy mirror routing.
-	legacyOS  string
+	legacyOS string
+	// Qualified Trivy identity is for local catalog matching, never reports or plugins.
+	catalogPURL string
+
 	ID        string   `json:"id"`
 	Type      Kind     `json:"type"`
 	Name      string   `json:"name"`

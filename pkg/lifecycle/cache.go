@@ -30,7 +30,10 @@ func newCachedProvider(name string, impl LifecycleProvider) *cachedProvider {
 func (p *cachedProvider) lookup(ctx context.Context, b Batch) LookupResult {
 	keys := make([]lookupKey, len(b.Components))
 	for i, c := range b.Components {
-		k := lookupKey{platform: b.Platform, name: c.Name, version: c.Version, ecosystem: c.Ecosystem, purl: c.PURL, legacyOS: c.legacyOS, kind: c.Type, owner: c.Owner, private: c.Private}
+		k := lookupKey{
+			platform: b.Platform, name: c.Name, version: c.Version, ecosystem: c.Ecosystem, purl: c.packageIdentity(),
+			legacyOS: c.legacyOS, kind: c.Type, owner: c.Owner, private: c.Private,
+		}
 		if b.Distribution != nil {
 			k.distribution, k.hasDistribution = *b.Distribution, true
 		}

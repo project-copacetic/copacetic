@@ -117,6 +117,26 @@ func (libs *dotnetLibraries) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return err
 }
 
+// A shared framework already lists its own manifests among its marker paths.
+// An unrelated application manifest in that directory is a separate install.
+func runtimeManifestBase(c *Component) string {
+	if c.Type != lifecycle.Runtime || c.Name != dotnetRuntimeName {
+		return ""
+	}
+	if c.Evidence != packEvidence && c.Evidence != includedEvidence && !strings.HasPrefix(c.Evidence, "shared ") {
+		return ""
+	}
+	for _, file := range c.Paths {
+		if base, ok := strings.CutSuffix(file, dotnetDeps); ok {
+			return base
+		}
+		if base, ok := strings.CutSuffix(file, dotnetConfig); ok {
+			return base
+		}
+	}
+	return ""
+}
+
 // Merge evidence only for adjacent manifests with matching versions and ownership.
 func combineRuntimeManifests(components []Component) []Component {
 	type installation struct {
@@ -126,12 +146,10 @@ func combineRuntimeManifests(components []Component) []Component {
 	seen := make(map[installation]int)
 	out := components[:0]
 	for _, c := range components {
-		if c.Type == lifecycle.Runtime && c.Name == dotnetRuntimeName && len(c.Paths) == 1 && (c.Evidence == includedEvidence || c.Evidence == packEvidence) {
-			base := strings.TrimSuffix(strings.TrimSuffix(c.Paths[0], dotnetConfig), dotnetDeps)
-			key := installation{base, c.Version, c.Owner}
+		key := installation{runtimeManifestBase(&c), c.Version, c.Owner}
+		if key.base != "" {
 			if i, ok := seen[key]; ok {
-				out[i].Paths = append(out[i].Paths, c.Paths...)
-				out[i].Evidence = includedEvidence + " and " + packEvidence
+				mergeRuntimeEvidence(&out[i], &c)
 				continue
 			}
 			seen[key] = len(out)
@@ -139,6 +157,17 @@ func combineRuntimeManifests(components []Component) []Component {
 		out = append(out, c)
 	}
 	return out
+}
+
+func mergeRuntimeEvidence(prev, c *Component) {
+	for _, file := range c.Paths {
+		if !slices.Contains(prev.Paths, file) {
+			prev.Paths = append(prev.Paths, file)
+		}
+	}
+	if !strings.Contains(prev.Evidence, c.Evidence) {
+		prev.Evidence += " and " + c.Evidence
+	}
 }
 
 // DotnetDetector reads the apphost's manifest table without extracting any payloads.

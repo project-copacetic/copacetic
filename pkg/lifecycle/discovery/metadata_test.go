@@ -176,3 +176,25 @@ func TestMetadataNodeLauncherRequiresExactOwner(t *testing.T) {
 	require.Len(t, inv.Gaps, 1)
 	require.Contains(t, inv.Gaps[0], "/copied")
 }
+
+func TestSharedFrameworkRuntimePack(t *testing.T) {
+	const dir = "/opt/dotnet/shared/Microsoft.NETCore.App/8.0.3/"
+	const deps = dir + "Microsoft.NETCore.App.deps.json"
+	for _, tc := range []struct {
+		version, owned string
+		want           int
+	}{{"8.0.3", "", 1}, {"8.0.3", deps, 1}, {"8.0.4", "", 2}, {"8.0.3", dir + ".version", 2}} {
+		var m metadata
+		inspectMetadata(t, &m, dir+".version", []byte("8.0.3"))
+		inspectMetadata(t, &m, deps, []byte(`{"libraries":{"Microsoft.NETCore.App.Runtime.linux-x64/`+tc.version+`":{"type":"package"}}}`))
+		if tc.owned != "" {
+			m.owned[tc.owned] = "dotnet-runtime"
+		}
+		inv := m.result()
+		require.Empty(t, inv.Gaps)
+		require.Len(t, inv.Components, tc.want+1)
+		require.ElementsMatch(t, []string{dir + ".version", deps}, inv.Components[0].Paths)
+		require.Equal(t, lifecycle.Library, inv.Components[tc.want].Type)
+		require.Equal(t, "Microsoft.NETCore.App.Runtime.linux-x64", inv.Components[tc.want].Name)
+	}
+}

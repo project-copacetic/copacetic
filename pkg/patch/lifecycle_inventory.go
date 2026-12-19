@@ -129,9 +129,9 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 	if entry.Version != "" && entry.Version != p.Version {
 		return lifecycle.Component{}, false
 	}
-	p.Subpath, p.Qualifiers = "", nil
-	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, PURL: p.ToString(), Evidence: "Trivy package inventory"}
-	c.Private = cmp.Or(q["repository_url"], q["download_url"], q["vcs_url"]) != ""
+	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, Evidence: "Trivy package inventory"}
+	c.Private = cmp.Or(q["download_url"], q["vcs_url"]) != ""
+	c.SetPackageURL(&p)
 	if entry.Path != "" {
 		c.Paths = []string{path.Join("/", entry.Path)}
 	}

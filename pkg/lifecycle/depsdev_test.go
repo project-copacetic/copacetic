@@ -278,3 +278,21 @@ func TestDepsDevBatchesAndDuplicateAnswers(t *testing.T) {
 		require.Equal(t, Finding{ID: id, Source: depsDevName, Scope: Upstream, Status: Unknown}, out.Findings[i])
 	}
 }
+
+func TestDepsDevBoundsPublisherNoticeBeforeCaching(t *testing.T) {
+	calls := 0
+	p := depsFixture(t, func(_ *http.Request) *http.Response {
+		calls++
+		return providerReply(200, `{"responses":[{
+			"request":{"versionKey":{"system":"NPM","name":"demo","version":"1.0.0"}},
+			"version":{"isDeprecated":true,"deprecatedReason":"`+strings.Repeat("x", 1<<20)+`"}}]}`)
+	})
+	provider := newCachedProvider(depsDevName, p)
+	for _, id := range []string{"a", "b"} {
+		out := provider.lookup(t.Context(), Batch{Components: []Component{{ID: id, Type: Library, Ecosystem: "npm", Name: "demo", Version: "1.0.0"}}})
+		require.Len(t, out.Findings, 1)
+		require.Equal(t, Deprecated, out.Findings[0].Status)
+		require.Equal(t, 1024+len("…"), len(out.Findings[0].Reason))
+	}
+	require.Equal(t, 1, calls)
+}
