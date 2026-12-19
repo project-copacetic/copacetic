@@ -243,10 +243,11 @@ func (m *metadata) file(ctx context.Context, name string, mode fs.FileMode, r *i
 	m.gap(name, m.inspect(ctx, name, r, r.Size()))
 	var found []Component
 	var err error
-	switch kind := binaryHeader(h); kind {
+	switch kind := binaryHeader(h, r); kind {
 	case elfProgram, otherProgram:
 		found, err = m.detect(ctx, r, kind)
-		if err == nil && len(found) == 0 {
+		// Probe bundles and Go metadata first, including in renamed PE images.
+		if err == nil && len(found) == 0 && !peLibrary(r, h) {
 			return m.keepPath(&m.unidentified, name, 16)
 		}
 	case sharedObject:
@@ -284,7 +285,7 @@ const (
 )
 
 // A shared library can have execute permission. Look for ET_EXEC or a PIE entry point.
-func binaryHeader(h []byte) binaryKind {
+func binaryHeader(h []byte, r *io.SectionReader) binaryKind {
 	if len(h) < 4 {
 		return ordinaryFile
 	}
@@ -303,7 +304,7 @@ func binaryHeader(h []byte) binaryKind {
 		if h[4] == 1 {
 			entry = uint64(order.Uint32(h[24:]))
 		}
-		if order.Uint16(h[16:]) == 2 || entry != 0 {
+		if order.Uint16(h[16:]) == 2 || entry != 0 && !elfLibrary(r, h, order) {
 			return elfProgram
 		}
 		return sharedObject
@@ -418,16 +419,20 @@ func (m *metadata) probe(ctx context.Context, r io.ReaderAt, size int64, kind bi
 }
 
 const (
-	pythonSuffix = `([23]\.\d{1,3})(?:[dmut]*\.so|[dmut]*\x00|/|\.\d+)`
-	nodeVersion  = `(\d{1,4}\.\d{1,4}\.\d{1,4})`
+	pythonVersionPart = `([23]\.\d{1,3})`
+	nodeVersion       = `(\d{1,4}\.\d{1,4}\.\d{1,4})`
 )
 
 var (
-	pythonLibrary = regexp.MustCompile(`python` + pythonSuffix)
-	pythonBanner  = regexp.MustCompile(`Python ` + pythonSuffix)
-	nodeArchive   = regexp.MustCompile(`^` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w{1,16}\x00`)
-	nodeBanner    = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
-	nodeSONAME    = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
+	pythonMarkers = []*regexp.Regexp{
+		regexp.MustCompile(`libpython` + pythonVersionPart + `[dmut]{0,4}\.so(?:\.\d{1,5}){0,2}\x00`),
+		regexp.MustCompile(`python` + pythonVersionPart + `[dmut]{0,4}\x00`),
+		regexp.MustCompile(`lib/python` + pythonVersionPart + `\x00`),
+		regexp.MustCompile(`Python ` + pythonVersionPart + `\.\d{1,5}\x00`),
+	}
+	nodeArchive = regexp.MustCompile(`^` + nodeVersion + `/node-v` + nodeVersion + `(?:-headers)?\.tar\.\w{1,16}\x00`)
+	nodeBanner  = regexp.MustCompile(`Node\.js v` + nodeVersion + `[\x00\r\n ]`)
+	nodeSONAME  = regexp.MustCompile(`\x00libnode\.so\.\d{1,5}\x00`)
 )
 
 type interpreterHints struct {
@@ -435,17 +440,27 @@ type interpreterHints struct {
 	pythonMain, nodeMain, libnode bool
 }
 
-// Keep literal prefixes so regexp can skip unrelated binary data. As with
-// a single alternation, the earliest valid version wins, regardless of case.
+// Match only standalone interpreter strings, not mentions in a warning or
+// example path. Literal prefixes keep searches through binary padding cheap.
 func pythonSeries(b []byte) string {
-	first := pythonLibrary.FindSubmatchIndex(b)
-	if upper := pythonBanner.FindSubmatchIndex(b); upper != nil && (first == nil || upper[0] < first[0]) {
-		first = upper
+	var series string
+	for _, marker := range pythonMarkers {
+		for off := 0; off < len(b); {
+			match := marker.FindSubmatchIndex(b[off:])
+			if match == nil {
+				break
+			}
+			start := off + match[0]
+			// A window can start mid-sentence. The overlap retains the real delimiter.
+			if start > 0 && b[start-1] == 0 {
+				series = string(b[off+match[2] : off+match[3]])
+				b = b[:start]
+				break
+			}
+			off += match[1]
+		}
 	}
-	if first == nil {
-		return ""
-	}
-	return string(b[first[2]:first[3]])
+	return series
 }
 
 // Node embeds its release URL as a NUL-delimited string in the executable.

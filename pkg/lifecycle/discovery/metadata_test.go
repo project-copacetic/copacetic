@@ -34,6 +34,7 @@ func TestMetadataRuntimeELF(t *testing.T) {
 	for _, tc := range []struct{ file, body, name, version string }{
 		{"/app/renamed", "\x00Py_BytesMain\x00libpython3.13.so.1.0\x00", "python", "3.13"},
 		{"/custom/static", "\x00python3.10\x00Py_Main\x00", "python", "3.10"},
+		{"/custom/renamed", "\x00lib/python2.7\x00Py_Main\x00", "python", "2.7"},
 		{"/bin/python2.7", "\x00Py_Main\x00", "python", "2.7"},
 		{"/opt/js", "\x00node_module_register\x00https://nodejs.org/download/release/v22.2.1/node-v22.2.1.tar.gz\x00", "nodejs", "22.2.1"},
 		{"/opt/runtime", "\x00_ZN4node5StartEiPPc\x00" + strings.Repeat("a", 1<<20-90) + "\x00Node.js v20.0.0\x00", "nodejs", "20.0.0"},

@@ -271,11 +271,11 @@ func TestPythonSeriesFirstEvidence(t *testing.T) {
 	for _, tc := range []struct{ data, want string }{
 		{"Python 3.11.9\x00libpython3.10.so\x00", "3.11"},
 		{"libpython3.10.so\x00Python 3.11.9\x00", "3.10"},
-		{"python tool\x00Python documentation\x00python3.12/", "3.12"},
-		{"python3.1000/\x00Python 4.0.0\x00", ""},
+		{"python tool\x00Python documentation\x00python3.12\x00", "3.12"},
+		{"python3.12/example\x00python3.1000/\x00Python 4.0.0\x00", ""},
 	} {
 		var h interpreterHints
-		require.False(t, h.observe([]byte(tc.data)), "a version alone is not runtime evidence")
+		require.False(t, h.observe([]byte("\x00"+tc.data)), "a version alone is not runtime evidence")
 		require.Equal(t, tc.want, h.python)
 		if tc.want != "" {
 			require.True(t, h.observe([]byte("Py_Main\x00Python 2.7.0\x00")))
@@ -283,7 +283,7 @@ func TestPythonSeriesFirstEvidence(t *testing.T) {
 		}
 	}
 	var m metadata
-	inspectMetadata(t, &m, "/worker", metadataELF("Py_Main\x00"+strings.Repeat("x", 1<<20-80)+"Python 3.10.7\x00"))
+	inspectMetadata(t, &m, "/worker", metadataELF("Py_Main\x00"+strings.Repeat("x", 1<<20-80)+"\x00Python 3.10.7\x00"))
 	require.Len(t, m.Components, 1)
 	require.Equal(t, "3.10", m.Components[0].Version)
 }
@@ -355,4 +355,21 @@ func TestMergedUsrOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPythonVersionMustNotComeFromProse(t *testing.T) {
+	const text = "Py_Main\x00this is deprecated and slated for removal in Python 3.13\x00see /usr/local/lib/python2.5/site-packages\x00"
+	var m metadata
+	inspectMetadata(t, &m, "/usr/bin/python3.11", metadataELF(text))
+	inspectMetadata(t, &m, "/renamed", metadataELF(text+"libpython3.10.so.1.0\x00"))
+	inspectMetadata(t, &m, "/no-version", metadataELF(text))
+	// The second window starts exactly at the misleading literal.
+	prefix := "Py_Main\x00" + strings.Repeat("x", (1<<20)-256-64-len("Py_Main\x00"))
+	inspectMetadata(t, &m, "/boundary", metadataELF(prefix+"Python 3.13.1\x00libpython3.11.so\x00"))
+	inv := m.result()
+	require.Len(t, inv.Components, 3)
+	require.Equal(t, "3.11", inv.Components[0].Version)
+	require.Equal(t, "3.10", inv.Components[1].Version)
+	require.Equal(t, "3.11", inv.Components[2].Version)
+	require.Equal(t, []string{"/no-version: missing Python interpreter version"}, inv.Gaps)
 }
