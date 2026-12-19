@@ -1,7 +1,6 @@
 package patch
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -114,7 +113,9 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 			policy = errors.Join(policy, fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, os.Name, os.Version, r.Platform))
 		}
 	}
-	return cmp.Or(parent.Err(), policy)
+	// A deadline on a sibling must not turn a confirmed rejection into
+	// an ordinary timeout that bulk or chart mode can ignore.
+	return errors.Join(policy, parent.Err())
 }
 
 func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options, deadline time.Time) error {

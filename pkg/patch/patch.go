@@ -77,10 +77,10 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	case <-timeoutCtx.Done():
 		canceled := ctx.Err() == context.Canceled
 		finished, err := waitForPatchShutdown(ch, canceled)
-		// The patch can finish on its own just as the deadline passes. Report
-		// that outcome rather than a timeout. Other errors here are usually
+		// Preserve completed outcomes, including a policy rejection that
+		// finished cleanup after the deadline. Other errors here are usually
 		// the cancellation itself, which is reported below.
-		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound)) {
+		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound) || errors.Is(err, types.ErrLifecyclePolicy)) {
 			return err
 		}
 

@@ -214,25 +214,37 @@ func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-	providers, err := lifecycle.NewRun(nil, server.URL, true)
-	require.NoError(t, err)
-	opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, Lifecycle: providers}
-	var targets []*lifecycleTarget
-	for _, v := range []struct{ arch, version string }{{"amd64", "12"}, {"arm64", "9"}} {
-		targets = append(targets, &lifecycleTarget{
-			platform:     &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: v.arch}},
-			configDigest: digest.FromString(v.arch),
-			updates: &unversioned.UpdateManifest{ImageID: digest.FromString(v.arch).String(), Metadata: unversioned.Metadata{
-				Config: unversioned.Config{OS: "linux", Arch: v.arch}, OS: unversioned.OS{Type: "debian", Version: v.version},
-			}},
+	for _, parentDeadline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parentDeadline=%t", parentDeadline), func(t *testing.T) {
+			providers, err := lifecycle.NewRun(nil, server.URL, true)
+			require.NoError(t, err)
+			opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, Lifecycle: providers}
+			var targets []*lifecycleTarget
+			for _, v := range []struct{ arch, version string }{{"amd64", "12"}, {"arm64", "9"}} {
+				targets = append(targets, &lifecycleTarget{
+					platform:     &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: v.arch}},
+					configDigest: digest.FromString(v.arch),
+					updates: &unversioned.UpdateManifest{ImageID: digest.FromString(v.arch).String(), Metadata: unversioned.Metadata{
+						Config: unversioned.Config{OS: "linux", Arch: v.arch}, OS: unversioned.OS{Type: "debian", Version: v.version},
+					}},
+				})
+			}
+			ctx := t.Context()
+			if parentDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+				defer cancel()
+			}
+			err = lifecyclePreflight(ctx, opts, nil, targets)
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			require.Equal(t, parentDeadline, errors.Is(err, context.DeadlineExceeded))
+			require.ErrorContains(t, err, "EOL operating system: debian 9")
+			results := readLifecycleResults(t, opts.Lifecycle)
+			require.Equal(t, lifecycle.Unknown, results[0].OSStatus())
+			require.NotEmpty(t, results[0].Errors)
+			require.Equal(t, lifecycle.EOL, results[1].OSStatus())
 		})
 	}
-	err = lifecyclePreflight(t.Context(), opts, nil, targets)
-	require.ErrorContains(t, err, "EOL operating system: debian 9")
-	results := readLifecycleResults(t, opts.Lifecycle)
-	require.Equal(t, lifecycle.Unknown, results[0].OSStatus())
-	require.NotEmpty(t, results[0].Errors)
-	require.Equal(t, lifecycle.EOL, results[1].OSStatus())
 }
 
 func TestLifecycleOutputRespectsLayoutInput(t *testing.T) {
