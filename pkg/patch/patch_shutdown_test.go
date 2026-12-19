@@ -106,6 +106,14 @@ func TestPatchReportsResultThatArrivesAfterDeadline(t *testing.T) {
 			},
 		},
 		{
+			name:   "confirmed lifecycle policy",
+			result: errors.Join(types.ErrLifecyclePolicy, context.DeadlineExceeded),
+			wantErr: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			},
+		},
+		{
 			name:   "error caused by the cancellation",
 			result: errors.New("rpc error: code = Canceled desc = context canceled"),
 			wantErr: func(t *testing.T, err error) {

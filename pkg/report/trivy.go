@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	scanutils "github.com/aquasecurity/trivy/pkg/scan/utils"
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -581,6 +582,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	}
 
 	updates := unversioned.UpdateManifest{
+		ImageID: report.Metadata.ImageID,
 		Metadata: unversioned.Metadata{
 			OS: unversioned.OS{
 				Type:    osType,
@@ -624,6 +626,18 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 
 	for i := range report.Results {
 		r := &report.Results[i]
+
+		// Keep inventory even for a clean scan and before package-type filtering.
+		for j := range r.Packages {
+			pkg := &r.Packages[j]
+			location := pkg.FilePath
+			if location == "" && r.Class == trivyTypes.ClassLangPkg && strings.Contains(r.Target, "/") {
+				location = r.Target
+			}
+			updates.Packages = append(updates.Packages, unversioned.ReportPackage{
+				PURL: pkg.Identifier.PURL, Name: pkg.Name, Version: scanutils.FormatVersion(*pkg), Path: location,
+			})
+		}
 
 		// Process OS packages
 		if includeOS && r.Class == "os-pkgs" {

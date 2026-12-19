@@ -5,6 +5,7 @@ import (
 
 	"github.com/moby/buildkit/util/progress/progressui"
 
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 )
 
@@ -61,8 +62,10 @@ type Options struct {
 	OutputContext string
 
 	// EOL configuration
-	EOLAPIBaseURL string
-	ExitOnEOL     bool
+	EOLAPIBaseURL   string
+	ExitOnEOL       bool
+	Lifecycle       *lifecycle.Run
+	LifecycleOutput string
 
 	// Chart patching
 	ChartName     string

@@ -66,7 +66,8 @@ type Options struct {
 	GoVCSURL            string
 
 	// EOL configuration
-	ExitOnEOL bool
+	ExitOnEOL        bool
+	lifecycleChecked bool // CLI preflight already handled policy (or explicitly disabled it).
 }
 
 // Result contains the result of the core patching operation.
@@ -596,7 +597,7 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 		// Local and Git release overrides do not encode an Ubuntu version. The
 		// native Chisel flow validates and materializes those definitions later,
 		// so only run the EOL lookup when a concrete version is available.
-		if osVersion != "" {
+		if !opts.lifecycleChecked && osVersion != "" {
 			isEOL, eolDate, checkErr := utils.CheckEOSL(osType, osVersion)
 			if checkErr != nil {
 				log.Warnf("Failed to check EOL status for %s %s: %v. Patch attempt will proceed.", osType, osVersion, checkErr)

@@ -13,6 +13,10 @@
 
 For more details and how to get started, please refer to [full documentation](https://project-copacetic.github.io/copacetic/).
 
+## Software lifecycle checks
+
+`copa patch` now checks input software support even with a scanner report and no available fixes. It contacts endoflife.date by default. Use `--lifecycle-providers none` to disable lifecycle traffic or select an internal provider. `--exit-on-eol` now also blocks report-driven patches on confirmed OS EOL. Runtime and package warnings are advisory and do not change VEX. See [lifecycle checks and CI release notes](./website/docs/lifecycle.md).
+
 ## Ubuntu Chiseled images
 
 Copa supports both apt-less Ubuntu images that retain a full

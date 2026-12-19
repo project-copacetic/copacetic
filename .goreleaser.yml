@@ -1,6 +1,11 @@
+version: 2
 project_name: copacetic
+before:
+  hooks:
+    - make lifecycle-workers
 builds:
   - id: copacetic
+    tags: [copa_workers]
     goos:
     - linux
     - darwin
@@ -17,13 +22,11 @@ builds:
       -X main.version={{.Version}}
       -extldflags "-static"
     binary: copa
-    hooks: {}
 
 archives:
   - id: copacetic
-    builds:
-      - copacetic
-    format: tar.gz
+    ids: [copacetic]
+    formats: [tar.gz]
     name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:

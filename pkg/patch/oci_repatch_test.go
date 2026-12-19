@@ -44,7 +44,7 @@ func writeRepatchManifest(t *testing.T, root string, child repatchChild, labels 
 	return desc
 }
 
-func writeRepatchLayout(t *testing.T, root string, top *ispec.Descriptor) {
+func writeRepatchLayout(t testing.TB, root string, top *ispec.Descriptor) {
 	t.Helper()
 	indexData, err := json.Marshal(map[string]any{
 		"schemaVersion": 2,

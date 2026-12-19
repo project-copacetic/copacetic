@@ -2,10 +2,12 @@ package bulk
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -243,4 +245,31 @@ func TestGenerateAndPushPatchedChartsRejectsFailedChartImage(t *testing.T) {
 
 	err := generateAndPushPatchedCharts(context.Background(), []chartResolution{resolution}, mappings, map[string]struct{}{"redis:7.0": {}}, &config)
 	require.ErrorContains(t, err, "not publishing wrapper")
+}
+
+func TestPatchFromConfigCannotIgnoreLifecyclePolicy(t *testing.T) {
+	oldList, oldPatch := listAllTags, patchImage
+	t.Cleanup(func() { listAllTags, patchImage = oldList, oldPatch })
+	listAllTags = func(name.Repository) ([]string, error) { return nil, nil }
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(file, []byte(`apiVersion: copa.sh/v1alpha1
+kind: PatchConfig
+images:
+  - name: app
+    image: example.org/app
+    tags: {strategy: list, list: [old, current]}
+`), 0o600))
+	for _, ignore := range []bool{true, false} {
+		patchImage = func(_ context.Context, opts *types.Options) error {
+			if opts.Image == "example.org/app:old" {
+				return fmt.Errorf("%s: %w", opts.Image, types.ErrLifecyclePolicy)
+			}
+			return types.ErrNoUpdatesFound
+		}
+		err := PatchFromConfig(t.Context(), file, &types.Options{IgnoreError: ignore, ExitOnEOL: true})
+		require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+		require.ErrorContains(t, err, "example.org/app:old")
+	}
+	patchImage = func(context.Context, *types.Options) error { return assert.AnError }
+	require.NoError(t, PatchFromConfig(t.Context(), file, &types.Options{IgnoreError: true, ExitOnEOL: true}))
 }

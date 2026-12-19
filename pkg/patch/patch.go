@@ -17,12 +17,12 @@ import (
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
-	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
 // for testing.
@@ -69,7 +69,7 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	}()
 	select {
 	case err := <-ch:
-		if err != nil {
+		if err != nil && !types.IsNoUpdates(err) {
 			// Display styled error
 			fmt.Fprintln(os.Stderr, tui.RenderError(getErrorInfo(err)))
 		}
@@ -77,10 +77,10 @@ func Patch(ctx context.Context, opts *types.Options) error {
 	case <-timeoutCtx.Done():
 		canceled := ctx.Err() == context.Canceled
 		finished, err := waitForPatchShutdown(ch, canceled)
-		// The patch can finish on its own just as the deadline passes. Report
-		// that outcome rather than a timeout. Other errors here are usually
+		// Preserve completed outcomes, including a policy rejection that
+		// finished cleanup after the deadline. Other errors here are usually
 		// the cancellation itself, which is reported below.
-		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound)) {
+		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound) || errors.Is(err, types.ErrLifecyclePolicy)) {
 			return err
 		}
 
@@ -146,10 +146,14 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		}
 	}
 	image := opts.Image
-	// Configure EOL API if provided
-	if opts.EOLAPIBaseURL != "" {
-		utils.SetEOLAPIBaseURL(opts.EOLAPIBaseURL)
-		log.Debugf("Configured EOL API base URL: %s", opts.EOLAPIBaseURL)
+	if opts.Lifecycle == nil {
+		providers, err := lifecycle.NewRun(nil, opts.EOLAPIBaseURL, opts.ExitOnEOL)
+		if err != nil {
+			return err
+		}
+		job := *opts
+		job.Lifecycle = providers
+		opts = &job
 	}
 
 	reportPath := opts.Report
@@ -173,13 +177,16 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if err := source.ValidateTempDir(os.TempDir()); err != nil {
 			return err
 		}
-		for _, path := range []string{opts.Output, opts.WorkingFolder} {
+		for _, path := range []string{opts.Output, opts.LifecycleOutput, opts.WorkingFolder} {
 			if err := source.ValidateWritePath(path); err != nil {
 				return err
 			}
 			if err := ocilayout.ValidateOutputWritePath(opts.OCIDir, path); err != nil {
 				return err
 			}
+		}
+		if err := source.ValidateNotInputFile(opts.LifecycleOutput); err != nil {
+			return err
 		}
 		if opts.Output != "" {
 			// The VEX writer stages a new file beside its destination. Use the

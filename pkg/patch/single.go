@@ -192,47 +192,34 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 
-	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
-
-	// Create the BuildKit client after report parsing to preserve parse-error
-	// behavior, then run a shell-less native Chisel preflight before handling an
-	// otherwise empty report.
-	bkClient, err := bkNewClient(ctx, bkOpts)
-	if err != nil {
-		if reportFile != "" && reportHasNoUpdates {
-			log.Debugf("Unable to create a BuildKit client to preflight an empty report for native Chisel metadata: %v", err)
-			res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
-			if err != nil {
-				return nil, err
-			}
-			res.Summary = updates.CombinedSummary()
-			return res, types.ErrNoUpdatesFound
-		}
-		return nil, err
-	}
-	defer bkClient.Close()
-
-	// Resolve image reference
+	// Multi-platform inputs were assessed together before starting workers.
+	target := &lifecycleTarget{platform: &targetPlatform, updates: updates}
 	ref := ""
 	if sourceRef != nil {
 		ref = resolveImageReference(sourceRef)
 	}
-	if reportFile != "" && reportHasNoUpdates {
-		if err := rejectTargetedNativeChiselPatch(ctx, bkClient, ref, &targetPlatform.Platform, opts.OCISource); err != nil {
-			// Preserve the historical ErrNoUpdatesFound result for non-native
-			// empty reports when BuildKit is unavailable to perform the preflight.
-			// A positively identified native image always returns the exact
-			// targeted-patching error.
-			if errors.Is(err, errNativeChiselTargetedPatch) {
+	if updates.Empty() {
+		target.image = ref
+		if !multiPlatform {
+			err = lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target})
+			if target.nativeChisel {
+				return nil, errors.Join(errNativeChiselTargetedPatch, err)
+			}
+			if err != nil {
 				return nil, err
 			}
-			log.Debugf("Unable to preflight an empty report for native Chisel metadata: %v", err)
 		}
-	}
-
-	// Keep the existing empty-report behavior for non-native images. Native
-	// images have already returned the targeted-patching error above.
-	if reportHasNoUpdates {
+		// An enabled preflight already checked Chisel for every selected
+		// platform. Keep the original check only when discovery is disabled.
+		if reportFile != "" && (opts.Lifecycle == nil || opts.Lifecycle.Disabled()) {
+			if bk, err := bkNewClient(ctx, bkOpts); err == nil {
+				defer bk.Close()
+				err = rejectTargetedNativeChiselPatch(ctx, bk, ref, &targetPlatform.Platform, opts.OCISource)
+				if errors.Is(err, errNativeChiselTargetedPatch) {
+					return nil, err
+				}
+			}
+		}
 		res, err := createOriginalImageResult(ctx, imageName, &targetPlatform, sourceLookup, opts.OCISource)
 		if err != nil {
 			return nil, err
@@ -240,6 +227,12 @@ func patchSingleArchImageWithSourceAndUpdates(
 		res.Summary = updates.CombinedSummary()
 		return res, types.ErrNoUpdatesFound
 	}
+
+	bkClient, err := bkNewClient(ctx, bkOpts)
+	if err != nil {
+		return nil, err
+	}
+	defer bkClient.Close()
 
 	// Validate against the selected BuildKit workers instead of the Copa host.
 	// Remote and multi-node builders may support the target natively or through
@@ -336,6 +329,15 @@ func patchSingleArchImageWithSourceAndUpdates(
 		}
 	}
 
+	if !multiPlatform {
+		if buildkitImageRef != nil {
+			target.image = buildkitImageRef.String()
+		}
+		if err := lifecyclePreflight(ctx, opts, bkClient, lifecycleTargets{target}); err != nil {
+			return nil, err
+		}
+	}
+
 	// Create pipes for Docker export
 	pipeR, pipeW := io.Pipe()
 
@@ -417,7 +419,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	eg.Go(func() error {
 		defer pipeW.Close()
 		result, vexData, err := executePatchBuild(buildCtx, bkClient, buildConfig, buildkitImageRef, &targetPlatform, opts.OCISource,
-			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, opts.ExitOnEOL, toolchainPatchLevel, goVCSURL, chiselRelease,
+			workingFolder, updates, ignoreError, reportFile, format, output, patchedImageName, buildChannel, toolchainPatchLevel, goVCSURL, chiselRelease,
 			sourceImageName, baseImageLocator, expectedSourceDigest, requireBaseManifest, originalAnnotations)
 		patchBuildErr = err
 		if err != nil {
@@ -831,6 +833,10 @@ func prepareOCISourceSolve(solveOpt *client.SolveOpt, source *ocilayout.Source) 
 	}
 }
 
+func hasNativeChiselManifest(ctx context.Context, c gwclient.Client, config *buildkit.Config, platform *ispec.Platform) (bool, error) {
+	return common.StateFileExists(ctx, c, currentSuppliedImageState(config), platform, pkgmgr.NativeChiselManifestPath)
+}
+
 func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuildClient, image string, platform *ispec.Platform, source *ocilayout.Source) error {
 	var manifestExists bool
 	solveOpt := authenticatedSolveOpt()
@@ -843,13 +849,7 @@ func rejectTargetedNativeChiselPatch(ctx context.Context, bkClient buildkitBuild
 			return nil, err
 		}
 
-		manifestExists, err = common.StateFileExists(
-			ctx,
-			c,
-			currentSuppliedImageState(config),
-			platform,
-			pkgmgr.NativeChiselManifestPath,
-		)
+		manifestExists, err = hasNativeChiselManifest(ctx, c, config, platform)
 		if err != nil {
 			return nil, err
 		}
@@ -1055,7 +1055,6 @@ func executePatchBuild(
 	ignoreError bool,
 	reportFile, format, output, patchedImageName string,
 	buildChannel chan *client.SolveStatus,
-	exitOnEOL bool,
 	toolchainPatchLevel string,
 	goVCSURL string,
 	chiselRelease string,
@@ -1110,7 +1109,7 @@ func executePatchBuild(
 			WorkingFolder:        workingFolder,
 			IgnoreError:          ignoreError,
 			ReturnState:          false, // Always solve for Docker export
-			ExitOnEOL:            exitOnEOL,
+			lifecycleChecked:     true,
 			ToolchainPatchLevel:  toolchainPatchLevel,
 			GoVCSURL:             goVCSURL,
 			ChiselRelease:        chiselRelease,
