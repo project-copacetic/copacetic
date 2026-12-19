@@ -79,16 +79,24 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 	if run == nil || len(targets) == 0 {
 		return nil
 	}
+	var eligible lifecycleTargets
 	for _, t := range targets {
 		t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
-		if run.Disabled() {
+		switch {
+		case run.Disabled():
 			t.result.Inspection = lifecycle.Disabled
-			run.Record(t.result)
+		case !isSupportedPatchPlatform(&t.platform.Platform):
+			t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
+		default:
+			eligible = append(eligible, t)
+			continue
 		}
+		run.Record(t.result)
 	}
-	if run.Disabled() {
+	if len(eligible) == 0 {
 		return nil
 	}
+	targets = eligible
 	fallback, cancel := context.WithTimeout(parent, lifecycleTimeout(opts.Timeout))
 	defer cancel()
 	deadline, _ := fallback.Deadline()

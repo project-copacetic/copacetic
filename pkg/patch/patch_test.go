@@ -632,3 +632,41 @@ func TestOCIReportDeduplicatesResolvedSelectors(t *testing.T) {
 	_, err := resolveOCIReportPlatform([]types.PatchPlatform{arm, other}, []string{"linux/arm64", "linux/aarch64"}, nil)
 	require.ErrorContains(t, err, "matches 2 platforms")
 }
+
+func TestExplicitReportPlatformOS(t *testing.T) {
+	linux := types.PatchPlatform{Platform: ispec.Platform{OS: LINUX, Architecture: "amd64"}}
+	for _, osName := range []string{"freebsd", "windows", "darwin"} {
+		for _, arch := range []string{"", "amd64"} {
+			u := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: osName, Arch: arch}}}
+			for _, targets := range [][]string{nil, {"linux/amd64"}} {
+				_, err := resolveSingleReportPlatformWithUpdates(targets, u)
+				require.ErrorContains(t, err, osName)
+				_, err = resolveOCIReportPlatform([]types.PatchPlatform{linux}, targets, u)
+				require.ErrorContains(t, err, osName)
+			}
+			require.ErrorContains(t, validateReportPlatform(u, &linux), osName)
+		}
+	}
+	for _, osName := range []string{"", "linux", " Linux "} {
+		u := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: osName, Arch: "x86_64"}}}
+		got, err := resolveSingleReportPlatformWithUpdates(nil, u)
+		require.NoError(t, err)
+		require.Equal(t, linux, got)
+		require.NoError(t, validateReportPlatform(u, &linux))
+	}
+}
+
+func TestPatchRejectsNonLinuxReportBeforeBuildKit(t *testing.T) {
+	orig := bkNewClient
+	t.Cleanup(func() { bkNewClient = orig })
+	bkNewClient = func(context.Context, buildkit.Opts) (*buildkitclient.Client, error) {
+		t.Fatal("a mismatched report must not reach BuildKit")
+		return nil, errors.New("unexpected connection")
+	}
+	file := t.TempDir() + "/freebsd.json"
+	require.NoError(t, os.WriteFile(file, []byte(`{"SchemaVersion":2,"Metadata":{"ImageConfig":{"os":"freebsd","architecture":"amd64"}},"Results":[]}`), 0o600))
+	for _, platforms := range [][]string{nil, {"linux/amd64"}} {
+		err := patchWithContext(t.Context(), &types.Options{Image: "example.invalid/app:1", PatchedTag: "patched", Report: file, Scanner: "trivy", PkgTypes: "os", Platforms: platforms})
+		require.ErrorContains(t, err, "freebsd")
+	}
+}

@@ -3,9 +3,12 @@ package patch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -172,4 +175,55 @@ func TestPatchMultiPlatformPinsAllSelectionsBeforeWork(t *testing.T) {
 		[]types.PatchPlatform{{Platform: amd64}, {Platform: specs.Platform{OS: "linux", Architecture: "arm64"}}})
 	require.ErrorContains(t, err, "capture source platform linux/arm64")
 	require.Zero(t, builds)
+}
+
+func TestUnsupportedRegistryPlatformsStopBeforeBuildKit(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///copa-platform-fixture-no-daemon.sock")
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+	ref, err := name.NewTag(server.Listener.Addr().String()+"/fixture/unsupported:test", name.Insecure)
+	require.NoError(t, err)
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+		t.Fatal("an unsupported image must not reach BuildKit")
+		return nil, errors.New("unexpected connection")
+	}
+	opts := &types.Options{Image: ref.Name(), Scanner: "trivy", PkgTypes: "os"}
+	var children []mutate.IndexAddendum
+	for _, platform := range []v1.Platform{{OS: "linux", Architecture: "loong64"}, {OS: "freebsd", Architecture: "amd64"}} {
+		image, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: platform.OS, Architecture: platform.Architecture})
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(ref, image))
+		require.ErrorContains(t, patchWithContext(t.Context(), opts), "unsupported patch platform")
+		children = append(children, mutate.IndexAddendum{Add: image, Descriptor: v1.Descriptor{Platform: &platform}})
+	}
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	require.ErrorContains(t, patchWithContext(t.Context(), opts), "no supported patch platforms")
+	// A directory may contain reports for both supported and unsupported
+	// children. Only the supported one should reach origin preflight.
+	opts.Report = t.TempDir()
+	for _, arch := range []string{"loong64", "amd64"} {
+		data := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":%q}},"Results":[]}`, arch)
+		require.NoError(t, os.WriteFile(filepath.Join(opts.Report, arch+".json"), []byte(data), 0o600))
+	}
+	linux := &v1.Platform{OS: "linux", Architecture: "amd64"}
+	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: linux.OS, Architecture: linux.Architecture})
+	require.NoError(t, err)
+	children = append(children, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: linux}})
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	preflight := preflightPlatformOrigins
+	t.Cleanup(func() { preflightPlatformOrigins = preflight })
+	stop := errors.New("checked selection")
+	preflightPlatformOrigins = func(_ context.Context, _ *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput, _ digest.Digest) error {
+		require.Len(t, inputs, 1)
+		require.Contains(t, inputs, buildkit.PlatformKey(specs.Platform{OS: "linux", Architecture: "amd64"}))
+		for _, p := range platforms {
+			require.Equal(t, !isSupportedPatchPlatform(&p.Platform), p.ShouldPreserve, p.String())
+		}
+		return stop
+	}
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), stop)
+	opts.Report = ""
+	require.ErrorIs(t, patchWithContext(t.Context(), opts), stop)
 }

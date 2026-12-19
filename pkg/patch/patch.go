@@ -287,6 +287,9 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 			if len(discoveredPlatforms) == 1 {
 				// Use the discovered platform from the manifest
 				patchPlatform = discoveredPlatforms[0]
+				if !isSupportedPatchPlatform(&patchPlatform.Platform) {
+					return fmt.Errorf("unsupported patch platform %q", buildkit.FormatPlatform(patchPlatform.Platform))
+				}
 				log.Debugf("Using discovered platform from manifest: %s/%s", patchPlatform.OS, patchPlatform.Architecture)
 			} else {
 				// No platforms discovered, use default
@@ -443,6 +446,9 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 		return types.PatchPlatform{}, fmt.Errorf("a single report file can target only one platform; got %d: %s", len(targetPlatforms), strings.Join(targetPlatforms, ", "))
 	}
 
+	if err := report.ValidatePlatformOS(updates, LINUX); err != nil {
+		return types.PatchPlatform{}, err
+	}
 	platform := common.GetDefaultLinuxPlatform()
 	if len(targetPlatforms) == 1 {
 		target := targetPlatforms[0]
@@ -467,10 +473,6 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 			}
 		}
 	}
-	if platform.OS != LINUX {
-		platform.OS = LINUX
-	}
-
 	return types.PatchPlatform{Platform: platform}, nil
 }
 
@@ -570,10 +572,11 @@ func containsIgnoreCase(s, substr string) bool {
 }
 
 func resolveOCIReportPlatform(discovered []types.PatchPlatform, targets []string, updates *unversioned.UpdateManifest) (types.PatchPlatform, error) {
-	// Platform resolution uses only the report's architecture, so a report for
-	// another OS family, such as Windows, would otherwise select the Linux
-	// sibling. Apply the strict report-directory rule; OS-less reports, such as
-	// language-only ones, remain valid.
+	// Check the image OS even when a sole child or --platform supplies the
+	// architecture. The distro family is a separate, optional report field.
+	if err := report.ValidatePlatformOS(updates, LINUX); err != nil {
+		return types.PatchPlatform{}, err
+	}
 	if updates != nil {
 		if osType := strings.TrimSpace(updates.Metadata.OS.Type); osType != "" && !buildkit.IsSupportedOSType(osType) {
 			return types.PatchPlatform{}, fmt.Errorf("unsupported scan report OS %q", osType)

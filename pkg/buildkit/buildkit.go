@@ -650,19 +650,26 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 		if file.IsDir() {
 			continue
 		}
-		report, err := report.TryParseScanReport(filePath, scanner, utils.PkgTypeOS, utils.PatchTypePatch)
+		manifest, err := report.TryParseScanReport(filePath, scanner, utils.PkgTypeOS, utils.PatchTypePatch)
 		if err != nil {
 			return nil, fmt.Errorf("error parsing report %w", err)
 		}
 
-		// use this to confirm that os type (ex/Debian) is linux based and supported since report.Metadata.OS.Type gives specific like "debian" rather than "linux"
-		supported := isSupportedOsType(report.Metadata.OS.Type)
+		if err := report.ValidatePlatformOS(manifest, linux); err != nil {
+			if strict {
+				return nil, fmt.Errorf("report %s: %w", filePath, err)
+			}
+			log.Debugf("Skipping report %s: %v", filePath, err)
+			continue
+		}
+
+		supported := isSupportedOsType(manifest.Metadata.OS.Type)
 		if strict {
-			supported = IsSupportedOSType(report.Metadata.OS.Type)
+			supported = IsSupportedOSType(manifest.Metadata.OS.Type)
 		}
 		if !supported {
 			if strict {
-				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", report.Metadata.OS.Type, filePath)
+				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", manifest.Metadata.OS.Type, filePath)
 			}
 			continue
 		}
@@ -670,8 +677,8 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 		platform := types.PatchPlatform{
 			Platform: specs.Platform{
 				OS:           linux,
-				Architecture: report.Metadata.Config.Arch,
-				Variant:      report.Metadata.Config.Variant,
+				Architecture: manifest.Metadata.Config.Arch,
+				Variant:      manifest.Metadata.Config.Variant,
 			},
 			ReportFile:     filePath,
 			ShouldPreserve: false, // This platform has a report, so it should be patched

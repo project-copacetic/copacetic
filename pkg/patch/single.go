@@ -792,14 +792,16 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 		return nil
 	}
 
-	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
-	if reportArch == "" {
-		return nil
-	}
-
 	target := targetPlatform.Platform
 	if target.OS == "" {
 		target.OS = LINUX
+	}
+	if err := report.ValidatePlatformOS(updates, target.OS); err != nil {
+		return err
+	}
+	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
+	if reportArch == "" {
+		return nil
 	}
 	target = platforms.Normalize(target)
 	reportPlatform := platforms.Normalize(ispec.Platform{

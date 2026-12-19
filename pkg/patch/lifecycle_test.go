@@ -618,3 +618,28 @@ func TestLifecycleTrivyAPKPreservesPackageCase(t *testing.T) {
 	require.Empty(t, target.withReportInventory(nil))
 	require.Len(t, target.result.Gaps, 1)
 }
+
+func TestLifecycleSkipsUnsupportedTargetsBeforeBuildKit(t *testing.T) {
+	providers, err := lifecycle.NewRun(nil, "", true)
+	require.NoError(t, err)
+	opts := &types.Options{Image: "example.invalid/app:1", Lifecycle: providers, ExitOnEOL: true, Timeout: time.Minute}
+	var targets lifecycleTargets
+	for _, p := range []ispec.Platform{
+		{OS: "freebsd", Architecture: "amd64"},
+		{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.6019"},
+		{OS: "linux", Architecture: "loong64"},
+	} {
+		targets = append(targets, &lifecycleTarget{platform: &types.PatchPlatform{Platform: p}, image: opts.Image})
+	}
+	bk := new(recordingBuildClient)
+	require.NoError(t, lifecyclePreflight(t.Context(), opts, bk, targets))
+	require.Empty(t, bk.solveOpts, "unsupported inputs must not even start a BuildKit session")
+	results := readLifecycleResults(t, providers)
+	require.Len(t, results, len(targets))
+	for _, r := range results {
+		require.Equal(t, lifecycle.NotInspected, r.Inspection)
+		require.Empty(t, r.Components)
+		require.Len(t, r.Gaps, 1)
+		require.Contains(t, r.Gaps[0], "unsupported patch platform")
+	}
+}
