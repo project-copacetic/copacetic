@@ -168,12 +168,15 @@ func authorizePinnedInput(
 // Check the effective policy after authorizePinnedInput adds exact ALLOWs.
 // BuildKit evaluates metadata without attributes and the filesystem with
 // the resolution mode used by the image source.
-func (t *lifecycleTarget) checkPinnedChild(ctx context.Context, policy *policytypes.Policy) error {
+func (t *lifecycleTarget) validateSource(ctx context.Context, policy *policytypes.Policy, source string) error {
 	_, expected, pinned := strings.Cut(t.image, "@")
-	if !pinned {
+	if _, actual, _ := strings.Cut(source, "@"); pinned && actual != expected {
+		return fmt.Errorf("%w: expected %s, got %s", t.identityError(), expected, actual)
+	}
+	if policy == nil {
 		return nil
 	}
-	id, err := imageSourceIdentifier(t.image)
+	id, err := imageSourceIdentifier(source)
 	if err != nil {
 		return err
 	}
@@ -186,12 +189,12 @@ func (t *lifecycleTarget) checkPinnedChild(ctx context.Context, policy *policyty
 			// Reuse, on the other hand, must check the exact published reference.
 			converted, image := strings.CutPrefix(op.Identifier, imageSourceScheme)
 			_, actual, _ := strings.Cut(converted, "@")
-			if t.registryChild != nil || !image || actual != expected {
-				return fmt.Errorf("%w: source policy changes pinned child %s", t.identityError(), t.image)
+			if !pinned || t.registryChild != nil || !image || actual != expected {
+				return fmt.Errorf("%w: source policy changes selected image %s", t.identityError(), source)
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("evaluate source policy for pinned child %s: %w", t.image, err)
+			return fmt.Errorf("%w: evaluate source policy for selected image %s: %w", errOriginIntegrity, source, err)
 		}
 	}
 	return nil

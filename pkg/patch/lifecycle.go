@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/client/llb/sourceresolver"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
+	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -201,11 +204,14 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		if solve.SourcePolicy == nil || opts.OCISource != nil {
 			continue
 		}
-		if err := t.checkPinnedChild(ctx, solve.SourcePolicy); err != nil {
+		if err := t.validateSource(ctx, solve.SourcePolicy, t.image); err != nil {
 			return err
 		}
 	}
 	if err := targets.inspect(ctx, bk, opts, &solve); err != nil {
+		if errors.Is(err, errOriginIntegrity) {
+			return err
+		}
 		log.Warnf("Could not inspect image OS: %v", err)
 		fallback, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 		defer cancel()
@@ -245,6 +251,13 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 		defer client.Close()
 		bk = client
 	}
+	// Only a standalone clean report can still name a tag. Its context
+	// already bounds connection, tag resolution and inspection together.
+	if len(ts) == 1 && !ts[0].needsInput() && opts.OCISource == nil && solve.SourcePolicy != nil {
+		if err := ts[0].pinPolicyInput(ctx, bk, solve); err != nil {
+			return err
+		}
+	}
 	_, err := bk.Build(ctx, *solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
 		if startup != nil && !startup.Stop() {
 			return nil, context.DeadlineExceeded
@@ -252,18 +265,63 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 		ts.each(func(t *lifecycleTarget) {
 			if t.needsInput() {
 				pull, release := t.reserveReportTime(ctx, opts)
-				t.resolve(pull, c, opts)
+				t.resolve(pull, c, opts, solve.SourcePolicy)
 				release()
 			}
 			// Start as soon as this child is ready. A stalled sibling must
 			// not consume the time reserved for a verified report.
 			checks, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 			defer cancel()
-			t.resolveOS(checks, c, opts)
+			t.resolveOS(checks, c, opts, solve.SourcePolicy)
 		})
 		return gw.NewResult(), nil
 	}, nil)
 	return err
+}
+
+// A clean single-platform report skips patch source capture. Resolve its tag
+// on the same builder before submitting the filesystem solve: the policy must
+// authorize the digest-only reference that BuildKit will actually read.
+func (t *lifecycleTarget) pinPolicyInput(ctx context.Context, bk buildkitBuildClient, solve *client.SolveOpt) error {
+	ref, err := reference.ParseNormalizedNamed(t.image)
+	if err != nil {
+		return err
+	}
+	ref = reference.TagNameOnly(ref)
+	if _, tagged := ref.(reference.Tagged); !tagged {
+		return nil
+	}
+	var id digest.Digest
+	if pinned, ok := ref.(reference.Digested); ok {
+		id = pinned.Digest()
+	} else {
+		var resolved string
+		var data []byte
+		_, err := bk.Build(ctx, *solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
+			var err error
+			resolved, id, data, err = sourceresolver.NewImageMetaResolver(c).ResolveImageConfig(ctx, ref.String(), sourceresolver.Opt{
+				ImageOpt: &sourceresolver.ResolveImageOpt{Platform: &t.platform.Platform, ResolveMode: t.resolveMode().String()},
+			})
+			return gw.NewResult(), err
+		}, nil)
+		if err != nil {
+			return err
+		}
+		if resolved != ref.String() {
+			return fmt.Errorf("%w: expected %s, got %s", errOriginIntegrity, t.image, resolved)
+		}
+		if err := id.Validate(); err != nil {
+			return err
+		}
+		t.verifiedReport = t.matchesReport(data)
+	}
+	pinned := ref.Name() + "@" + id.String()
+	solve.SourcePolicy, err = authorizePinnedInput(ctx, solve.SourcePolicy, t.image, pinned)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
+	}
+	t.image = pinned
+	return t.validateSource(ctx, solve.SourcePolicy, t.image)
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
@@ -390,7 +448,7 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 
 // Inspect the supplied child, never a prior patch's recorded base. The original
 // config bytes (before adding labels) identify the supplied scanner report.
-func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.Options) {
+func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.Options, policy *policytypes.Policy) {
 	p := &t.platform.Platform
 	cfg, err := suppliedConfig(ctx, c, t, opts)
 	if errors.Is(err, errOriginIntegrity) {
@@ -403,11 +461,11 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 		log.Warnf("Could not read image OS for %s: %v", buildkit.FormatPlatform(*p), err)
 		return
 	}
-	if opts.OCISource == nil {
-		_, actual, _ := strings.Cut(cfg.SuppliedImage, "@")
-		if _, selected, pinned := strings.Cut(t.image, "@"); pinned && selected != actual {
-			// A different input is a confirmed integrity failure, not missing OS evidence.
-			t.policy = fmt.Errorf("%w: expected %s, got %s", t.identityError(), selected, actual)
+	// A metadata mirror can preserve the digest but introduce a new
+	// filesystem selector. Check that exact source before reading any layers.
+	if opts.OCISource == nil && t.image != cfg.SuppliedImage {
+		if err := t.validateSource(ctx, policy, cfg.SuppliedImage); err != nil {
+			t.policy = err
 			t.checked = true
 			return
 		}
@@ -422,7 +480,7 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 	}
 }
 
-func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options) {
+func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options, policy *policytypes.Policy) {
 	read := ctx
 	// Leave time to verify report evidence independent of the gateway.
 	if deadline, ok := ctx.Deadline(); ok && t.canVerifyReport() {
@@ -431,7 +489,7 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 		defer cancel()
 	}
 	if !t.needsInput() {
-		t.resolve(read, c, opts)
+		t.resolve(read, c, opts, policy)
 	}
 	if t.config == nil {
 		if !t.checked {

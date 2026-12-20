@@ -266,7 +266,7 @@ func TestLifecycleChiselOverrideDoesNotReplaceInputOS(t *testing.T) {
 		ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte("ID=ubuntu\nVERSION_ID="+version+"\n"), nil)
 		platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
 		target := &lifecycleTarget{platform: platform, config: &buildkit.Config{Platform: &platform.Platform}}
-		target.resolveOS(t.Context(), gateway, opts)
+		target.resolveOS(t.Context(), gateway, opts, nil)
 		if version == "" {
 			require.NoError(t, target.policy, "a patch override is not OS evidence")
 		} else {
@@ -745,4 +745,85 @@ func TestLifecyclePinnedPatchConversion(t *testing.T) {
 			require.Empty(t, bk.solveOpts)
 		})
 	}
+}
+
+func TestLifecycleCleanReportSourcePolicy(t *testing.T) {
+	const image = "example.invalid/app:old"
+	const other = "example.invalid/app:supported"
+	original := digest.FromString("original")
+	pinned := "example.invalid/app@" + original.String()
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", policyPath)
+	for _, tc := range []struct{ name, input, selector, constraints, resolved string }{
+		{"metadata-only tag conversion", image, image, `,"constraints":[{"key":"image.resolvemode","condition":"NOTEQUAL","value":"local"}]`, ""},
+		{"gateway changed tag", image, pinned, "", other},
+		{"resolved digest conversion", image, pinned, "", image},
+		{"filesystem-only digest conversion", image, pinned, `,"constraints":[{"key":"image.resolvemode","value":"local"}]`, image},
+		{"tagged digest loses tag", image + "@" + original.String(), pinned, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := fmt.Sprintf(`{"rules":[{"action":"CONVERT","selector":{"identifier":"docker-image://%s"%s},"updates":{"identifier":"docker-image://%s"}}]}`, tc.selector, tc.constraints, other)
+			require.NoError(t, os.WriteFile(policyPath, []byte(policy), 0o600))
+			selected, err := policyImageReference(t.Context(), tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.input, selected, "the policy must leave initial selection unchanged")
+			opts := &types.Options{Image: selected, ExitOnEOL: true, Timeout: time.Minute, IgnoreError: true}
+			gateway := new(mocks.MockGWClient)
+			if tc.resolved != "" {
+				bounded := mock.MatchedBy(func(ctx context.Context) bool {
+					deadline, ok := ctx.Deadline()
+					return ok && time.Until(deadline) <= lifecycleTimeout(opts.Timeout)
+				})
+				gateway.On("ResolveImageConfig", bounded, image, mock.Anything).Return(tc.resolved, original, []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
+			}
+			target := &lifecycleTarget{image: selected, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
+			err = lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+			require.ErrorIs(t, err, errOriginIntegrity)
+			require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+			gateway.AssertExpectations(t)
+		})
+	}
+}
+
+func TestLifecycleCleanReportAllowsSelectedTag(t *testing.T) {
+	const image = "example.invalid/app:old"
+	id := digest.FromString("original")
+	pinned := "example.invalid/app@" + id.String()
+	path := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", path)
+	require.NoError(t, os.WriteFile(path, []byte(`{"rules":[
+		{"action":"DENY","selector":{"identifier":"docker-image://example.invalid/app*","match_type":"WILDCARD"}},
+		{"action":"ALLOW","selector":{"identifier":"docker-image://example.invalid/app:old"}}
+	]}`), 0o600))
+	solve, err := preflightSolve(t.Context(), &types.Options{Image: image}, []string{image})
+	require.NoError(t, err)
+	gateway := new(mocks.MockGWClient)
+	gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, id, []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
+	target := &lifecycleTarget{image: image, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
+	require.NoError(t, target.pinPolicyInput(t.Context(), lifecycleBuild{gateway}, &solve))
+	require.Equal(t, pinned, target.image)
+	allowed, err := policyAllowsUnchanged(t.Context(), solve.SourcePolicy, imageSourceScheme+pinned)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	gateway.AssertExpectations(t)
+}
+
+func TestLifecycleChecksResolvedMirrorBeforeReadingLayers(t *testing.T) {
+	id := digest.FromString("original")
+	image := "example.invalid/app@" + id.String()
+	mirror := "mirror.invalid/app@" + id.String()
+	policy := fmt.Sprintf(`{"rules":[
+		{"action":"CONVERT","selector":{"identifier":"docker-image://%s","constraints":[{"key":"image.resolvemode","condition":"NOTEQUAL","value":"local"}]},"updates":{"identifier":"docker-image://%s"}},
+		{"action":"CONVERT","selector":{"identifier":"docker-image://%s","constraints":[{"key":"image.resolvemode","value":"local"}]},"updates":{"identifier":"docker-image://mirror.invalid/app:other"}}
+	]}`, image, mirror, mirror)
+	path := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", path)
+	require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
+	gateway := new(mocks.MockGWClient)
+	gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(mirror, id, []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
+	target := &lifecycleTarget{image: image, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}}
+	opts := &types.Options{Image: image, ExitOnEOL: true, Timeout: time.Minute}
+	err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+	require.ErrorIs(t, err, errOriginIntegrity)
+	gateway.AssertExpectations(t)
 }
