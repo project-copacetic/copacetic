@@ -539,6 +539,10 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 	// route only when it identifies the same distribution.
 	id := lifecycleOSID(release.ID)
 	name := lifecycleOSType(release.Name)
+	// CentOS Linux and Stream both set ID=centos. NAME distinguishes them.
+	if id == utils.OSTypeCentOS && name == utils.OSTypeCentOSStream {
+		id = name
+	}
 	if id != "" && !lifecycle.SameOSFamily(id, name) {
 		name = id
 	}
@@ -546,9 +550,10 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 	if t.verifiedReport {
 		report := t.updates.Metadata.OS
 		reported := lifecycleOSType(report.Type)
-		// A report may fill missing fields, but not replace an explicitly
-		// unknown distribution or supply a version for a different family.
-		if id == "" && strings.TrimSpace(release.Name) == "" {
+		// A verified report may disambiguate a bare ID=centos, but cannot
+		// override a named distribution or supply another family's version.
+		stream := id == utils.OSTypeCentOS && reported == utils.OSTypeCentOSStream
+		if strings.TrimSpace(release.Name) == "" && (id == "" || stream) {
 			name = reported
 		}
 		if version == "" && name != "" {
@@ -590,5 +595,5 @@ func lifecycleOSType(raw string) string {
 	if name == "rhel" {
 		return name
 	}
-	return utils.CanonicalOSType(name)
+	return utils.DistributionID(name)
 }

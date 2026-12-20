@@ -281,6 +281,8 @@ copa patch -i example.org/app:1 -r trivy.json --exit-on-eol
 
 Copa checks the supplied image, not a previous base image or a Chisel release override. The OS check uses `ID` from `os-release` when present and falls back to the display `NAME` when `ID` is missing. If the distribution or version is missing, Copa can fill it in from Trivy only when the image configuration digest and platform match. A report cannot replace an explicitly unknown distribution or supply a version for a different distribution.
 
+CentOS Linux and CentOS Stream share `ID=centos` but have separate support schedules. Copa recognizes `NAME="CentOS Stream"`. If `NAME` is missing, a verified `centos-stream` report can identify Stream. Mirrors must serve Stream under `centos-stream/releases/<major>`; Copa never substitutes a CentOS Linux release for a missing Stream release.
+
 Use reports from a trusted scanner. The configuration digest identifies the image, but it does not authenticate the distribution or version stated in the report. If Copa cannot read `os-release`, an altered report could hide an EOL release or cause a false rejection.
 
 Missing evidence or an inconclusive lookup produces a warning, not a support verdict. A source policy can select a replacement before inspection. Once Copa selects the input, `--exit-on-eol` stops with an integrity error if BuildKit switches to another tag or changes the selected digest, even for a report with no fixes.

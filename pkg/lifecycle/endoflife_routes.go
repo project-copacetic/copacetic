@@ -37,6 +37,7 @@ var eolProducts = map[string]struct {
 	"ubuntu":        {"", "", 2, 2},
 	"alpine":        {"", "alpine-linux", 2, 2},
 	"centos":        {"", "", 1, 1},
+	"centos-stream": {"", "", 1, 1},
 	rhelID:          {"", "", 1, 1},
 	"redhat":        {"", rhelID, 0, 1},
 	"rocky":         {"", "rocky-linux", 1, 1},

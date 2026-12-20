@@ -634,6 +634,15 @@ func TestLifecycleOSReleaseEvidence(t *testing.T) {
 		name, data, reported, version, route string
 		block                                bool
 	}{
+		{"installed Stream", "ID=centos\nNAME=\"CentOS Stream\"\nVERSION_ID=9\n", "centos", "8", "/centos-stream/releases/9", false},
+		{"Stream machine ID", "ID=centos-stream\nVERSION_ID=8\n", "", "", "/centos-stream/releases/8", true},
+		{"verified Stream report", "", "centos-stream", "9", "/centos-stream/releases/9", true},
+		{"Stream refines generic ID", "ID=centos\n", "centos-stream", "9", "/centos-stream/releases/9", true},
+		{"Stream retains installed version", "ID=centos\nVERSION_ID=9\n", "centos-stream", "8", "/centos-stream/releases/9", false},
+		{"CentOS Linux wins", "ID=centos\nNAME=\"CentOS Linux\"\nVERSION_ID=8\n", "centos-stream", "9", "/centos/releases/8", true},
+		{"Stream cannot fill CentOS Linux version", "ID=centos\nNAME=\"CentOS Linux\"\n", "centos-stream", "9", "", false},
+		{"CentOS Linux cannot fill Stream version", "ID=centos\nNAME=\"CentOS Stream\"\n", "centos", "8", "", false},
+		{"unrelated ID wins over Stream name", "ID=debian\nNAME=\"CentOS Stream\"\nVERSION_ID=12\n", "centos-stream", "9", "/debian/releases/12", false},
 		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
 		{"no distribution fields", "PRETTY_NAME=Linux\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
 		{"only image version", "VERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},
