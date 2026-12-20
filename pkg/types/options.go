@@ -73,3 +73,7 @@ type Options struct {
 	ChartRepo     string
 	ChartRegistry string
 }
+
+// InventoryEnabled distinguishes explicit inventory from OS-only enforcement
+// and from an explicit request to disable all lifecycle activity.
+func (o *Options) InventoryEnabled() bool { return o.Lifecycle != nil && !o.Lifecycle.Disabled() }

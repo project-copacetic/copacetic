@@ -241,7 +241,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	}
 	release()
 	if err != nil {
-		if !multiPlatform && (opts.ExitOnEOL || opts.Lifecycle != nil) && target.canVerifyReport() {
+		if !multiPlatform && (opts.ExitOnEOL || opts.InventoryEnabled()) && target.canVerifyReport() {
 			target.image = ref
 			target.unavailable = err
 			return nil, errors.Join(err, lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target}))
@@ -505,7 +505,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 	}
 	if updates == nil {
 		var err error
-		updates, err = report.ParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
+		updates, err = report.ParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.InventoryEnabled())
 		if err != nil {
 			return nil, err
 		}

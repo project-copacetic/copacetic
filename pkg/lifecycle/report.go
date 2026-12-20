@@ -139,6 +139,13 @@ var controls = regexp.MustCompile(`[^\pL\pM\pN\pP\pS ]`)
 
 func display(s string) string { return controls.ReplaceAllString(s, " ") }
 
+func providerReason(reason string) string {
+	if len(reason) > 1024 {
+		reason = reason[:1024] + "…"
+	}
+	return display(reason)
+}
+
 func (r *Result) summary() {
 	prefix := fmt.Sprintf("Lifecycle for %s (%s, input image)", r.Image, r.Platform)
 	if r.OSStatus() == Unknown {

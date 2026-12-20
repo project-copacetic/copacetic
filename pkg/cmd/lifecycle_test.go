@@ -28,6 +28,10 @@ func TestLifecycleFlagsValidateBeforePatch(t *testing.T) {
 	require.NoError(t, os.Symlink(report, filepath.Join(reportDir, "amd64.json")))
 	for _, args := range [][]string{
 		{"--lifecycle-output", report, "-r", reportDir},
+		{"--lifecycle-providers=none,corp"},
+		{"--lifecycle-providers=none", "--exit-on-eol"},
+		{"--lifecycle-providers=depsdev", "--exit-on-eol"},
+		{"--lifecycle-providers=../test"},
 		{"--lifecycle-output", report, "-r", report, "--exit-on-eol"},
 		{"--lifecycle-output", filepath.Join(dir, "link"), "-r", report},
 		{"--lifecycle-output", report, "-r", dir},
@@ -65,7 +69,7 @@ func TestLifecycleWritesSeparatelyOnNoUpdatesAndPolicyFailure(t *testing.T) {
 		}
 		cmd := NewPatchCmd()
 		cmd.SilenceUsage = true
-		cmd.SetArgs([]string{"-i", "example.org/a:1", "--lifecycle-output", file, "--scanner", "grype", "-o", vex})
+		cmd.SetArgs([]string{"-i", "example.org/a:1", "--lifecycle-output", file, "--lifecycle-providers", "endoflife", "--scanner", "grype", "-o", vex})
 		err := cmd.Execute()
 		if outcome == types.ErrNoUpdatesFound {
 			require.NoError(t, err)
@@ -112,6 +116,7 @@ func TestLifecycleInventoryRequiresOptIn(t *testing.T) {
 		args      []string
 		inventory bool
 	}{
+		{[]string{"--lifecycle-providers", "endoflife"}, true},
 		{nil, false},
 		{[]string{"--exit-on-eol"}, false},
 		{[]string{"-r", "empty.json"}, false},

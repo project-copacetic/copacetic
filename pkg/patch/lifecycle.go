@@ -68,7 +68,7 @@ func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/
 // CheckReusedImageOS applies the OS gate to an existing bulk target. Never
 // run a patch or reparse a report that could have changed since skip selection.
 func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversioned.UpdateManifest) error {
-	if !opts.ExitOnEOL && opts.Lifecycle == nil {
+	if !opts.ExitOnEOL && !opts.InventoryEnabled() {
 		return nil
 	}
 	deadline := time.Now().Add(lifecycleTimeout(opts.Timeout))
@@ -188,6 +188,11 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		unsupported := !isSupportedPatchPlatform(&t.platform.Platform)
 		if opts.Lifecycle != nil {
 			t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
+			if opts.Lifecycle.Disabled() {
+				t.result.Inspection = lifecycle.Disabled
+				opts.Lifecycle.Record(t.result)
+				return true
+			}
 			if unsupported {
 				t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
 				opts.Lifecycle.Record(t.result)

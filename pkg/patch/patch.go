@@ -344,7 +344,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	log.Debugf("Using report file: %s", reportPath)
 	var parsedUpdates *unversioned.UpdateManifest
 	if len(targetPlatforms) == 0 || opts.OCISource != nil {
-		parsedUpdates, err = report.ParseScanReport(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
+		parsedUpdates, err = report.ParseScanReport(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel, opts.InventoryEnabled())
 		if err != nil {
 			return err
 		}

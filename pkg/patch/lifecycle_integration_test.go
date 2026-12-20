@@ -56,7 +56,7 @@ func TestLifecycleCLI(t *testing.T) {
 		fmt.Fprint(w, `{"result":{"isEol":true}}`)
 	}))
 	defer server.Close()
-	for _, mode := range []string{"plain-report", "no-report", "empty-report", "fixable-report", "inventory"} {
+	for _, mode := range []string{"plain-report", "no-report", "empty-report", "fixable-report", "inventory", "disabled", "plugin"} {
 		t.Run(mode, func(t *testing.T) {
 			requests.Store(0)
 			catalog.Store(0)
@@ -82,7 +82,20 @@ func TestLifecycleCLI(t *testing.T) {
 				require.NoError(t, os.WriteFile(report, []byte(reportBody), 0o600))
 				args = append(args, "-r", report)
 			}
-			if mode != "plain-report" {
+			if mode == "plugin" {
+				bin := t.TempDir()
+				plugin := filepath.Join(bin, "copa-lifecycle-internal")
+				require.NoError(t, os.WriteFile(plugin, []byte(`#!/bin/sh
+cat >/dev/null
+echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","scope":"vendor","status":"eol"}]}'
+`), 0o600))
+				require.NoError(t, os.Chmod(plugin, 0o700))
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				args = append(args, "--lifecycle-providers", "internal")
+			}
+			if mode == "disabled" {
+				args = append(args, "--lifecycle-providers", "none")
+			} else if mode != "plain-report" {
 				args = append(args, "--exit-on-eol", "--ignore-errors")
 			}
 			file := filepath.Join(out, "inventory.json")
@@ -97,18 +110,23 @@ func TestLifecycleCLI(t *testing.T) {
 				doc, err := os.ReadFile(file)
 				require.NoError(t, err)
 				require.Contains(t, string(doc), "pkg:maven/org.example/app@1.0")
-			} else {
+			} else if mode != "plugin" {
 				require.Zero(t, catalog.Load())
 				require.NotContains(t, string(text), "Read lifecycle inventory from BuildKit worker")
 			}
-			if mode == "plain-report" {
+			if mode == "plain-report" || mode == "disabled" {
 				require.NoError(t, err)
 				require.Zero(t, requests.Load())
 				return
 			}
 			require.Error(t, err)
 			require.Contains(t, string(text), "EOL operating system: ubuntu 20.04")
-			require.EqualValues(t, 1, requests.Load())
+			if mode == "plugin" {
+				require.Zero(t, requests.Load())
+				require.Zero(t, catalog.Load())
+			} else {
+				require.EqualValues(t, 1, requests.Load())
+			}
 			require.NoDirExists(t, layout)
 			require.NoFileExists(t, vex)
 		})

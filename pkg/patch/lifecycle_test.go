@@ -56,7 +56,7 @@ func readLifecycleResults(t *testing.T, run *lifecycle.Run) []lifecycle.Result {
 	return report.Results
 }
 
-func TestLifecyclePolicyPrecedesAllPlatformWorkers(t *testing.T) {
+func TestLifecycleProviderConflictPrecedesAllPlatformWorkers(t *testing.T) {
 	offlineLifecycleClient(t)
 	root, _, _ := writeTwoPlatformLayout(t)
 	source, err := ocilayout.Open(t.Context(), root, "", "")
@@ -64,12 +64,24 @@ func TestLifecyclePolicyPrecedesAllPlatformWorkers(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		fmt.Fprintf(w, `{"result":{"isEol":%t}}`, r.URL.Path == "/ubuntu/releases/20.04")
+		fmt.Fprintf(w, `{"result":{"isEol":%t,"eolFrom":"null"}}`, r.URL.Path == "/ubuntu/releases/20.04")
 	}))
 	defer server.Close()
+	// The custom source disagrees with the mirror. Neither it nor --ignore-errors
+	// may overrule the confirmed EOL on the second, empty-report platform.
+	dir := t.TempDir()
+	plugin := filepath.Join(dir, "copa-lifecycle-vendor")
+	require.NoError(t, os.WriteFile(plugin, []byte(`#!/bin/sh
+cat >/dev/null
+echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"supported","scope":"vendor"}]}'
+`), 0o600))
+	require.NoError(t, os.Chmod(plugin, 0o700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	providers, err := lifecycle.NewRun([]string{"endoflife,vendor"}, server.URL, true)
+	require.NoError(t, err)
 	opts := &types.Options{
 		OCISource: source, OCIDir: filepath.Join(t.TempDir(), "out"), Report: t.TempDir(),
-		Scanner: "trivy", PkgTypes: "os", Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, EOLAPIBaseURL: server.URL,
+		Scanner: "trivy", PkgTypes: "os", Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, Lifecycle: providers,
 	}
 	var platforms []types.PatchPlatform
 	for i, arch := range []string{"amd64", "arm64"} {
@@ -99,11 +111,71 @@ func TestLifecyclePolicyPrecedesAllPlatformWorkers(t *testing.T) {
 	require.Zero(t, workers.Load())
 	require.EqualValues(t, 2, calls.Load())
 	require.NoDirExists(t, opts.OCIDir)
+	results := readLifecycleResults(t, opts.Lifecycle)
+	require.Len(t, results, 2)
+	require.Equal(t, lifecycle.Supported, results[0].OSStatus())
+	require.Equal(t, lifecycle.EOL, results[1].OSStatus())
+	require.Equal(t, lifecycle.NotInspected, results[1].Inspection)
+	require.Len(t, results[1].Findings, 2)
 }
 
-func TestLifecycleBudget(t *testing.T) {
+func TestLifecycleEmptyReportWithoutBuildKit(t *testing.T) {
+	offlineLifecycleClient(t)
+	source := openSolveTestSource(t)
+	for _, test := range []struct {
+		name           string
+		exit, disabled bool
+	}{{"warn", false, false}, {"block", true, false}, {"disabled", false, true}} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); fmt.Fprint(w, `{"result":{"isEol":true}}`) }))
+			defer server.Close()
+			names := []string{"endoflife"}
+			if test.disabled {
+				names = []string{"none"}
+			}
+			providers, err := lifecycle.NewRun(names, server.URL, test.exit)
+			require.NoError(t, err)
+			opts := &types.Options{
+				OCISource: source, PatchedTag: "example.org/a:b", PkgTypes: "os", Report: "already parsed",
+				Timeout: time.Minute, Lifecycle: providers, ExitOnEOL: test.exit,
+			}
+			platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+			id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+			require.NoError(t, err)
+			updates := &unversioned.UpdateManifest{ImageID: id.String(), Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "rhel", Version: "7.1"},
+			}}
+			_, err = patchSingleArchImageWithUpdates(t.Context(), opts, platform, false, nil, updates)
+			if test.exit {
+				require.ErrorContains(t, err, "EOL operating system: rhel 7.1")
+			} else {
+				require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+			}
+			results := readLifecycleResults(t, opts.Lifecycle)
+			require.Len(t, results, 1)
+			if test.disabled {
+				require.Equal(t, lifecycle.Disabled, results[0].Inspection)
+				require.Zero(t, calls.Load())
+			} else {
+				require.Equal(t, lifecycle.NotInspected, results[0].Inspection)
+				require.EqualValues(t, 1, calls.Load())
+			}
+		})
+	}
+}
+
+func TestLifecycleBudgetAndPreservation(t *testing.T) {
 	require.Equal(t, 30*time.Second, lifecycleTimeout(time.Hour))
 	require.Equal(t, time.Second, lifecycleTimeout(10*time.Second))
+	providers, err := lifecycle.NewRun([]string{"none"}, "", false)
+	require.NoError(t, err)
+	opts := &types.Options{Lifecycle: providers}
+	platforms := []types.PatchPlatform{{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}, ShouldPreserve: true}, {Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}}
+	require.NoError(t, preflightPlatformLifecycle(t.Context(), opts, platforms, nil))
+	results := readLifecycleResults(t, opts.Lifecycle)
+	require.Len(t, results, 1)
+	require.Equal(t, "linux/amd64", results[0].Platform)
 }
 
 func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
@@ -310,7 +382,7 @@ func TestLifecycleEmptyReportUsesOneBoundedConnection(t *testing.T) {
 }
 
 func TestLifecycleAdvisoryPreservesChiselDeadline(t *testing.T) {
-	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	run, err := lifecycle.NewRun(nil, "https://mirror.invalid/products", false)
 	require.NoError(t, err)
 	opts := &types.Options{OCISource: openSolveTestSource(t), PatchedTag: "example.org/a:b", Report: "parsed", PkgTypes: "os", Lifecycle: run, Timeout: 10 * time.Second}
 	ctx, cancel := context.WithTimeout(t.Context(), opts.Timeout)
@@ -552,7 +624,7 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 
 	// An advisory lookup must not borrow time from a required connection.
 	opts.ExitOnEOL = false
-	opts.Lifecycle, err = lifecycle.NewRun(opts.EOLAPIBaseURL)
+	opts.Lifecycle, err = lifecycle.NewRun(nil, opts.EOLAPIBaseURL, false)
 	require.NoError(t, err)
 	_, err = patchSingleArchImageWithUpdates(parent, opts, platform, false, nil, updates)
 	require.ErrorIs(t, err, failure)
@@ -1029,7 +1101,7 @@ func TestLifecycleTrivyRepositoryPolicy(t *testing.T) {
 		]}`)
 	}))
 	defer server.Close()
-	run, err := lifecycle.NewRun(server.URL)
+	run, err := lifecycle.NewRun(nil, server.URL, true)
 	require.NoError(t, err)
 	r := lifecycle.NewResult("sample", "linux/amd64")
 	for _, tc := range []struct {
@@ -1080,7 +1152,7 @@ func TestInventoryOptInWithUnavailableBuilder(t *testing.T) {
 	for _, inventory := range []bool{false, true} {
 		opts := &types.Options{OCISource: source, ExitOnEOL: true, EOLAPIBaseURL: server.URL, Timeout: time.Minute}
 		if inventory {
-			opts.Lifecycle, err = lifecycle.NewRun(server.URL)
+			opts.Lifecycle, err = lifecycle.NewRun(nil, server.URL, true)
 			require.NoError(t, err)
 		}
 		target := &lifecycleTarget{platform: platform, updates: &unversioned.UpdateManifest{ImageID: id.String(), Metadata: unversioned.Metadata{

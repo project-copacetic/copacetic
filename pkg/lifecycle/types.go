@@ -1,6 +1,8 @@
 // Package lifecycle assesses support policies independently of patch eligibility.
 package lifecycle
 
+import "context"
+
 type (
 	Kind       string
 	Status     string
@@ -80,4 +82,8 @@ type LookupResult struct {
 	APIVersion string           `json:"apiVersion"`
 	Findings   []Finding        `json:"findings"`
 	Errors     []ComponentError `json:"errors"`
+}
+
+type LifecycleProvider interface {
+	Lookup(context.Context, Batch) (LookupResult, error)
 }

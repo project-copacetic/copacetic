@@ -14,11 +14,21 @@ copa patch -i myapp:1 -r trivy.json --exit-on-eol --eol-api-url https://mirror.e
 # Include inventory and save the assessment separately from VEX.
 copa patch -i myapp:1 -r trivy.json -t patched \
   --lifecycle-output lifecycle.json -o fixes.json --format openvex
+
+# Choose a scanner and a lifecycle plugin independently.
+copa patch -i myapp:1 -r report.json --scanner grype --lifecycle-providers contoso
+
+# Opt in to package deprecation checks in addition to lifecycle dates.
+copa patch -i myapp:1 -r trivy.json --lifecycle-providers endoflife,depsdev
 ```
 
-## Network access
+## Choosing providers
 
-Copa sends known product and release cycles, not package names, image names or local paths. The products base defaults to `https://endoflife.date/api/v1/products`. `--eol-api-url` changes only this provider. A mirror should support `PRODUCT/releases/CYCLE` under the base. Copa tries legacy OS routes first on mirrors and only tries a canonical alias on HTTP 404. Redirects must preserve the origin and exact request path. Copa matches package URLs (PURLs) locally against `full` under that same base. If the mirror lacks `full`, package coverage is unknown; OS checks still work. There is no fallback to the public service.
+Repeat `--lifecycle-providers` or separate names with commas. An explicit list opts into inventory and replaces the default provider; duplicate names run once. `none` must appear alone. It disables discovery and lifecycle traffic, including the usual reportless OS lookup. `--exit-on-eol` requires `endoflife` or a custom provider. Missing evidence, an unavailable provider or an inconclusive OS check produces a warning, not a policy failure. If one provider confirms OS EOL and another disagrees, Copa blocks that image when the flag is set, before patching, loading or exporting any selected platform.
+
+- **`endoflife` (default)** sends known product and release cycles, not package names, image names or local paths. The products base defaults to `https://endoflife.date/api/v1/products`. `--eol-api-url` changes only this provider. A mirror should support `PRODUCT/releases/CYCLE` under the base. Copa tries legacy OS routes first on mirrors and only tries a canonical alias on HTTP 404. Redirects must preserve the origin and exact request path. Copa matches package URLs (PURLs) locally against `full` under that same base. If the mirror lacks `full`, package coverage is unknown; OS checks still work. There is no fallback to the public service.
+- **`depsdev` (opt-in)** sends eligible package names and versions to Google's [deps.dev batch API](https://docs.deps.dev/api/v3alpha/#getversionbatch). It skips known local or private references, but cannot identify every private module or scoped package. Use an internal provider if inventory must stay local. An absence of deprecation does not establish support.
+- **Custom names** select trusted executables on your `PATH`. Copa rejects a missing executable before starting an image job. It never runs a lifecycle plugin merely because it is installed. See the contract below.
 
 ## Coverage and limitations
 
@@ -34,6 +44,34 @@ Platform checks run concurrently. After any required pull, each check has up to 
 
 `--lifecycle-output PATH` writes one `v1alpha1` JSON document with a `results` array, sorted by image and platform, even on a no-update or OS policy exit. Keep it separate from `-o` (VEX), the scan report or report directory, the bulk configuration, `--working-folder` and both OCI layouts. The file contains local paths and may disclose private inventory.
 
-Each entry describes `state: input` and includes `image`, `platform`, an optional `digest`, `components`, `findings`, `gaps` and `errors`. Join findings and provider errors to components using `id` **within that entry**. `inspection` is `not-inspected` for scanner-only inventory. Provider errors include a source, ID and reason; they are separate from discovery gaps.
+Each entry describes `state: input` and includes `image`, `platform`, an optional `digest`, `components`, `findings`, `gaps` and `errors`. Join findings and provider errors to components using `id` **within that entry**. `inspection` is `not-inspected` for scanner-only inventory or `disabled` when providers are turned off. Provider errors include a source, ID and reason; they are separate from discovery gaps.
 
 `eol` means the source confirms support ended for that scope. `supported` requires an explicit policy. `deprecated` is a publisher notice, not necessarily an end date. `unknown` means the provider cannot establish status. For OS packages and distribution-owned runtimes and libraries, upstream EOL is informational: a distribution may backport fixes. A separate bundled copy can still warrant a warning. The summary counts an installation once per status and platform, even when several providers agree.
+
+## Lifecycle plugin contract
+
+For `--lifecycle-providers contoso`, install an executable named `copa-lifecycle-contoso`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`; `endoflife`, `depsdev` and `none` are reserved. Plugins manage their own credentials and configuration. Copa invokes the executable once per uncached batch, with OS checks first. Read one JSON object on stdin, write only JSON to stdout and send diagnostics to stderr. Requests contain one OCI platform, an optional distribution and components without local paths:
+
+```json
+{
+  "apiVersion": "v1alpha1",
+  "platform": "linux/amd64",
+  "distribution": {"id": "ubuntu", "version": "22.04"},
+  "components": [
+    {"id": "c2", "type": "os-package", "ecosystem": "deb", "name": "python3", "version": "3.10.6-1", "owner": "distribution"},
+    {"id": "c3", "type": "library", "ecosystem": "pypi", "name": "django", "version": "4.2.1", "purl": "pkg:pypi/django@4.2.1"}
+  ]
+}
+```
+
+OS batches use `os` (distribution ID and release). Native packages use `os-package` (`deb`, `rpm` or `apk`, with the installed distribution version). Treat IDs as opaque. Return `upstream`, `distribution` or `vendor` scope, an optional `YYYY-MM-DD` date, and a reason. Use `unknown` for inferred abandonment. Exit zero for a partial response:
+
+```json
+{
+  "apiVersion": "v1alpha1",
+  "findings": [{"id": "c2", "status": "supported", "scope": "distribution", "reason": "Covered by the distribution policy."}],
+  "errors": [{"id": "c3", "reason": "Catalog unavailable."}]
+}
+```
+
+Copa assigns the provider name as the source. Missing answers and component errors mean unknown for that provider. Invalid or contradictory findings do not invalidate unrelated IDs or scopes. A nonzero exit, timeout, malformed JSON or incompatible API version fails that batch only.

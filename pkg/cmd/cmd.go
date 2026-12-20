@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -57,6 +56,7 @@ type patchArgs struct {
 	exitOnEOL           bool
 	lifecycle           bool
 	lifecycleOutput     string
+	lifecycleProviders  []string
 	configFile          string
 	chiselRelease       string
 	chartRegistry       string
@@ -174,8 +174,12 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
-			if ua.lifecycle || ua.lifecycleOutput != "" {
-				run, err := lifecycle.NewRun(cmp.Or(ua.eolAPIBaseURL, utils.GetEOLAPIBaseURL()))
+			if ua.lifecycle || ua.lifecycleOutput != "" || len(ua.lifecycleProviders) > 0 {
+				base := ua.eolAPIBaseURL
+				if base == "" && utils.GetEOLAPIBaseURL() != lifecycle.DefaultEOLAPIBaseURL {
+					base = utils.GetEOLAPIBaseURL()
+				}
+				run, err := lifecycle.NewRun(ua.lifecycleProviders, base, ua.exitOnEOL)
 				if err != nil {
 					return err
 				}
@@ -260,6 +264,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			"If platform flag is used, only specified platforms are patched and the rest are preserved. If not specified, all platforms present in the image are patched.")
 	flags.StringVarP(&ua.loader, "loader", "l", "", "Loader to use for loading images. Options: 'docker', 'podman', or empty for auto-detection based on buildkit address")
 	flags.StringVar(&ua.eolAPIBaseURL, "eol-api-url", "", "EOL API base URL, defaults to 'https://endoflife.date/api/v1/products'")
+	flags.StringArrayVar(&ua.lifecycleProviders, "lifecycle-providers", nil, "Opt into lifecycle checks with endoflife, depsdev or plugin names (repeat or comma-separate); none disables checks")
 	flags.BoolVar(&ua.lifecycle, "lifecycle", false, "Check input package support in addition to the OS (opt-in)")
 	flags.StringVar(&ua.lifecycleOutput, "lifecycle-output", "", "Enable lifecycle checks and write input inventory as JSON separately from VEX")
 	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Stop before patching if any selected platform has a confirmed EOL operating system, including with a report")

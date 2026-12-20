@@ -137,7 +137,14 @@ func (p *endOfLifeProvider) Lookup(ctx context.Context, batch Batch) (LookupResu
 			result.Errors = append(result.Errors, ComponentError{ID: c.ID, Source: endOfLifeName, Reason: err.Error()})
 			continue
 		}
-		f := Finding{ID: c.ID, Source: endOfLifeName, Scope: Upstream, Status: Unknown, EOLDate: release.EOLFrom}
+		f := Finding{ID: c.ID, Source: endOfLifeName, Scope: Upstream, Status: Unknown}
+		// The optional date (sometimes the string "null" on mirrors) must
+		// not invalidate an explicit decision for the requested release.
+		if release.EOLFrom != "" {
+			if _, err := time.Parse(time.DateOnly, release.EOLFrom); err == nil {
+				f.EOLDate = release.EOLFrom
+			}
+		}
 		if c.Type == OS {
 			f.Scope = DistributionScope
 		}
