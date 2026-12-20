@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -50,8 +48,6 @@ func (t *lifecycleTarget) reportInventory() []lifecycle.Component {
 	return found
 }
 
-var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
-
 // Trivy moves the epoch into a qualifier. Keep a single version for PURL and package comparisons.
 func restoreEpoch(p *packageurl.PackageURL, value string) bool {
 	if value == "" || (p.Type != packageurl.TypeDebian && p.Type != packageurl.TypeRPM) {
@@ -80,7 +76,6 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 		return lifecycle.Component{}, false
 	}
 	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, Evidence: "Trivy package inventory"}
-	c.SetPackageURL(&p)
 	if entry.Path != "" {
 		c.Paths = []string{path.Join("/", entry.Path)}
 	}
@@ -92,8 +87,9 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 			c.Name = entry.Name
 		}
 	case packageurl.TypePyPi:
-		c.Name = pythonNameSeparators.ReplaceAllString(strings.ToLower(c.Name), "-")
-		entry.Name = pythonNameSeparators.ReplaceAllString(entry.Name, "-")
+		p.Name = lifecycle.NormalizePyPIName(p.Name)
+		c.Name = p.Name
+		entry.Name = lifecycle.NormalizePyPIName(entry.Name)
 	default:
 		if p.Namespace != "" {
 			c.Name = p.Namespace + "/" + p.Name
@@ -102,9 +98,16 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 			c.Name = strings.ToLower(c.Name)
 		}
 	}
-	names := []string{"", p.Name, c.Name}
-	if p.Type == packageurl.TypeMaven {
-		names = append(names, p.Namespace+":"+p.Name)
+	c.SetPackageURL(&p)
+	if entry.Name == "" {
+		return c, true // Some scanner records supply only a PURL.
 	}
-	return c, slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, entry.Name) })
+	switch p.Type {
+	case packageurl.TypeMaven:
+		return c, entry.Name == p.Name || entry.Name == c.Name || (p.Namespace != "" && entry.Name == p.Namespace+":"+p.Name)
+	case packageurl.TypeRPM, packageurl.TypePyPi:
+		return c, entry.Name == p.Name
+	default:
+		return c, strings.EqualFold(entry.Name, p.Name) || strings.EqualFold(entry.Name, c.Name)
+	}
 }

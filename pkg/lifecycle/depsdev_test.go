@@ -28,7 +28,7 @@ func TestDepsDevBatch(t *testing.T) {
 	}
 	const requests = `"requests":[
 		{"versionKey":{"system":"NPM","name":"@demo/lib","version":"1.0.0"}},
-		{"versionKey":{"system":"PYPI","name":"Django","version":"4.2.1"}},
+		{"versionKey":{"system":"PYPI","name":"zope-interface","version":"4.2.1"}},
 		{"versionKey":{"system":"GO","name":"github.com/Group/Lib","version":"v1.0.0"}},
 		{"versionKey":{"system":"NUGET","name":"Package.Lib","version":"2.0.1"}},
 		{"versionKey":{"system":"MAVEN","name":"org.demo:lib","version":"1.0.0.Final"}},
@@ -46,7 +46,7 @@ func TestDepsDevBatch(t *testing.T) {
 		if calls == 1 {
 			require.JSONEq(t, `{`+requests+`}`, string(body))
 			return providerReply(200, `{"responses":[
-				{"request":{"versionKey":{"system":"PYPI","name":"Django","version":"4.2.1"}},
+				{"request":{"versionKey":{"system":"PYPI","name":"zope-interface","version":"4.2.1"}},
 				 "version":{"isDeprecated":false,"deprecatedReason":"ignored","projectStatus":{"status":"DEPRECATED","reason":"not version-specific"}}},
 				{"request":{"versionKey":{"system":"NPM","name":"@demo/lib","version":"1.0.0"}},"version":{"isDeprecated":true,"deprecatedReason":"use v2"}},
 				{"request":{"versionKey":{"system":"RUBYGEMS","name":"rack","version":"3.0.0"}}}
@@ -63,7 +63,7 @@ func TestDepsDevBatch(t *testing.T) {
 	})
 	out, err := p.Lookup(t.Context(), Batch{Platform: "secret", Components: []Component{
 		{ID: "npm", Type: Library, Ecosystem: "npm", Name: "@demo/lib", Version: "1.0.0", PURL: "pkg:npm/%40demo/lib@1.0.0", Paths: []string{"/secret"}, Evidence: "secret"},
-		{ID: "py", Type: Library, Ecosystem: "pypi", Name: "Django", Version: "4.2.1", PURL: "pkg:pypi/django@4.2.1"},
+		{ID: "py", Type: Library, Ecosystem: "pypi", Name: "zope-interface", Version: "4.2.1", PURL: "pkg:pypi/Zope._-Interface@4.2.1"},
 		{ID: "go", Type: Library, Ecosystem: "golang", Name: "github.com/Group/Lib", Version: "v1.0.0", PURL: "pkg:golang/github.com/Group/Lib@v1.0.0"},
 		{ID: "nuget", Type: Library, Ecosystem: "nuget", Name: "Package.Lib", Version: "2.0.1"},
 		{ID: "java", Type: Library, Ecosystem: "maven", Name: "org.demo/lib", Version: "1.0.0.Final", PURL: "pkg:maven/org.demo/lib@1.0.0.Final"},

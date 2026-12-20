@@ -9,9 +9,14 @@ import (
 )
 
 var (
-	depsAliases        = map[string]string{"go": packageurl.TypeGolang, "rubygems": packageurl.TypeGem}
-	depsPyPISeparators = regexp.MustCompile(`[-_.]+`)
+	depsAliases    = map[string]string{"go": packageurl.TypeGolang, "rubygems": packageurl.TypeGem}
+	pypiSeparators = regexp.MustCompile(`[-_.]+`)
 )
+
+// NormalizePyPIName applies PEP 503 project name normalization.
+func NormalizePyPIName(name string) string {
+	return pypiSeparators.ReplaceAllString(strings.ToLower(name), "-")
+}
 
 func (c *Component) depsEcosystem() string {
 	e := strings.ToLower(c.Ecosystem)
@@ -20,9 +25,9 @@ func (c *Component) depsEcosystem() string {
 
 // PrivacyKey identifies the project, not a particular installation or release.
 func (c *Component) PrivacyKey() string {
-	e, name := c.depsEcosystem(), strings.ToLower(c.Name)
+	e := c.depsEcosystem()
 	if e == packageurl.TypePyPi {
-		name = depsPyPISeparators.ReplaceAllString(name, "-")
+		return e + ":" + NormalizePyPIName(c.Name)
 	}
-	return e + ":" + name
+	return e + ":" + strings.ToLower(c.Name)
 }

@@ -312,6 +312,25 @@ func TestEndOfLifeMissingCatalog(t *testing.T) {
 	require.Equal(t, []string{mirrorProducts + "/full"}, urls)
 }
 
+func TestEndOfLifePyPIProjectNames(t *testing.T) {
+	const catalog = `{"result":[
+		{"name":"zope","identifiers":[{"type":"purl","id":"pkg:pypi/zope-interface"}],"releases":[{"name":"5","isEol":true}]},
+		{"name":"other","identifiers":[{"type":"purl","id":"pkg:pypi/Other._-Lib"}],"releases":[{"name":"5","isEol":false}]}
+	]}`
+	provider := eolFixture(t, mirrorProducts, func(*http.Request) *http.Response { return providerReply(200, catalog) })
+	out, err := provider.Lookup(t.Context(), Batch{Components: []Component{
+		{ID: "dotted", Type: Library, PURL: "pkg:pypi/zope.interface@5.0", Version: "5.0"},
+		{ID: "hyphenated", Type: Library, PURL: "pkg:pypi/other-lib@5.0", Version: "5.0"},
+		{ID: "different", Type: Library, PURL: "pkg:pypi/zopeinterface@5.0", Version: "5.0"},
+	}})
+	require.NoError(t, err)
+	require.Empty(t, out.Errors)
+	require.Len(t, out.Findings, 3)
+	require.Equal(t, EOL, out.Findings[0].Status)
+	require.Equal(t, Supported, out.Findings[1].Status)
+	require.Equal(t, Unknown, out.Findings[2].Status)
+}
+
 func TestEndOfLifeCatalogIdentity(t *testing.T) {
 	const catalog = `{"result":[
   {"name":"custom","identifiers":[{"type":"purl","id":"pkg:rpm/fedora/tool?repository_url=mirror&tag_id=abc"}],

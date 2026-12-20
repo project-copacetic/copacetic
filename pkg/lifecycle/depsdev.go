@@ -216,7 +216,7 @@ func depsMatchesPURL(c *Component, ecosystem string) bool {
 	full := strings.TrimPrefix(pkg.Namespace+"/"+pkg.Name, "/")
 	switch ecosystem {
 	case packageurl.TypePyPi:
-		return strings.EqualFold(full, strings.ReplaceAll(c.Name, "_", "-"))
+		return NormalizePyPIName(full) == NormalizePyPIName(c.Name)
 	case packageurl.TypeGolang, packageurl.TypeNuget:
 		return strings.EqualFold(full, c.Name)
 	}

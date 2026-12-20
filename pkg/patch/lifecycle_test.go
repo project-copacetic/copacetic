@@ -1057,6 +1057,42 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 	}
 }
 
+func TestLifecycleTrivyPackageNames(t *testing.T) {
+	for _, tc := range []struct{ purl, name, want string }{
+		{"pkg:maven/org.demo/Lib@1.2", "org.demo:lib", ""},
+		{"pkg:maven/org.demo/Lib@1.2", "Org.demo/Lib", ""},
+		{"pkg:maven/org.demo/Lib@1.2", "lib", ""},
+		{"pkg:maven/org.demo/Lib@1.2", "org.demo:Lib", "org.demo/Lib"},
+		{"pkg:maven/org.demo/Lib@1.2", "org.demo/Lib", "org.demo/Lib"},
+		{"pkg:rpm/fedora/Lib@1.2", "lib", ""},
+		{"pkg:rpm/fedora/Lib@1.2", "Lib", "Lib"},
+		{"pkg:nuget/Example.Lib@1.2", "example.lib", "Example.Lib"},
+		{"pkg:pypi/zope.interface@5.0", "Zope-__Interface", "zope-interface"},
+	} {
+		t.Run(tc.purl+"/"+tc.name, func(t *testing.T) {
+			target := &lifecycleTarget{
+				verifiedReport: true,
+				result:         lifecycle.NewResult("sample", "linux/amd64"),
+				updates: &unversioned.UpdateManifest{Packages: []unversioned.ReportPackage{
+					{PURL: parsedPURL(t, tc.purl), Name: tc.name},
+				}},
+			}
+			got := target.reportInventory()
+			if tc.want == "" {
+				require.Empty(t, got)
+				require.Len(t, target.result.Gaps, 1)
+				return
+			}
+			require.Empty(t, target.result.Gaps)
+			require.Len(t, got, 1)
+			require.Equal(t, tc.want, got[0].Name)
+			if got[0].Ecosystem == packageurl.TypePyPi {
+				require.Equal(t, "pkg:pypi/zope-interface@5.0", got[0].PURL)
+			}
+		})
+	}
+}
+
 func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
 	for _, tt := range []struct {
 		purl, version string
