@@ -592,10 +592,10 @@ func primeLocalSource(ctx context.Context, bk buildkitBuildClient, image string,
 		}
 		return gwclient.NewResult(), nil
 	}, nil)
-	if err != nil {
+	if err != nil && !errors.Is(err, errOriginIntegrity) {
 		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
-	return nil
+	return err
 }
 
 func primeLocalSourceWithClient(ctx context.Context, c gwclient.Client, image string, root, child digest.Digest, platform *ispec.Platform) error {
@@ -605,8 +605,11 @@ func primeLocalSourceWithClient(ctx context.Context, c gwclient.Client, image st
 	if err != nil {
 		return err
 	}
+	if err := resolved.Validate(); err != nil {
+		return fmt.Errorf("invalid local source digest: %w", err)
+	}
 	if resolved != root && resolved != child {
-		return fmt.Errorf("local source changed after capture")
+		return fmt.Errorf("%w: local source changed after capture", errOriginIntegrity)
 	}
 	return nil
 }

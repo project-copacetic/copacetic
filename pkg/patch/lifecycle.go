@@ -393,8 +393,14 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.Options) {
 	p := &t.platform.Platform
 	cfg, err := suppliedConfig(ctx, c, t, opts)
+	if errors.Is(err, errOriginIntegrity) {
+		// A moved local tag invalidates the selection, even for a clean report.
+		t.policy = fmt.Errorf("%s: %w", buildkit.FormatPlatform(*p), err)
+		t.checked = true
+		return
+	}
 	if err != nil {
-		log.Warnf("Could not read image OS for %s: %v", buildkit.FormatPlatform(t.platform.Platform), err)
+		log.Warnf("Could not read image OS for %s: %v", buildkit.FormatPlatform(*p), err)
 		return
 	}
 	if opts.OCISource == nil {

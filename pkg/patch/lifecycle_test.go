@@ -406,7 +406,7 @@ func TestLifecyclePrimesLocalChildBeforeOSRead(t *testing.T) {
 	root, child := digest.FromString("local index"), digest.FromString("unnamed child")
 	pinned := "example.invalid/local@" + child.String()
 	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
-	opts := &types.Options{Image: image, Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: "https://mirror.invalid/products"}
+	opts := &types.Options{Image: image, Timeout: time.Minute, ExitOnEOL: true, IgnoreError: true, EOLAPIBaseURL: "https://mirror.invalid/products"}
 	var requests lifecycleTestMirror
 	original := http.DefaultTransport
 	http.DefaultTransport = &requests
@@ -414,27 +414,38 @@ func TestLifecyclePrimesLocalChildBeforeOSRead(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		resolved digest.Digest
-		valid    bool
+		readErr  error
+		updates  *unversioned.UpdateManifest
+		want     error
 	}{
-		{"index", root, true}, {"child", child, true}, {"moved tag", digest.FromString("moved"), false},
+		{"index", root, nil, nil, types.ErrLifecyclePolicy},
+		{"child", child, nil, nil, types.ErrLifecyclePolicy},
+		{"moved tag", digest.FromString("moved"), nil, nil, errOriginIntegrity},
+		{"moved tag with empty report", digest.FromString("moved"), nil, &unversioned.UpdateManifest{}, errOriginIntegrity},
+		{"daemon unavailable", "", errors.New("daemon unavailable"), &unversioned.UpdateManifest{}, nil},
+		{"digest unavailable", "", nil, &unversioned.UpdateManifest{}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gateway := new(mocks.MockGWClient)
-			prime := gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, tc.resolved, cfg, nil).Once()
-			target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, image: pinned, localRoot: root, child: child}
-			if !tc.valid {
-				_, err := suppliedConfig(t.Context(), gateway, target, opts)
-				require.ErrorContains(t, err, "changed after capture")
-				gateway.AssertExpectations(t)
-				return
+			prime := gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, tc.resolved, cfg, tc.readErr).Once()
+			target := &lifecycleTarget{
+				platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+				image:    pinned, localRoot: root, child: child, updates: tc.updates,
 			}
-			gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return(pinned, child, cfg, nil).NotBefore(prime)
 			ref := new(mocks.MockReference)
-			gateway.On("Solve", mock.Anything, mock.Anything).Return(&gw.Result{Ref: ref}, nil)
-			data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
-			ref.On("StatFile", mock.Anything, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
-			ref.On("ReadFile", mock.Anything, mock.Anything).Return(data, nil)
-			require.ErrorIs(t, lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target}), types.ErrLifecyclePolicy)
+			if tc.want == types.ErrLifecyclePolicy {
+				gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return(pinned, child, cfg, nil).NotBefore(prime)
+				gateway.On("Solve", mock.Anything, mock.Anything).Return(&gw.Result{Ref: ref}, nil)
+				data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
+				ref.On("StatFile", mock.Anything, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
+				ref.On("ReadFile", mock.Anything, mock.Anything).Return(data, nil)
+			}
+			err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == errOriginIntegrity {
+				require.ErrorContains(t, err, "local source changed after capture")
+				require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+			}
 			gateway.AssertExpectations(t)
 			ref.AssertExpectations(t)
 		})
