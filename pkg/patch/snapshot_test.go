@@ -88,10 +88,14 @@ func TestPatchMultiPlatformStopsWhenSnapshotUnavailable(t *testing.T) {
 		builds++
 		return nil, errors.New("platform work must not begin without the snapshot")
 	}
-	err := patchMultiPlatformImage(t.Context(), &types.Options{Image: "example.com/app:source", PkgTypes: "os", IgnoreError: true, Progress: "quiet"},
+	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	require.NoError(t, err)
+	opts := &types.Options{Image: "example.com/app:source", PkgTypes: "os", IgnoreError: true, Progress: "quiet", Lifecycle: run}
+	err = patchMultiPlatformImage(t.Context(), opts,
 		[]types.PatchPlatform{{Platform: specs.Platform{OS: "linux", Architecture: originAMD64}}})
 	require.ErrorIs(t, err, failure)
 	require.Zero(t, builds)
+	requireUnverifiedSourceGap(t, opts)
 }
 
 func TestNoUpdatesRetainsCapturedSource(t *testing.T) {
@@ -179,10 +183,14 @@ func TestPatchMultiPlatformPinsAllSelectionsBeforeWork(t *testing.T) {
 		builds++
 		return nil, errors.New("work started before every selection was pinned")
 	}
-	err := patchMultiPlatformImage(t.Context(), &types.Options{Image: "example.com/app:source", PkgTypes: "os", IgnoreError: true, Progress: "quiet"},
+	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	require.NoError(t, err)
+	opts := &types.Options{Image: "example.com/app:source", PkgTypes: "os", IgnoreError: true, Progress: "quiet", Lifecycle: run}
+	err = patchMultiPlatformImage(t.Context(), opts,
 		[]types.PatchPlatform{{Platform: amd64}, {Platform: specs.Platform{OS: "linux", Architecture: "arm64"}}})
 	require.ErrorContains(t, err, "capture source platform linux/arm64")
 	require.Zero(t, builds)
+	requireUnverifiedSourceGap(t, opts)
 }
 
 func TestUnsupportedRegistryPlatformsStopBeforeBuildKit(t *testing.T) {
