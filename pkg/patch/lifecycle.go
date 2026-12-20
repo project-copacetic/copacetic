@@ -38,6 +38,7 @@ type lifecycleTarget struct {
 	localRoot, child digest.Digest
 	registryChild    *ispec.Descriptor
 	updates          *unversioned.UpdateManifest
+	unavailable      error
 	policy           error
 	checked          bool
 	verifiedReport   bool
@@ -226,7 +227,7 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		defer cancel()
 		targets.each(func(t *lifecycleTarget) {
 			if !t.checked {
-				t.reportOnly(fallback, opts)
+				t.reportOnly(fallback, opts, solve.SourcePolicy)
 			}
 		})
 	}
@@ -240,6 +241,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 }
 
 func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options, solve *client.SolveOpt) error {
+	if len(ts) == 1 && ts[0].unavailable != nil {
+		return ts[0].unavailable
+	}
 	// Empty reports share a short budget. If any child actually needs its
 	// layers, allow cold startup until the patch deadline, reserving only
 	// the last half-check for verified reports if BuildKit is unavailable.
@@ -324,13 +328,18 @@ func (t *lifecycleTarget) pinPolicyInput(ctx context.Context, bk buildkitBuildCl
 		}
 		t.verifiedReport = t.matchesReport(data)
 	}
-	pinned := ref.Name() + "@" + id.String()
-	solve.SourcePolicy, err = authorizePinnedInput(ctx, solve.SourcePolicy, t.image, pinned)
+	solve.SourcePolicy, err = t.authorizeChild(ctx, solve.SourcePolicy, ref.Name()+"@"+id.String())
+	return err
+}
+
+// Apply the same source policy whether BuildKit or the registry selected the child.
+func (t *lifecycleTarget) authorizeChild(ctx context.Context, policy *policytypes.Policy, pinned string) (*policytypes.Policy, error) {
+	policy, err := authorizePinnedInput(ctx, policy, t.image, pinned)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
+		return nil, fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
 	t.image = pinned
-	return t.validateSource(ctx, solve.SourcePolicy, t.image)
+	return policy, t.validateSource(ctx, policy, pinned)
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
@@ -352,7 +361,7 @@ func (t *lifecycleTarget) reserveReportTime(ctx context.Context, opts *types.Opt
 	return context.WithDeadline(ctx, deadline.Add(-min(time.Until(deadline), lifecycleTimeout(opts.Timeout))/2))
 }
 
-func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
+func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options, policy *policytypes.Policy) {
 	if !t.verifiedReport && t.canVerifyReport() {
 		switch {
 		case opts.OCISource != nil:
@@ -362,7 +371,11 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 		case t.registryChild != nil:
 			t.verifyRegistryChild(ctx, t.image, t.registryChild)
 		case t.localRoot == "":
-			t.verifyRegistryReport(ctx, opts.Image)
+			t.verifyRegistryReport(ctx, opts.Image, policy)
+			if t.policy != nil {
+				t.checked = true
+				return
+			}
 		}
 	}
 	t.assessOS(ctx, opts, common.OSRelease{})
@@ -370,7 +383,7 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 
 // A builder outage need not hide an EOL decision for a registry
 // report. Never substitute a remote image for a daemon-local input.
-func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string) {
+func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string, policy *policytypes.Policy) {
 	var source *buildkit.ImageSource
 	var err error
 	if index, top, complete, found, inspectErr := localSourceIndex(ctx, image); found {
@@ -402,6 +415,10 @@ func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string
 	}
 	desc, err := sourcePlatformDescriptor(source, &t.platform.Platform)
 	if err != nil {
+		return
+	}
+	if _, err := t.authorizeChild(ctx, policy, child); err != nil {
+		t.policy = err
 		return
 	}
 	t.verifyRegistryChild(ctx, child, desc)
@@ -520,7 +537,7 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 	}
 	if t.config == nil {
 		if !t.checked {
-			t.reportOnly(ctx, opts)
+			t.reportOnly(ctx, opts, policy)
 		}
 		return
 	}

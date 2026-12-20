@@ -243,10 +243,8 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		if !multiPlatform && opts.ExitOnEOL && target.canVerifyReport() {
 			target.image = ref
-			fallback, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
-			defer cancel()
-			target.reportOnly(fallback, opts)
-			return nil, errors.Join(err, target.policy)
+			target.unavailable = err
+			return nil, errors.Join(err, lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target}))
 		}
 		return nil, err
 	}
