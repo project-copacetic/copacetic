@@ -40,7 +40,9 @@ Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosyst
 
 If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive. A selected plugin can assess a verified distribution ID such as `wolfi` even when the built-in provider has no matching product. Copa does not send unmapped IDs to endoflife.date or its mirror. This does not add patch support for new distributions.
 
-If registry discovery fails during bulk reuse, the report records `platform: unknown` and a coverage gap instead of assigning the scanner’s observations to an unverified image.
+If BuildKit fails and the report cannot be verified, lifecycle output records a coverage gap without using the report’s packages or OS. The patch error is preserved.
+
+If registry discovery fails during bulk reuse or a child’s platform is incomplete, Copa records `platform: unknown` and a coverage gap, retaining the child digest when known.
 
 Platform checks run concurrently. After any required pull, each check has up to 10% of the patch timeout, capped at 30 seconds, including retries. For an empty report, Copa keeps the filesystem check within that budget and reserves time to check verified OS metadata when `--exit-on-eol` is set. A failed lifecycle check does not suppress a patch error or turn an otherwise successful empty report into a failure.
 

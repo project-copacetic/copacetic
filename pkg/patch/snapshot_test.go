@@ -452,6 +452,51 @@ func TestLifecycleReuseSHA512Config(t *testing.T) {
 	require.ErrorIs(t, CheckReusedImageOS(t.Context(), opts, report), types.ErrLifecyclePolicy)
 }
 
+func TestLifecycleReuseIncompletePlatformRecordsDigest(t *testing.T) {
+	reg := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer reg.Close()
+	ref, err := name.NewTag(reg.Listener.Addr().String()+"/fixture/incomplete:patched", name.Insecure)
+	require.NoError(t, err)
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+		t.Fatal("must not guess a platform from the report or host")
+		return nil, errors.New("unexpected builder")
+	}
+	var children []mutate.IndexAddendum
+	var digests []string
+	for _, p := range []*v1.Platform{{OS: "linux"}, {Architecture: "amd64"}, nil, {OS: "unknown", Architecture: "unknown"}} {
+		cfg := &v1.ConfigFile{}
+		if p != nil {
+			cfg.OS, cfg.Architecture = p.OS, p.Architecture
+		}
+		img, err := mutate.ConfigFile(empty.Image, cfg)
+		require.NoError(t, err)
+		children = append(children, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: p}})
+		if cfg.OS != "unknown" {
+			id, err := img.Digest()
+			require.NoError(t, err)
+			digests = append(digests, id.String())
+		}
+	}
+	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
+	run, err := lifecycle.NewRun(nil, "https://mirror.invalid/products", false)
+	require.NoError(t, err)
+	opts := &types.Options{Image: ref.Name(), Lifecycle: run, Timeout: time.Minute}
+	clean := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}}}
+	require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
+	var got []string
+	for _, r := range readLifecycleResults(t, run) {
+		got = append(got, r.Digest)
+		require.Equal(t, "unknown", r.Platform)
+		require.Equal(t, lifecycle.NotInspected, r.Inspection)
+		require.NotEmpty(t, r.Gaps)
+		require.Empty(t, r.Components)
+		require.Empty(t, r.Findings)
+	}
+	require.ElementsMatch(t, digests, got)
+}
+
 func TestLifecycleReuseChecksTagPolicyBeforeRegistry(t *testing.T) {
 	var reads atomic.Int32
 	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
