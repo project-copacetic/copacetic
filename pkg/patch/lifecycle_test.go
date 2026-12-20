@@ -449,7 +449,9 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
 	id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
 	require.NoError(t, err)
+	var clientDeadline, workerDeadline time.Time
 	bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+		clientDeadline, _ = ctx.Deadline()
 		return client.New(ctx, "unix://"+t.TempDir()+"/offline.sock")
 	}
 	var requests lifecycleTestMirror
@@ -483,6 +485,22 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 2, requests.Load())
+
+	// Multi-platform workers already passed the image-wide check. Neither
+	// connection nor worker discovery needs a second fallback window.
+	parent, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+	defer cancel()
+	deadline, _ := parent.Deadline()
+	listWorkers = func(ctx context.Context, _ *client.Client) ([]*client.WorkerInfo, error) {
+		workerDeadline, _ = ctx.Deadline()
+		return nil, failure
+	}
+	_, err = patchSingleArchImageWithUpdates(parent, opts, platform, true, nil, updates)
+	require.ErrorIs(t, err, failure)
+	require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+	require.Equal(t, deadline, clientDeadline)
+	require.Equal(t, deadline, workerDeadline)
+	require.EqualValues(t, 2, requests.Load(), "the platform worker must not repeat the OS lookup")
 }
 
 // The report can supply both the requested platform and the correct image

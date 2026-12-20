@@ -228,12 +228,15 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return res, types.ErrNoUpdatesFound
 	}
 
-	connect, release := target.reserveReportTime(ctx, opts)
+	// Only a standalone patch can fall back to the report here. Platform
+	// workers already ran preflight and need the full remaining patch time.
+	connect, release := ctx, func() {}
+	if !multiPlatform {
+		connect, release = target.reserveReportTime(ctx, opts)
+	}
 	bkClient, err := bkNewClient(connect, bkOpts)
 	if err == nil {
 		defer bkClient.Close()
-		// Worker discovery is part of connecting: reserve report fallback time
-		// even if ListWorkers stalls after the client was created.
 		err = validateBuildkitPlatformSupport(connect, bkClient, targetPlatform)
 	}
 	release()
