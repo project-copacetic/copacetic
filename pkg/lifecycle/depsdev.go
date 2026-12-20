@@ -85,13 +85,15 @@ func (p *depsDevProvider) Lookup(ctx context.Context, batch Batch) (LookupResult
 		answers, err := p.getVersions(ctx, chunk)
 		for _, r := range chunk {
 			f := answers[r]
+			// Leave omitted rows for the shared validator to report as
+			// missing. Only a matching response can supply a cacheable finding.
 			for _, id := range ids[r] {
-				if err != nil && f.Status == "" {
+				if f.Status != "" {
+					f.ID = id
+					out.Findings = append(out.Findings, f)
+				} else if err != nil {
 					out.Errors = append(out.Errors, ComponentError{ID: id, Source: depsDevName, Reason: err.Error()})
-					continue
 				}
-				f.ID, f.Status = id, cmp.Or(f.Status, Unknown)
-				out.Findings = append(out.Findings, f)
 			}
 		}
 		if ctx.Err() != nil {
@@ -106,7 +108,7 @@ func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsReques
 		Requests []depsRequest `json:"requests"`
 		Token    string        `json:"pageToken,omitempty"`
 	}{Requests: requests}
-	// An unset status distinguishes unanswered requests from completed pages on failure.
+	// Only a matching response sets a status, including an explicit unknown.
 	answers := make(map[depsRequest]Finding, len(requests))
 	for _, r := range requests {
 		answers[r] = Finding{Source: depsDevName, Scope: Upstream}
@@ -123,7 +125,7 @@ func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsReques
 			NextPageToken string
 		}
 		body, _ := json.Marshal(batch) // Only string fields, no custom marshalers.
-		if err := providerJSON(ctx, &p.client, depsDevEndpoint, body, 8<<20, &reply); err != nil && !errors.Is(err, errProviderNotFound) {
+		if err := providerJSON(ctx, &p.client, depsDevEndpoint, body, 8<<20, &reply); err != nil {
 			return answers, err
 		}
 		// Match only echoed requests, never canonicalized version keys or response positions.
