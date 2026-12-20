@@ -279,7 +279,7 @@ Use `--exit-on-eol` with or without a report to stop before patching, loading, e
 copa patch -i example.org/app:1 -r trivy.json --exit-on-eol
 ```
 
-Copa checks the supplied image, not a previous base image or a Chisel release override. If the OS version is unavailable, it can use Trivy metadata only when the image configuration digest and platform match. Missing evidence or an inconclusive lookup produces a warning, not a support verdict. Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
+Copa checks the supplied image, not a previous base image or a Chisel release override. If the OS version is unavailable, Copa can use Trivy metadata only when the image configuration digest and platform match. A report can supply a missing version, but it cannot override a different distribution identified in the image. Missing evidence or an inconclusive lookup produces a warning, not a support verdict. Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
 
 `--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
 

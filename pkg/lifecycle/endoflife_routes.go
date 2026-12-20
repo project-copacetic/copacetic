@@ -52,6 +52,16 @@ var eolProducts = map[string]struct {
 	"sles":          {"", "", 0, 2},
 }
 
+// SameOSFamily compares distribution IDs by product rather than mirror
+// spelling (for example, redhat and rhel refer to the same distribution).
+func SameOSFamily(left, right string) bool {
+	product := func(name string) string {
+		name = strings.ToLower(strings.TrimSpace(name))
+		return cmp.Or(eolProducts[name].canonical, name)
+	}
+	return product(left) == product(right)
+}
+
 func releaseVersion(name, version string) string {
 	switch name {
 	case debianID:

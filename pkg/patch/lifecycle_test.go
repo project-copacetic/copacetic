@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/moby/buildkit/client"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
@@ -519,6 +520,82 @@ func TestLifecycleGatewayReportPlatform(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Zero(t, calls.Load())
+			}
+		})
+	}
+}
+
+// A slow registry must not give the builder a fresh budget after discovery.
+type stalledLifecycleRegistry struct{}
+
+func (stalledLifecycleRegistry) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestLifecycleReuseSharesDiscoveryDeadline(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///copa-test-no-daemon.sock")
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	oldRegistry, oldBuilder := remote.DefaultTransport, bkNewClient
+	t.Cleanup(func() { remote.DefaultTransport, bkNewClient = oldRegistry, oldBuilder })
+	remote.DefaultTransport = stalledLifecycleRegistry{}
+	synctest.Test(t, func(t *testing.T) {
+		opts := &types.Options{Image: "registry.invalid/app:patched", ExitOnEOL: true, Timeout: time.Minute}
+		clean := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}}}
+		start := time.Now()
+		bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+			require.Equal(t, lifecycleTimeout(opts.Timeout)/2, time.Since(start))
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
+		require.Equal(t, lifecycleTimeout(opts.Timeout), time.Since(start))
+	})
+}
+
+func TestLifecycleMissingVersionUsesOnlyMatchingReportFamily(t *testing.T) {
+	const image = "example.invalid/app:1"
+	config := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	for _, tc := range []struct {
+		name, data, reported, version, route string
+		block                                bool
+	}{
+		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
+		{"equivalent IDs use the installed family", "NAME=\"Red Hat Enterprise Linux\"\nID=rhel\n", "rhel", "7.1", "/redhat/releases/7.1", true},
+		{"different family", "ID=debian\n", "ubuntu", "20.04", "", false},
+		{"unknown distribution", "ID=wolfi\n", "ubuntu", "20.04", "", false},
+		{"complete image wins", "ID=ubuntu\nVERSION_ID=24.04\n", "debian", "9", "/ubuntu/releases/24.04", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var called atomic.Bool
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called.Store(true)
+				if r.URL.Path != tc.route {
+					t.Errorf("unexpected OS lookup: %s", r.URL.Path)
+				}
+				fmt.Fprintf(w, `{"result":{"isEol":%t}}`, tc.block)
+			}))
+			defer mirror.Close()
+			gateway := new(mocks.MockGWClient)
+			gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return(image, digest.FromString("manifest"), config, nil)
+			ref := new(mocks.MockReference)
+			gateway.On("Solve", mock.Anything, mock.Anything).Return(&gw.Result{Ref: ref}, nil)
+			ref.On("StatFile", mock.Anything, mock.Anything).Return(&fstypes.Stat{Size: int64(len(tc.data))}, nil)
+			ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte(tc.data), nil)
+			platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+			updates := &unversioned.UpdateManifest{
+				ImageID:   digest.FromBytes(config).String(),
+				Metadata:  unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: tc.reported, Version: tc.version}},
+				OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}},
+			}
+			target := &lifecycleTarget{platform: platform, image: image, updates: updates}
+			opts := &types.Options{Image: image, Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: mirror.URL}
+			err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+			require.Equal(t, tc.route != "", called.Load())
+			if tc.block {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}

@@ -63,6 +63,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if !opts.ExitOnEOL {
 		return nil
 	}
+	deadline := time.Now().Add(lifecycleTimeout(opts.Timeout))
 	if !clean.Empty() {
 		return errors.New("expected a clean report for image reuse")
 	}
@@ -81,12 +82,11 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if image != opts.Image {
 		return types.ErrImageReuseConversion
 	}
-	// A reused tag can name an entire index even when the clean report
-	// describes only one child. Use the report platform only if discovery
-	// is unavailable; the builder may have access that the client lacks.
+	// A clean report can cover only one child of the reused index. Leave
+	// at least half the original budget for checking the selected platforms.
 	var selected []types.PatchPlatform
 	if len(opts.Platforms) == 0 {
-		lookup, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout)/2)
+		lookup, cancel := context.WithTimeout(ctx, time.Until(deadline)/2)
 		selected, err = discoverPlatformsForOptions(lookup, opts)
 		cancel()
 		if err != nil {
@@ -112,7 +112,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	for i := range selected {
 		targets = append(targets, &lifecycleTarget{platform: &selected[i], image: image, updates: clean})
 	}
-	return lifecyclePreflight(ctx, opts, nil, targets)
+	return targets.preflight(ctx, opts, nil, deadline)
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
@@ -145,6 +145,10 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 // An empty-report-only run budgets even the builder connection. Otherwise
 // required pulls use the patch deadline. Checks overlap; none may outlive the patch.
 func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, targets lifecycleTargets) error {
+	return targets.preflight(parent, opts, bk, time.Now().Add(lifecycleTimeout(opts.Timeout)))
+}
+
+func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time) error {
 	if !opts.ExitOnEOL {
 		return nil
 	}
@@ -152,16 +156,15 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 	if len(targets) == 0 {
 		return nil
 	}
-	budget := lifecycleTimeout(opts.Timeout)
 	ctx := parent
 	if !slices.ContainsFunc(targets, (*lifecycleTarget).needsInput) {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(parent, budget)
+		ctx, cancel = context.WithDeadline(parent, deadline)
 		defer cancel()
 	}
 	if err := targets.inspect(ctx, bk, opts); err != nil {
 		log.Warnf("Could not inspect image OS: %v", err)
-		fallback, cancel := context.WithTimeout(ctx, budget)
+		fallback, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 		defer cancel()
 		targets.each(func(t *lifecycleTarget) {
 			if !t.checked {
@@ -370,8 +373,7 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *types.Options) {
 	read := ctx
 	// Leave time to verify report evidence independent of the gateway.
-	if t.canVerifyReport() {
-		deadline, _ := ctx.Deadline()
+	if deadline, ok := ctx.Deadline(); ok && t.canVerifyReport() {
 		var cancel context.CancelFunc
 		read, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
 		defer cancel()
@@ -393,6 +395,11 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 	var os *common.OSInfo
 	if err == nil && exists {
 		os, err = common.GetOSInfo(read, data)
+		// An unrecognized distribution is not evidence that the scanner's
+		// distribution is installed. A missing file can still use the report.
+		if errors.Is(err, errors.ErrUnsupported) {
+			t.verifiedReport = false
+		}
 	}
 	if err != nil {
 		log.Debugf("Could not read os-release: %v", err)
@@ -409,7 +416,13 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os 
 			return
 		}
 		report := t.updates.Metadata.OS
-		os = &common.OSInfo{Type: report.Type, Version: report.Version}
+		if os == nil {
+			os = &common.OSInfo{Type: report.Type}
+		} else if !lifecycle.SameOSFamily(os.Type, report.Type) {
+			log.Warnf("OS EOL status unknown for %s: image and report distributions disagree", platform)
+			return
+		}
+		os.Version = report.Version
 	}
 	name := strings.ToLower(strings.TrimSpace(os.Type))
 	if name != "rhel" {
