@@ -1,12 +1,15 @@
 package utils
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -88,6 +91,49 @@ func TestCheckEOSLMirrorErrors(t *testing.T) {
 type eolTransport func(*http.Request) (*http.Response, error)
 
 func (fn eolTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestCheckEOSLHTTPContextErrors(t *testing.T) {
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, stage := range []string{"request", "body"} {
+			t.Run(stage+"/"+cause.Error(), func(t *testing.T) {
+				http.DefaultTransport = eolTransport(func(r *http.Request) (*http.Response, error) {
+					err := fmt.Errorf("private: %s: %w", r.URL, cause)
+					if stage == "request" {
+						return nil, err
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(err))}, nil
+				})
+				eol, date, err := CheckEOSL("debian", "12")
+				require.False(t, eol)
+				require.Empty(t, date)
+				require.ErrorIs(t, err, cause)
+				require.NotContains(t, err.Error(), "private")
+				require.NotContains(t, err.Error(), GetEOLAPIBaseURL())
+			})
+		}
+	}
+}
+
+func TestCheckEOSLDeadlineDuringFinalRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := http.DefaultTransport
+		defer func() { http.DefaultTransport = old }()
+		var calls int
+		http.DefaultTransport = eolTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls < 5 {
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		_, date, err := CheckEOSL("debian", "12")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Empty(t, date, "a timed-out request is not an HTTP 429 response")
+	})
+}
 
 func TestRetryOn429(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -128,7 +128,7 @@ func CheckEOSL(base, name, version string) (bool, string, error) {
 	case errors.Is(err, errProviderNotFound):
 		log.Warnf("EOL Check: OS/Version %s/%s not found in the database (404).", route.product, route.cycle)
 		return false, "Not in EOL DB", nil
-	case errors.Is(err, errProviderRateLimited), ctx.Err() != nil:
+	case errors.Is(err, errProviderRateLimited):
 		return false, "API Rate Limited", errors.New("rate limited by EOL API, retry timeout exceeded")
 	case err != nil:
 		return false, "", err
@@ -164,10 +164,10 @@ func providerJSON[T any](ctx context.Context, client *http.Client, endpoint stri
 		req.Header.Set("User-Agent", "copacetic")
 		resp, err := client.Do(req)
 		if err != nil {
-			return errors.New("provider request failed")
+			return providerIOError(ctx, err)
 		}
 
-		err = readProviderJSON(resp, limit, dst)
+		err = readProviderJSON(ctx, resp, limit, dst)
 		if !errors.Is(err, errProviderRateLimited) || delay > 8*time.Second {
 			return err
 		}
@@ -179,13 +179,31 @@ func providerJSON[T any](ctx context.Context, client *http.Client, endpoint stri
 	}
 }
 
-func readProviderJSON[T any](resp *http.Response, limit int64, dst *T) error {
+// Preserve cancellation and client timeouts without returning a URL, a
+// transport error, or the caller's potentially sensitive cancellation cause.
+func providerIOError(ctx context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errors.New("provider request failed")
+	}
+}
+
+func readProviderJSON[T any](ctx context.Context, resp *http.Response, limit int64, dst *T) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return providerStatus(resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(data)) > limit || json.Unmarshal(data, dst) != nil {
+	if err != nil {
+		return providerIOError(ctx, err)
+	}
+	if int64(len(data)) > limit || json.Unmarshal(data, dst) != nil {
 		return errors.New("invalid or oversized provider response")
 	}
 	return nil

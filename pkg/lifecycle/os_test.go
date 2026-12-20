@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,21 @@ func TestOSLookupBoundaries(t *testing.T) {
 	defer cancel()
 	_, err := CheckOS(ctx, s.URL+"/mirror", "debian", "bookworm")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestOSLookupCanceledDuringRequest(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	s := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		cancel(errors.New("private cancellation reason"))
+		<-r.Context().Done()
+	}))
+	defer s.Close()
+	eol, err := CheckOS(ctx, s.URL, "debian", "12")
+	require.False(t, eol)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotContains(t, err.Error(), "private")
+	require.NotContains(t, err.Error(), s.URL)
 }
 
 func TestOSRedirectCannotChangeRelease(t *testing.T) {
