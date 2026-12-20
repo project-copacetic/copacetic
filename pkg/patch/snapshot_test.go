@@ -451,16 +451,21 @@ func TestLifecycleReuseChecksTagPolicyBeforeRegistry(t *testing.T) {
 	image := reg.Listener.Addr().String() + "/fixture/app:patched"
 	path := filepath.Join(t.TempDir(), "policy.json")
 	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", path)
+	const replacement = `{"identifier":"docker-image://replacement.invalid/app:other"}`
 	for _, tc := range []struct {
-		action string
-		want   error
+		name, mode, action, updates string
+		want                        error
 	}{
-		{"DENY", sourcepolicy.ErrSourceDenied},
-		{"CONVERT", types.ErrImageReuseConversion},
+		{"deny pull", "pull", "DENY", "null", sourcepolicy.ErrSourceDenied},
+		{"convert pull", "pull", "CONVERT", replacement, types.ErrImageReuseConversion},
+		{"deny metadata", "", "DENY", "null", sourcepolicy.ErrSourceDenied},
+		{"convert metadata", "", "CONVERT", replacement, types.ErrImageReuseConversion},
+		{"change metadata attributes", "", "CONVERT", `{"attrs":{"image.layerlimit":"1"}}`, types.ErrImageReuseConversion},
 	} {
-		t.Run(tc.action, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			reads.Store(0)
 			policy := fmt.Sprintf(`{"rules":[{"action":%q,"selector":{"identifier":"docker-image://%s","match_type":"EXACT",
-				"constraints":[{"key":"image.resolvemode","value":"pull"}]},"updates":{"identifier":"docker-image://replacement.invalid/app:other"}}]}`, tc.action, image)
+				"constraints":[{"key":"image.resolvemode","value":%q}]},"updates":%s}]}`, tc.action, image, tc.mode, tc.updates)
 			require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
 			selected, err := policyImageReference(t.Context(), image)
 			require.NoError(t, err)
