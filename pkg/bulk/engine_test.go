@@ -2,6 +2,7 @@ package bulk
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -348,4 +350,28 @@ images:
 		}
 		require.Zero(t, patches.Load())
 	}
+	t.Run("source policy substitutes a different image", func(t *testing.T) {
+		policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{{
+			Action:   policytypes.PolicyAction_CONVERT,
+			Selector: &policytypes.Selector{Identifier: "docker-image://" + tag.Name()},
+			Updates:  &policytypes.Update{Identifier: "docker-image://" + repo + "/app:other"},
+		}}})
+		require.NoError(t, err)
+		file := filepath.Join(t.TempDir(), "source-policy.json")
+		require.NoError(t, os.WriteFile(file, policy, 0o600))
+		t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", file)
+		checks.Store(0)
+		opts.ExitOnEOL = false
+		require.NoError(t, PatchFromConfig(t.Context(), config, opts))
+		opts.ExitOnEOL = true
+		for _, ignore := range []bool{false, true} {
+			opts.IgnoreError = ignore
+			err := PatchFromConfig(t.Context(), config, opts)
+			require.ErrorIs(t, err, types.ErrImageReuseConversion)
+			require.ErrorContains(t, err, tag.Name())
+			require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+		}
+		require.Zero(t, checks.Load())
+		require.Zero(t, patches.Load())
+	})
 }

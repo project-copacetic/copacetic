@@ -66,3 +66,29 @@ func TestOSLookupBoundaries(t *testing.T) {
 	_, err := CheckOS(ctx, s.URL+"/mirror", "debian", "bookworm")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestOSRedirectCannotChangeRelease(t *testing.T) {
+	for _, tc := range []struct{ name, product, cycle, redirect string }{
+		{"different cycle", "ubuntu", "20.04", "/products/ubuntu/releases/24.04"},
+		{"different product", "ubuntu", "20.04", "/products/other/releases/20.04"},
+		{"alias without 404", "alpine", "3.20", "/products/alpine-linux/releases/3.20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requested := "/products/" + tc.product + "/releases/" + tc.cycle
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == requested {
+					http.Redirect(w, r, tc.redirect, http.StatusFound)
+					return
+				}
+				t.Errorf("followed a redirect to %s", r.URL.Path)
+				fmt.Fprint(w, `{"result":{"isEol":false,"isMaintained":true}}`)
+			}))
+			defer server.Close()
+			base := server.URL + "/products"
+			_, err := CheckOS(t.Context(), base, tc.product, tc.cycle)
+			require.Error(t, err)
+			_, _, err = CheckEOSL(base, tc.product, tc.cycle)
+			require.Error(t, err)
+		})
+	}
+}

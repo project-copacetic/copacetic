@@ -553,7 +553,7 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 
 	var multiErr *multierror.Error
 	for err := range errChan {
-		if !opts.IgnoreError || errors.Is(err, types.ErrLifecyclePolicy) {
+		if !opts.IgnoreError || errors.Is(err, types.ErrLifecyclePolicy) || errors.Is(err, types.ErrImageReuseConversion) {
 			multiErr = multierror.Append(multiErr, err)
 		}
 	}

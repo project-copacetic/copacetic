@@ -32,9 +32,11 @@ func newEndOfLife(base string) (*endOfLifeProvider, error) {
 	p := &endOfLifeProvider{base: u.String()}
 	p.client.Timeout = 10 * time.Second
 	p.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// A response may omit the cycle name. Only an explicit 404 fallback
+		// may select another product or release path.
 		target := req.URL
 		if len(via) >= 10 || target.Scheme != u.Scheme || !strings.EqualFold(target.Host, u.Host) || !cleanProductsURL(target) ||
-			!strings.HasPrefix(target.Path+"/", u.Path+"/") {
+			target.Path != via[0].URL.Path {
 			return errors.New("disallowed endoflife redirect")
 		}
 		return nil

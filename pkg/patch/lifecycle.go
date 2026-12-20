@@ -76,15 +76,18 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if err != nil {
 		return err
 	}
-	job := *opts
-	job.Image = image
+	// A reuse mapping still names the original tag. Never authorize that
+	// mapping by inspecting a policy-selected replacement instead.
+	if image != opts.Image {
+		return types.ErrImageReuseConversion
+	}
 	// A reused tag can name an entire index even when the clean report
 	// describes only one child. Use the report platform only if discovery
 	// is unavailable; the builder may have access that the client lacks.
 	var selected []types.PatchPlatform
 	if len(opts.Platforms) == 0 {
 		lookup, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout)/2)
-		selected, err = discoverPlatformsForOptions(lookup, &job)
+		selected, err = discoverPlatformsForOptions(lookup, opts)
 		cancel()
 		if err != nil {
 			log.Warnf("Could not discover platforms for %s: %v; checking the report platform", image, err)
@@ -109,7 +112,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	for i := range selected {
 		targets = append(targets, &lifecycleTarget{platform: &selected[i], image: image, updates: clean})
 	}
-	return lifecyclePreflight(ctx, &job, nil, targets)
+	return lifecyclePreflight(ctx, opts, nil, targets)
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
