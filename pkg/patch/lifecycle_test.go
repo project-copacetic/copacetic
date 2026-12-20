@@ -514,6 +514,30 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 	require.EqualValues(t, 2, requests.Load(), "the platform worker must not repeat the OS lookup")
 }
 
+func TestLifecycleReportImageID(t *testing.T) {
+	data := []byte(`{"os":"linux","architecture":"amd64"}`)
+	target := &lifecycleTarget{
+		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+			Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"},
+		}},
+	}
+	for _, tc := range []struct {
+		id    string
+		match bool
+	}{
+		{digest.SHA256.FromBytes(data).String(), true},
+		{digest.SHA512.FromBytes(data).String(), true},
+		{digest.SHA512.FromString("stale").String(), false},
+		{"not-a-digest", false},
+		{"sha512:abcd", false},
+		{"unknown:" + strings.Repeat("a", 64), false},
+	} {
+		target.updates.ImageID = tc.id
+		require.Equal(t, tc.match, target.matchesReport(data), "ImageID %s", tc.id)
+	}
+}
+
 // The report can supply both the requested platform and the correct image
 // ID. Neither establishes what platform the image configuration declares.
 func TestLifecycleGatewayReportPlatform(t *testing.T) {

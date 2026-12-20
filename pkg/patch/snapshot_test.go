@@ -332,6 +332,40 @@ func TestLifecycleOfflineBuilderUsesRegistryConfigPlatform(t *testing.T) {
 	}
 }
 
+func TestLifecycleReuseSHA512Config(t *testing.T) {
+	offlineLifecycleClient(t)
+	reg := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer reg.Close()
+	ref, err := name.NewTag(reg.Listener.Addr().String()+"/fixture/reuse:patched", name.Insecure)
+	require.NoError(t, err)
+	// Keep the manifest SHA-256, but identify its embedded config by SHA-512.
+	data := []byte(`{"os":"linux","architecture":"amd64","rootfs":{"type":"layers","diff_ids":[]}}`)
+	id := digest.SHA512.FromBytes(data)
+	manifest := specs.Manifest{
+		MediaType: specs.MediaTypeImageManifest,
+		Config:    specs.Descriptor{MediaType: specs.MediaTypeImageConfig, Digest: id, Size: int64(len(data)), Data: data},
+		Layers:    []specs.Descriptor{},
+	}
+	manifest.SchemaVersion = 2
+	raw, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	desc := &remote.Descriptor{Descriptor: v1.Descriptor{MediaType: specs.MediaTypeImageManifest}, Manifest: raw}
+	require.NoError(t, remote.Put(ref, desc, remote.WithContext(t.Context())))
+
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ubuntu/releases/20.04" {
+			t.Errorf("unexpected release lookup %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"result":{"isEol":true}}`)
+	}))
+	defer mirror.Close()
+	report := &unversioned.UpdateManifest{ImageID: id.String(), Metadata: unversioned.Metadata{
+		Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"},
+	}}
+	opts := &types.Options{ExitOnEOL: true, IgnoreError: true, Image: ref.Name(), Timeout: time.Minute, EOLAPIBaseURL: mirror.URL}
+	require.ErrorIs(t, CheckReusedImageOS(t.Context(), opts, report), types.ErrLifecyclePolicy)
+}
+
 func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 	// The output registry has a second platform that the daemon does not.
 	var localReads atomic.Int32

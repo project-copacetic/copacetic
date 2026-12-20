@@ -325,11 +325,12 @@ func (t *lifecycleTarget) pinPolicyInput(ctx context.Context, bk buildkitBuildCl
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
-	if t.updates == nil || t.updates.ImageID == "" || t.updates.Metadata.OS.Type == "" || t.updates.Metadata.OS.Version == "" {
+	if t.updates == nil || t.updates.Metadata.OS.Type == "" || t.updates.Metadata.OS.Version == "" {
 		return false
 	}
 	cfg := t.updates.Metadata.Config
-	return t.matchesPlatform(&ispec.Platform{OS: strings.TrimSpace(cfg.OS), Architecture: strings.TrimSpace(cfg.Arch), Variant: strings.TrimSpace(cfg.Variant)})
+	return digest.Digest(t.updates.ImageID).Validate() == nil &&
+		t.matchesPlatform(&ispec.Platform{OS: strings.TrimSpace(cfg.OS), Architecture: strings.TrimSpace(cfg.Arch), Variant: strings.TrimSpace(cfg.Variant)})
 }
 
 // A required pull or connection can use the patch deadline, except for
@@ -404,11 +405,13 @@ func (t *lifecycleTarget) matchesPlatform(p *ispec.Platform) bool {
 // The requested platform can come from the report itself. Require the
 // original config bytes to independently corroborate both identity and platform.
 func (t *lifecycleTarget) matchesReport(data []byte) bool {
-	if !t.canVerifyReport() || digest.FromBytes(data).String() != t.updates.ImageID {
+	if !t.canVerifyReport() {
 		return false
 	}
+	// canVerifyReport validated the digest and the availability of its algorithm.
+	id := digest.Digest(t.updates.ImageID)
 	var actual ispec.Platform
-	return json.Unmarshal(data, &actual) == nil && t.matchesPlatform(&actual)
+	return id.Algorithm().FromBytes(data) == id && json.Unmarshal(data, &actual) == nil && t.matchesPlatform(&actual)
 }
 
 func (t *lifecycleTarget) resolveMode() llb.ResolveMode {
