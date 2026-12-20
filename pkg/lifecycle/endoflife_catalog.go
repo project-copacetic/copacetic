@@ -47,8 +47,11 @@ func eolPackageKey(raw, version string) (packageKey, bool) {
 		return packageKey{}, false
 	}
 	name := p.Name
-	if p.Type == packageurl.TypeNuget {
+	switch p.Type {
+	case packageurl.TypeNuget:
 		name = strings.ToLower(name)
+	case packageurl.TypePyPi:
+		name = NormalizePyPIName(name)
 	}
 	q := p.Qualifiers.Map()
 	return packageKey{p.Type, p.Namespace, name, q["repository_url"], q["tag_id"], q["download_url"], q["vcs_url"]}, true
