@@ -30,7 +30,7 @@ var debianCycles = map[string]string{
 }
 
 // Only these products are sent by the lifecycle provider. Empty aliases keep
-// the input name; 0 keeps the full version. CheckEOSL uses the legacy column for mirrors.
+// the input name; 0 keeps the full version. Mirrors try the legacy column first.
 var eolProducts = map[string]struct {
 	kind               Kind
 	legacy, canonical  string

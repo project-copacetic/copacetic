@@ -102,14 +102,11 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if err != nil {
 		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
-	image, err := policy.imageReference(ctx, opts.Image)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
-	}
-	// A reuse mapping still names the original tag. Never authorize that
-	// mapping by inspecting a policy-selected replacement instead.
-	if image != opts.Image {
-		return types.ErrImageReuseConversion
+	// A chart mapping keeps the original tag, so authorize both metadata and
+	// pull operations on that exact reference before registry discovery.
+	image := opts.Image
+	if err := policy.validateSelected(ctx, image, image); err != nil {
+		return err
 	}
 	requested := make(map[string]bool, len(opts.Platforms))
 	for _, selector := range opts.Platforms {
@@ -528,13 +525,6 @@ func (t *lifecycleTarget) resolveMode() llb.ResolveMode {
 		return llb.ResolveModeForcePull
 	}
 	return llb.ResolveModePreferLocal
-}
-
-func (t *lifecycleTarget) identityError() error {
-	if t.registryChild != nil {
-		return types.ErrImageReuseConversion
-	}
-	return errOriginIntegrity
 }
 
 func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *types.Options) (*buildkit.Config, error) {
