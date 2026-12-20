@@ -16,6 +16,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const apkTool = "apk"
+
 type apkManager struct {
 	mirrors       repoMirrors
 	config        *buildkit.Config
@@ -117,7 +119,8 @@ func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	return errorPkgs, allErrors.ErrorOrNil()
 }
 
-func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (*llb.State, []string, error) {
+func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (patched *llb.State, skipped []string, retErr error) {
+	defer am.mirrors.collect(ctx, am.config, &retErr)
 	// If manifest is nil, update all packages
 	if manifest == nil {
 		updatedImageState, _, err := am.upgradePackages(ctx, nil, ignoreErrors)
@@ -165,8 +168,7 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	apkUpdated := suppliedImageState(am.config).Run(
-		am.mirrors.command("/", "apk", "update"),
+	apkUpdated := am.mirrors.run(suppliedImageState(am.config), "/", []string{apkTool, "update"},
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database")).Root()
@@ -249,5 +251,5 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 }
 
 func (am *apkManager) GetPackageType() string {
-	return "apk"
+	return apkTool
 }

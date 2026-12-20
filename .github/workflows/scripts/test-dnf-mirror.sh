@@ -30,6 +30,14 @@ layers() {
 }
 base_layers=$(layers original)
 
+# A failed installroot solve must not be mistaken for a missing updates marker.
+if ./copa patch -a "$COPA_BUILDKIT_ADDR" -i "$image:original" -t failed --push --progress plain \
+    --repo-mirror repo.invalid=http://127.0.0.1:1 2>&1 | tee "$work/mirror-error.log"; then
+    echo 'Expected DNF to fail on an unavailable mirror' >&2
+    exit 1
+fi
+grep -F '127.0.0.1:1/almalinux' "$work/mirror-error.log"
+
 patch() {
     local from=$1 to=$2 pkg=$3 fixed=$4
     shift 4

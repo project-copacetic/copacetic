@@ -176,6 +176,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			ctx, warnUnused := pkgmgr.WithRepoMirrorWarnings(ctx, opts.RepoMirrors)
+			defer warnUnused()
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")

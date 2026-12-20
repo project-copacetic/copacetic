@@ -225,12 +225,22 @@ jobs:
           RUN rm -rf /var/lib/apt/lists/* /etc/apt/sources.list /etc/apt/sources.list.d/* && \
               printf '%s\n' 'Types: deb' 'URIs: http://archive.invalid/ubuntu' 'Suites: noble noble-updates' 'Components: main' '' \
                   'Types: deb' 'URIs: http://security.invalid/ubuntu' 'Suites: noble-security' 'Components: main' > /etc/apt/sources.list.d/ubuntu.sources && \
-              echo 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/99copa-mirror && \
               sha256sum /etc/apt/sources.list.d/ubuntu.sources > /original-sources.sha256
           EOF
+          # A reachable archive must not hide a failed security index refresh.
+          if ./copa patch -a "$COPA_BUILDKIT_ADDR" -i "$image:original" -t failed --progress plain \
+            --repo-mirror archive.invalid=http://azure.archive.ubuntu.com \
+            --repo-mirror security.invalid=http://127.0.0.1:1 2>&1 | tee "$RUNNER_TEMP/mirror-error.log"; then
+            echo 'Expected the unavailable security mirror to fail the patch' >&2
+            exit 1
+          fi
+          grep -F '127.0.0.1:1/ubuntu' "$RUNNER_TEMP/mirror-error.log"
           ./copa patch -a "$COPA_BUILDKIT_ADDR" -i "$image:original" -t patched --progress plain \
             --repo-mirror archive.invalid=http://azure.archive.ubuntu.com \
-            --repo-mirror security.invalid=http://azure.archive.ubuntu.com
+            --repo-mirror security.invalid=http://azure.archive.ubuntu.com \
+            --repo-mirror unused.invalid=http://azure.archive.ubuntu.com 2>&1 | tee "$RUNNER_TEMP/mirrors.log"
+          grep -F 'Repository mirror rule for unused.invalid did not match' "$RUNNER_TEMP/mirrors.log"
+          test "$(grep -Fc 'Repository mirror rule for ' "$RUNNER_TEMP/mirrors.log")" = 1
           version() { docker run --rm --pull=never --network none "$image:$1" dpkg-query -W -f='${Version}' libc6; }
           before=$(version original)
           after=$(version patched)

@@ -3,8 +3,9 @@
 set -e
 (
 set -u
+exec 3>"$4"
 cd "$1"
-kind=$2 rules=$3
+kind=$2 rules=$3 matched=' '
 export LC_ALL=C
 case "$kind" in
     apt) set -- etc/apt/sources.list etc/apt/sources.list.d/*.list etc/apt/sources.list.d/*.sources ;;
@@ -78,6 +79,11 @@ rewrite() {
                 case "$host" in *[A-Z]*) host=$(lower "$host") ;; esac
                 for rule in $rules; do
                     if [ "$host" = "${rule%%=*}" ]; then
+                        # Only report validated hosts, at most once per run.
+                        case "$matched" in
+                            *" $host "*) ;;
+                            *) printf '%s\n' "$host" >&3; matched="$matched$host " ;;
+                        esac
                         url=${rule#*=}$path
                         changed=true
                         break
@@ -123,5 +129,5 @@ done <<EOF
 $stats
 EOF
 )
-shift 3
+shift 4
 exec "$@"

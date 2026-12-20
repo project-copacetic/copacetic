@@ -93,7 +93,7 @@ func GetPackageManagerWithOptions(osType string, osVersion string, config *build
 	switch canonicalOSType {
 	case utils.OSTypeAlpine:
 		return &apkManager{
-			mirrors:       repoMirrors{format: "apk", rules: rules},
+			mirrors:       repoMirrors{format: apkTool, rules: rules},
 			config:        config,
 			workingFolder: workingFolder,
 		}, nil

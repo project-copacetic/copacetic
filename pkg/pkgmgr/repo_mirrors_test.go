@@ -1,6 +1,7 @@
 package pkgmgr
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,10 +14,14 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/project-copacetic/copacetic/mocks"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	fstypes "github.com/tonistiigi/fsutil/types"
 )
 
 func TestValidateRepoMirrors(t *testing.T) {
@@ -45,11 +50,12 @@ func TestRepoMirrorDoesNotWriteThroughLinks(t *testing.T) {
 	require.NoError(t, os.WriteFile(source, []byte(original), 0o600))
 	require.NoError(t, os.Link(source, filepath.Join(dir, "hard.repo")))
 	require.NoError(t, os.Symlink(source, filepath.Join(dir, "sym.repo")))
-	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, "rpm", "repo.example=https://mirror.example")
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, "rpm", "repo.example=https://mirror.example", filepath.Join(root, "hosts"))
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	const rewritten = "baseurl=https://mirror.example/os\n"
 	for name, want := range map[string]string{
+		filepath.Join(root, "hosts"):    "repo.example\n",
 		source:                          original,
 		filepath.Join(dir, "hard.repo"): rewritten,
 		filepath.Join(dir, "sym.repo"):  rewritten,
@@ -168,12 +174,20 @@ func checkMirrorSources(t *testing.T, format string, rules []string, files map[s
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(data.before), 0o600))
 	}
-	parsed, err := parseRepoMirrors(rules)
+	parsed, err := parseRepoMirrors(append(rules, "unused.invalid=https://unused.example"))
 	require.NoError(t, err)
-	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, format, parsed, "printf", "%s", "package command ran")
+	cmd := exec.CommandContext(t.Context(), shellPath, "-c", repoMirrorsScript, "copa-mirrors", root, format, parsed, filepath.Join(root, "hosts"), "printf", "%s", "package command ran")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	require.Equal(t, "package command ran", string(out))
+	hosts, err := os.ReadFile(filepath.Join(root, "hosts"))
+	require.NoError(t, err)
+	var matched []string
+	for _, rule := range rules {
+		host, _, _ := strings.Cut(rule, "=")
+		matched = append(matched, strings.ToLower(host))
+	}
+	assert.ElementsMatch(t, matched, strings.Fields(string(hosts)))
 	for name, data := range files {
 		got, err := os.ReadFile(filepath.Join(root, name))
 		require.NoError(t, err)
@@ -244,9 +258,84 @@ func TestRepoMirrorsOutsidePatchDiff(t *testing.T) {
 				require.Contains(t, strings.Join(lower.GetExec().GetMeta().GetArgs(), " "), tc.refresh)
 			}
 			args := lower.GetExec().GetMeta().GetArgs()
-			require.GreaterOrEqual(t, len(args), 7)
+			require.GreaterOrEqual(t, len(args), 8)
 			assert.Equal(t, []string{"/", tc.format, rule}, args[4:7])
+			assert.Equal(t, mirrorUsageDir+"/hosts", args[7])
+			if tc.format == "apt" {
+				assert.Contains(t, args, "--error-on=any")
+			}
+			require.Len(t, lower.GetExec().Mounts, 2)
+			assert.Equal(t, mirrorUsageDir, lower.GetExec().Mounts[1].Dest)
 			assert.NotNil(t, ops[lower.Inputs[0].Digest].GetSource())
+		})
+	}
+}
+
+func TestRepoMirrorWarnings(t *testing.T) {
+	logger := log.StandardLogger()
+	original := logger.ReplaceHooks(make(log.LevelHooks))
+	t.Cleanup(func() { logger.ReplaceHooks(original) })
+	hook := logtest.NewGlobal()
+	mappings := []string{"TOOL.example=https://mirror", "target.example=https://mirror", "typo.example=http://mirror/private"}
+	ctx, warn := WithRepoMirrorWarnings(t.Context(), mappings)
+	rules, err := parseRepoMirrors(mappings)
+	require.NoError(t, err)
+
+	// The CLI and per-platform workers share the same invocation. A host
+	// matched only by tooling, or by only one platform, is still used.
+	for _, reports := range [][]string{{"tool.example\n", ""}, {"tool.example\n", "target.example\n"}} {
+		worker, done := WithRepoMirrorWarnings(ctx, mappings)
+		client := &mocks.MockGWClient{}
+		m := repoMirrors{format: "apt", rules: rules}
+		for _, report := range reports {
+			ref := &mocks.MockReference{}
+			result := gwclient.NewResult()
+			result.SetRef(ref)
+			client.On("Solve", mock.Anything, mock.Anything).Return(result, nil).Once()
+			ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: "/hosts"}).Return(&fstypes.Stat{Size: int64(len(report))}, nil)
+			ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte(report), nil)
+			base := llb.Scratch()
+			m.run(&base, "/", []string{"true"})
+		}
+		installErr := types.ErrNoUpdatesFound
+		m.collect(worker, &buildkit.Config{Client: client}, &installErr)
+		done()
+		client.AssertExpectations(t)
+	}
+	require.Empty(t, hook.AllEntries())
+	warn()
+	require.Len(t, hook.AllEntries(), 1)
+	assert.Equal(t, log.WarnLevel, hook.LastEntry().Level)
+	assert.Equal(t, "Repository mirror rule for typo.example did not match any configured repository", hook.LastEntry().Message)
+}
+
+func TestRepoMirrorMarkerFailures(t *testing.T) {
+	failure := errors.New("mirror unavailable: could not fetch metadata; /tmp/updates_applied.txt not found")
+	for _, tc := range []struct {
+		name    string
+		rules   string
+		missing bool
+		want    error
+	}{
+		{"mirrored refresh failed", "host=https://mirror", false, failure},
+		{"mirror reachable but nothing to update", "host=https://mirror", true, types.ErrNoUpdatesFound},
+		{"legacy behavior without rules", "", false, types.ErrNoUpdatesFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &mocks.MockGWClient{}
+			if tc.missing {
+				r := &mocks.MockReference{}
+				r.On("ReadFile", mock.Anything, gwclient.ReadRequest{Filename: rpmUpdatesMarker}).Return([]byte(nil), errors.New(rpmUpdatesMarker+": no such file or directory"))
+				result := gwclient.NewResult()
+				result.SetRef(r)
+				c.On("Solve", mock.Anything, mock.Anything).Return(result, nil)
+			} else {
+				c.On("Solve", mock.Anything, mock.Anything).Return((*gwclient.Result)(nil), failure)
+			}
+			rm := rpmManager{config: &buildkit.Config{Client: c, ImageState: llb.Scratch()}, mirrors: repoMirrors{rules: tc.rules}}
+			run := llb.Scratch().Run(llb.Shlex("dnf upgrade"))
+			_, _, err := rm.chrootResult(t.Context(), &run, true, "dnf")
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }

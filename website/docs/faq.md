@@ -166,6 +166,10 @@ The rules apply during patching to the target and any OS tooling images. They do
 
 Use a trusted HTTP or HTTPS base URL without credentials, query parameters or fragments. Existing repository authentication and signature settings are unchanged. For HTTPS, each image running the package manager must trust the mirror certificate.
 
+When you specify `--repo-mirror`, Copa treats repository refresh failures as errors instead of reporting the image as up to date. APT must support `apt-get --error-on=any`; a failed index download fails the refresh even if another repository is reachable. Copa does not retry a substituted URL against the original host.
+
+Copa warns once per unused mapping after checking the target and tooling images across the patch run. A host that matches only the tooling image counts as used. A warning does not fail the patch.
+
 This is not a network allowlist. Unmatched hosts, signing key URLs and URLs returned by mirror lists or metalinks are not rewritten. Language registries and native Chisel archives are outside the scope of this flag.
 
 ### Replacing the tooling image

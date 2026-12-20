@@ -199,7 +199,8 @@ func (dm *dpkgManager) currentImageState() llb.State {
 	return dm.config.ImageState
 }
 
-func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (*llb.State, []string, error) {
+func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (patched *llb.State, skipped []string, retErr error) {
+	defer dm.mirrors.collect(ctx, dm.config, &retErr)
 	// Native Chisel metadata has highest precedence. Detect it directly before
 	// resolving an apt tooling image so native images never depend on target
 	// binaries or on the availability of a matching apt container.
@@ -441,6 +442,16 @@ func parseDPKGProbeResult(b []byte) (dpkgProbeResult, error) {
 	}, nil
 }
 
+// APT normally treats some fetch failures as successful updates with warnings.
+// Require fresh indexes for mirror runs, including the tooling image.
+func (dm *dpkgManager) aptUpdate() []string {
+	args := []string{"apt-get", "-o", "Acquire::Retries=3"}
+	if dm.mirrors.rules != "" {
+		args = append(args, "--error-on=any")
+	}
+	return append(args, "update")
+}
+
 // Probe the target without invoking its shell or any of its binaries. A
 // temporary BusyBox from the tooling image executes the probe and only checks
 // target tool paths for executability.
@@ -451,8 +462,7 @@ func (dm *dpkgManager) probeDPKGStatus(ctx context.Context, toolImage string, pl
 		llb.Platform(*platform),
 		llb.ResolveModeDefault,
 	)
-	updated := toolingBase.Run(
-		dm.mirrors.command("/", "apt-get", "-o", "Acquire::Retries=3", "update"),
+	updated := dm.mirrors.run(&toolingBase, "/", dm.aptUpdate(),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -1703,8 +1713,7 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 //
 // Images with neither (i.e. Google Debian Distroless) should be patched with unpackAndMergeUpdates.
 func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.UpdatePackages, ignoreErrors bool) (*llb.State, []byte, error) {
-	aptGetUpdated := suppliedImageState(dm.config).Run(
-		dm.mirrors.command("/", "apt-get", "-o", "Acquire::Retries=3", "update"),
+	aptGetUpdated := dm.mirrors.run(suppliedImageState(dm.config), "/", dm.aptUpdate(),
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -1866,15 +1875,14 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 	for _, architecture := range foreignArchitectures {
 		fmt.Fprintf(&toolingSetup, "dpkg --add-architecture %s && ", architecture)
 	}
-	toolingSetup.WriteString("apt-get -o Acquire::Retries=3 update")
+	toolingSetup.WriteString(strings.Join(dm.aptUpdate(), " "))
 	toolingSetupCommand := toolingSetup.String()
 	if dm.installationMode == dpkgInstallationModeExternalFullStatus {
 		// BusyBox supplies root-confined metadata helpers while temporary
 		// lifecycle-package payloads are removed after the script-free install.
 		toolingSetupCommand += " && apt-get -o Acquire::Retries=3 install -y busybox-static"
 	}
-	updated := toolingBase.Run(
-		dm.mirrors.command("/", shellPath, "-c", toolingSetupCommand),
+	updated := dm.mirrors.run(&toolingBase, "/", []string{shellPath, "-c", toolingSetupCommand},
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database in tooling container"),
@@ -1960,7 +1968,7 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
                             rm -rf /var/lib/dpkg/info
                             mkdir -p /var/lib/dpkg/info
 
-                            apt-get -o Acquire::Retries=3 update
+                            ` + strings.Join(dm.aptUpdate(), " ") + `
 
                             while IFS='|' read -r pkg_name installed_version selection extra || [ -n "${pkg_name}${installed_version}${selection}${extra}" ]; do
                                 if [ -z "$pkg_name" ] || [ -z "$installed_version" ] || [ -z "$selection" ] || [ -n "$extra" ]; then
@@ -2031,6 +2039,7 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 		downloadCustomName = "Downloading and installing all package updates"
 	}
 	downloaded := updated.Run(
+		llb.AddEnv("COPA_STRICT_APT_UPDATE", strconv.FormatBool(dm.mirrors.rules != "")),
 		llb.AddEnv("IGNORE_ERRORS", errorValidation),
 		llb.AddEnv("UPDATE_ALL", updateAll),
 		llb.AddEnv("DOWNLOAD_DIR", dpkgDownloadPath),
