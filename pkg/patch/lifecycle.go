@@ -14,6 +14,7 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
@@ -186,7 +187,25 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		ctx, cancel = context.WithDeadline(parent, deadline)
 		defer cancel()
 	}
-	if err := targets.inspect(ctx, bk, opts); err != nil {
+	// Authorize the exact inputs before connecting. A policy failure must
+	// not be downgraded to an unavailable builder or a report-only check.
+	images := make([]string, 0, len(targets))
+	for _, t := range targets {
+		images = append(images, t.image)
+	}
+	solve, err := preflightSolve(ctx, opts, images)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		if solve.SourcePolicy == nil || t.registryChild == nil {
+			continue
+		}
+		if err := checkReuseChild(ctx, solve.SourcePolicy, t.image); err != nil {
+			return err
+		}
+	}
+	if err := targets.inspect(ctx, bk, opts, &solve); err != nil {
 		log.Warnf("Could not inspect image OS: %v", err)
 		fallback, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout))
 		defer cancel()
@@ -205,7 +224,7 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 	return errors.Join(policy, parent.Err())
 }
 
-func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options) error {
+func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options, solve *client.SolveOpt) error {
 	// Empty reports share a short budget. If any child actually needs its
 	// layers, allow cold startup until the patch deadline, reserving only
 	// the last half-check for verified reports if BuildKit is unavailable.
@@ -226,15 +245,7 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 		defer client.Close()
 		bk = client
 	}
-	var images []string
-	for _, t := range ts {
-		images = append(images, t.image)
-	}
-	solve, err := preflightSolve(ctx, opts, images)
-	if err != nil {
-		return err
-	}
-	_, err = bk.Build(ctx, solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
+	_, err := bk.Build(ctx, *solve, copaProduct, func(ctx context.Context, c gw.Client) (*gw.Result, error) {
 		if startup != nil && !startup.Stop() {
 			return nil, context.DeadlineExceeded
 		}
@@ -378,6 +389,11 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 	if opts.OCISource == nil {
 		_, actual, _ := strings.Cut(cfg.SuppliedImage, "@")
 		if _, selected, pinned := strings.Cut(t.image, "@"); pinned && selected != actual {
+			if t.registryChild != nil {
+				t.policy = fmt.Errorf("%w: expected %s, got %s", types.ErrImageReuseConversion, selected, actual)
+				t.checked = true
+				return
+			}
 			log.Warn("Resolved image digest differs from selected input")
 			return
 		}
@@ -404,7 +420,9 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 		t.resolve(read, c, opts)
 	}
 	if t.config == nil {
-		t.reportOnly(ctx, opts)
+		if !t.checked {
+			t.reportOnly(ctx, opts)
+		}
 		return
 	}
 	if !t.needsInput() {

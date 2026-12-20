@@ -189,7 +189,7 @@ Copa can skip re-patching images that already have patched versions with no fixa
 
 With `--exit-on-eol`, Copa resolves the **existing patched tag** in the output registry and checks each selected, supported platform by digest, even when the report has no fixes. A local image with the same tag cannot substitute for the published image. Registry discovery and the OS checks share one [lifecycle timeout](./faq.md#how-does-copa-check-for-eol-status).
 
-Copa rejects reuse if it confirms OS EOL or a BuildKit source policy substitutes another image. It does not publish a wrapper chart that depends on the rejected tag. With `--ignore-errors`, other images can still be patched, but the command returns the policy error.
+Copa rejects reuse if it confirms OS EOL or a BuildKit source policy substitutes another image for the output tag or any selected child digest. It does not publish a wrapper chart that depends on the rejected tag. With `--ignore-errors`, other images can still be patched, but the command returns the policy error.
 
 :::note
 Reports first decide **whether** an existing output can be skipped. In the

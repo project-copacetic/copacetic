@@ -649,3 +649,19 @@ func TestLifecycleReusedChildUsesRegistryForConfigAndLayers(t *testing.T) {
 	require.Equal(t, mode, src.Attrs[pb.AttrImageResolveMode])
 	gateway.AssertExpectations(t)
 }
+
+func TestLifecycleRejectsReusedChildDigestMismatch(t *testing.T) {
+	child := digest.FromString("published child")
+	pinned := "example.invalid/app@" + child.String()
+	target := &lifecycleTarget{
+		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		image:    pinned, registryChild: &ispec.Descriptor{Digest: child}, updates: &unversioned.UpdateManifest{},
+	}
+	gateway := new(mocks.MockGWClient)
+	gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return("example.invalid/app:other", digest.FromString("other"), []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
+	opts := &types.Options{Image: "example.invalid/app:patched", ExitOnEOL: true, Timeout: time.Minute}
+	err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+	require.ErrorIs(t, err, types.ErrImageReuseConversion)
+	require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+	gateway.AssertExpectations(t)
+}

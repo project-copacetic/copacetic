@@ -2,6 +2,7 @@ package patch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/solver/pb"
+	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -409,5 +412,37 @@ func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 			}
 		})
 	}
+	t.Run("selected child conversion with tag allowlist", func(t *testing.T) {
+		require.NoError(t, remote.WriteIndex(ref, index, remote.WithContext(t.Context())))
+		child := ref.Context().Digest(m.Manifests[1].Digest.String()).Name()
+		policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{
+			{Action: policytypes.PolicyAction_DENY, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Context().Name() + "*", MatchType: policytypes.MatchType_WILDCARD}},
+			{Action: policytypes.PolicyAction_ALLOW, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Name()}},
+			{
+				Action: policytypes.PolicyAction_CONVERT,
+				Selector: &policytypes.Selector{
+					Identifier:  imageSourceScheme + child,
+					Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Condition: policytypes.AttrMatch_EQUAL, Value: pb.AttrImageResolveModeForcePull}},
+				},
+				Updates: &policytypes.Update{Identifier: "docker-image://replacement.invalid/app:other"},
+			},
+		}})
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), "policy.json")
+		require.NoError(t, os.WriteFile(path, policy, 0o600))
+		t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", path)
+		attempts := 0
+		bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+			attempts++
+			return nil, errors.New("no builder")
+		}
+		opts := &types.Options{ExitOnEOL: true, Image: ref.Name(), Timeout: time.Minute}
+		clean := &unversioned.UpdateManifest{}
+		require.ErrorIs(t, CheckReusedImageOS(t.Context(), opts, clean), types.ErrImageReuseConversion)
+		require.Zero(t, attempts, "reject a converted child before opening the builder")
+		opts.Platforms = []string{"linux/amd64"}
+		require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
+		require.Equal(t, 1, attempts, "the allowed tag still authorizes the selected unchanged digest")
+	})
 	require.Zero(t, localReads.Load(), "a registry output must never be selected from the local daemon")
 }

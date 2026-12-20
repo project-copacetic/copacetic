@@ -165,6 +165,28 @@ func authorizePinnedInput(
 	return &policytypes.Policy{Version: policy.Version, Rules: append(slices.Clone(policy.Rules), extra...)}, nil
 }
 
+// checkReuseChild uses the effective policy, including the exact ALLOWs
+// added by authorizePinnedInput. BuildKit resolves metadata without source
+// attributes and reads the pinned filesystem with registry-only resolution.
+func checkReuseChild(ctx context.Context, policy *policytypes.Policy, child string) error {
+	id, err := imageSourceIdentifier(child)
+	if err != nil {
+		return err
+	}
+	engine := sourcepolicy.NewEngine([]*policytypes.Policy{policy})
+	for _, attrs := range []map[string]string{nil, {pb.AttrImageResolveMode: pb.AttrImageResolveModeForcePull}} {
+		op := &pb.SourceOp{Identifier: id, Attrs: attrs}
+		_, err := engine.Evaluate(ctx, op)
+		if op.Identifier != id {
+			return fmt.Errorf("%w: %s", types.ErrImageReuseConversion, child)
+		}
+		if err != nil {
+			return fmt.Errorf("evaluate source policy for reused child %s: %w", child, err)
+		}
+	}
+	return nil
+}
+
 // pinnedRulesDeny evaluates pinnedID against only the ALLOW and DENY rules that
 // match it but not requestedID, in policy order. Those rules decide something
 // about the pinned content itself, so their DENY must win over the requested
