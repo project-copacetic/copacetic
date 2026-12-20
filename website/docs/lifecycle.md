@@ -56,7 +56,11 @@ Each entry describes `state: input` and includes `image`, `platform`, an optiona
 
 ## Lifecycle plugin contract
 
-For `--lifecycle-providers contoso`, install an executable named `copa-lifecycle-contoso`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`; `endoflife`, `depsdev` and `none` are reserved. Plugins manage their own credentials and configuration. Copa invokes the executable once per uncached batch, with OS checks first. A lookup has at most 15 seconds, subject to the remaining lifecycle budget. On Unix, helpers in the plugin’s process group are stopped when the plugin exits, even on success. Read one JSON object on stdin, write only JSON to stdout and send diagnostics to stderr. Requests contain one OCI platform, an optional distribution and components without local paths:
+For `--lifecycle-providers contoso`, install an executable named `copa-lifecycle-contoso`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`; `endoflife`, `depsdev` and `none` are reserved. Plugins manage their own credentials and configuration. Copa runs the plugin locally once per uncached batch, with OS checks first.
+
+Each lookup has at most 15 seconds, subject to the remaining lifecycle budget. **Plugin authors should avoid spawning long-lived child processes.** On Unix, including Linux and macOS, Copa stops helpers in the plugin’s process group when the plugin exits, even on success. On Windows, a timeout stops only the plugin process that Copa started. Its descendants can keep running after the timeout.
+
+Read one JSON object on stdin, write only JSON to stdout and send diagnostics to stderr. Requests contain one OCI platform, an optional distribution and components without local paths:
 
 ```json
 {
