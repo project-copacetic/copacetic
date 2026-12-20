@@ -18,6 +18,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/lifecycle"
+	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -25,14 +26,15 @@ import (
 )
 
 type lifecycleTarget struct {
-	platform     *types.PatchPlatform
-	image        string
-	updates      *unversioned.UpdateManifest
-	policy       error
-	checked      bool
-	configDigest digest.Digest
-	config       *buildkit.Config
-	nativeChisel bool
+	platform         *types.PatchPlatform
+	image            string
+	localRoot, child digest.Digest
+	updates          *unversioned.UpdateManifest
+	policy           error
+	checked          bool
+	configDigest     digest.Digest
+	config           *buildkit.Config
+	nativeChisel     bool
 }
 
 type lifecycleTargets []*lifecycleTarget
@@ -57,6 +59,61 @@ func (t *lifecycleTarget) hasReportOS() bool {
 	return t.canVerifyReport() && t.matchesReport()
 }
 
+// CheckReusedImageOS applies the OS gate to an existing bulk target. Never
+// run a patch or reparse a report that could have changed since skip selection.
+func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversioned.UpdateManifest) error {
+	if !opts.ExitOnEOL {
+		return nil
+	}
+	if !clean.Empty() {
+		return errors.New("expected a clean report for image reuse")
+	}
+	if err := lifecycle.ValidateEndpoint(lifecycleEndpoint(opts)); err != nil {
+		return err
+	}
+	if err := report.ValidatePlatformOS(clean, LINUX); err != nil {
+		return err
+	}
+	image, err := policyImageReference(ctx, opts.Image)
+	if err != nil {
+		return err
+	}
+	job := *opts
+	job.Image = image
+	// A reused tag can name an entire index even when the clean report
+	// describes only one child. Use the report platform only if discovery
+	// is unavailable; the builder may have access that the client lacks.
+	var selected []types.PatchPlatform
+	if len(opts.Platforms) == 0 {
+		lookup, cancel := context.WithTimeout(ctx, lifecycleTimeout(opts.Timeout)/2)
+		selected, err = discoverPlatformsForOptions(lookup, &job)
+		cancel()
+		if err != nil {
+			log.Warnf("Could not discover platforms for %s: %v; checking the report platform", image, err)
+		}
+		if len(selected) == 0 {
+			p, err := resolveSingleReportPlatformWithUpdates(nil, clean)
+			if err != nil {
+				return err
+			}
+			selected = append(selected, p)
+		}
+	} else {
+		for _, name := range opts.Platforms {
+			p, err := resolveSingleReportPlatformWithUpdates([]string{name}, clean)
+			if err != nil {
+				return err
+			}
+			selected = append(selected, p)
+		}
+	}
+	targets := make(lifecycleTargets, 0, len(selected))
+	for i := range selected {
+		targets = append(targets, &lifecycleTarget{platform: &selected[i], image: image, updates: clean})
+	}
+	return lifecyclePreflight(ctx, &job, nil, targets)
+}
+
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
 	if !opts.ExitOnEOL {
 		return nil
@@ -66,7 +123,7 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 		p := &platforms[i]
 		in := inputs[buildkit.PlatformKey(p.Platform)]
 		if !p.ShouldPreserve {
-			targets = append(targets, &lifecycleTarget{platform: p, image: in.image, updates: in.updates})
+			targets = append(targets, &lifecycleTarget{platform: p, image: in.image, updates: in.updates, localRoot: in.localRoot, child: in.digest})
 		}
 	}
 	if err := lifecyclePreflight(ctx, opts, nil, targets); err != nil {
@@ -188,7 +245,7 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 	if t.configDigest == "" && t.canVerifyReport() {
 		if opts.OCISource != nil {
 			t.configDigest, _ = opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
-		} else {
+		} else if t.localRoot == "" {
 			t.verifyRegistryReport(ctx, opts.Image)
 		}
 	}
@@ -236,6 +293,13 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 	p := &t.platform.Platform
 	source := opts.OCISource
 	if source == nil {
+		// Unnamed local children are not necessarily resolvable by digest
+		// until this gateway has seen the original local name.
+		if t.localRoot != "" {
+			if err := primeLocalSourceWithClient(ctx, c, opts.Image, t.localRoot, t.child, p); err != nil {
+				return nil, err
+			}
+		}
 		return buildkit.ReadSuppliedImage(ctx, c, t.image, p)
 	}
 	data, err := source.ResolveImageConfig(ctx, c, p)

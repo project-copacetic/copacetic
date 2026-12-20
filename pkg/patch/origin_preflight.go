@@ -17,6 +17,7 @@ type platformPatchInput struct {
 	image       string
 	locator     string
 	digest      digest.Digest
+	localRoot   digest.Digest // Nonempty for a captured daemon source.
 	annotations map[string]string
 	updates     *unversioned.UpdateManifest
 	reportErr   error

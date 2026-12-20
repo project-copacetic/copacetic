@@ -187,6 +187,8 @@ Restrictions in bulk mode:
 
 Copa can skip re-patching images that already have patched versions with no fixable vulnerabilities. This saves time and compute in scheduled/CI environments.
 
+With `--exit-on-eol`, Copa checks the OS of the **existing patched tag** before reusing it, even when the report has no fixes. A confirmed EOL result fails that image and prevents publication of any wrapper chart that depends on it. With `--ignore-errors`, other images can still be patched, but the command returns the policy error.
+
 :::note
 Reports first decide **whether** an existing output can be skipped. In the
 current implementation, the report directory is also forwarded to jobs that

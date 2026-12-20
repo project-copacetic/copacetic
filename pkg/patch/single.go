@@ -230,6 +230,12 @@ func patchSingleArchImageWithSourceAndUpdates(
 
 	connect, release := target.reserveReportTime(ctx, opts)
 	bkClient, err := bkNewClient(connect, bkOpts)
+	if err == nil {
+		defer bkClient.Close()
+		// Worker discovery is part of connecting: reserve report fallback time
+		// even if ListWorkers stalls after the client was created.
+		err = validateBuildkitPlatformSupport(connect, bkClient, targetPlatform)
+	}
 	release()
 	if err != nil {
 		if !multiPlatform && opts.ExitOnEOL && target.canVerifyReport() {
@@ -239,14 +245,6 @@ func patchSingleArchImageWithSourceAndUpdates(
 			target.reportOnly(fallback, opts)
 			return nil, errors.Join(err, target.policy)
 		}
-		return nil, err
-	}
-	defer bkClient.Close()
-
-	// Validate against the selected BuildKit workers instead of the Copa host.
-	// Remote and multi-node builders may support the target natively or through
-	// worker-side emulation even when the client machine does not.
-	if err := validateBuildkitPlatformSupport(ctx, bkClient, targetPlatform); err != nil {
 		return nil, err
 	}
 

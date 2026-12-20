@@ -88,10 +88,12 @@ func TestPatchChartCannotPublishAfterLifecycleRejection(t *testing.T) {
 		return &helm.Chart{Metadata: helm.Metadata{Name: "app", Version: "1"}, Values: map[string]any{"image": map[string]any{"repository": "redis", "tag": "7.0"}}, Archive: []byte("chart")}, nil
 	}
 	helm.RenderChart = func(context.Context, *helm.Chart) (string, error) {
-		return testRedisManifest + "        - image: worker:1.0\n", nil
+		return testRedisManifest + "        - image: worker:1.0\n        - image: api:2.0\n", nil
 	}
+	var tried []string
 	patchImage = func(_ context.Context, opts *types.Options) error {
-		if opts.Image == "worker:1.0" {
+		tried = append(tried, opts.Image)
+		if len(tried) <= 2 {
 			return types.ErrLifecyclePolicy
 		}
 		return nil
@@ -105,5 +107,7 @@ func TestPatchChartCannotPublishAfterLifecycleRejection(t *testing.T) {
 		ChartRegistry: "oci://example.org/patched", Push: true, IgnoreError: true, ExitOnEOL: true,
 	})
 	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
-	require.ErrorContains(t, err, "worker:1.0")
+	require.ElementsMatch(t, []string{"redis:7.0", "worker:1.0", "api:2.0"}, tried)
+	require.ErrorContains(t, err, tried[0])
+	require.ErrorContains(t, err, tried[1])
 }

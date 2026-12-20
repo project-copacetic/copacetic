@@ -229,6 +229,9 @@ func patchPreparedMultiPlatformImage(
 			input.image = sourceImages[key]
 			input.locator = multiPlatformBaseImageLocator(image, source.Current, sourceImages[key])
 			input.digest = sourceDescriptors[key].Digest
+			if !source.Current.Registry {
+				input.localRoot = capturedRoot
+			}
 			input.annotations = sourceAnnotations[key]
 		}
 		patchInputs[key] = input

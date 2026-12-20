@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
 	"github.com/project-copacetic/copacetic/pkg/helm"
+	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
@@ -486,39 +487,8 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 				// Evaluate whether patching is needed and resolve the final tag
 				// Use targetRepo for skip detection (queries the registry where patched images are pushed)
 				action := evaluatePatchAction(targetRepo, targetTag, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel)
-				if action.ShouldSkip {
-					resolvedTag := action.ResolvedTag
-					if resolvedTag == "" {
-						resolvedTag = targetTag
-					}
-					mu.Lock()
-					results = append(results, patchJobStatus{
-						Name:    spec.Name,
-						Source:  imageWithTag,
-						Target:  fmt.Sprintf("%s:%s", targetRepo, resolvedTag),
-						Status:  "Skipped",
-						Details: action.Reason,
-					})
-					imageMappings = append(imageMappings, ChartImageMapping{
-						ChartName: spec.Name, OriginalRepo: spec.Image, OriginalTag: tag,
-						PatchedRepo: targetRepo, PatchedTag: resolvedTag,
-					})
-					mu.Unlock()
-					log.Debugf("[Worker %d] --> Skipping patch for %s: %s", workerID, imageWithTag, action.Reason)
-					continue
-				}
-
-				// Use the resolved tag (may be version-bumped)
 				finalTag := action.ResolvedTag
-				if finalTag == "" {
-					finalTag = targetTag
-				}
-
-				log.Debugf("[Worker %d] --> Starting patch for %s with tag %s", workerID, imageWithTag, finalTag)
-
-				// Build the full patched image reference using target repository
 				patchedImageRef := fmt.Sprintf("%s:%s", targetRepo, finalTag)
-
 				jobOpts := *opts // Shallow copy of the global options
 				jobOpts.Image = imageWithTag
 				jobOpts.PatchedTag = patchedImageRef
@@ -526,8 +496,17 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 				jobOpts.Suffix = ""
 				jobOpts.ChiselRelease = resolveChiselRelease(config.ChiselRelease, spec.ChiselRelease)
 
-				// Execute the patch operation.
-				err = patchImage(ctx, &jobOpts)
+				if action.CleanReport != nil {
+					// The report describes the tag we would reuse, not the source.
+					jobOpts.Image = patchedImageRef
+					err = patch.CheckReusedImageOS(ctx, &jobOpts, action.CleanReport)
+					if err != nil {
+						err = fmt.Errorf("check existing image %s: %w", patchedImageRef, err)
+					}
+				} else {
+					log.Debugf("[Worker %d] --> Starting patch for %s with tag %s", workerID, imageWithTag, finalTag)
+					err = patchImage(ctx, &jobOpts)
+				}
 				mu.Lock()
 				jobResult := patchJobStatus{
 					Name:   spec.Name,
@@ -541,7 +520,12 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 					errChan <- err
 					log.Errorf("Failed to patch %s: %v", imageWithTag, err)
 				} else {
-					jobResult.Status = "Patched"
+					if action.CleanReport != nil {
+						jobResult.Status = "Skipped"
+						jobResult.Details = action.Reason
+					} else {
+						jobResult.Status = "Patched"
+					}
 					imageMappings = append(imageMappings, ChartImageMapping{
 						ChartName:    spec.Name,
 						OriginalRepo: spec.Image,

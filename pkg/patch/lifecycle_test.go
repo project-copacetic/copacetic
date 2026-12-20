@@ -391,3 +391,87 @@ func TestReportsDoNotEnablePreflight(t *testing.T) {
 	}
 	require.Empty(t, bk.solveOpts)
 }
+
+func TestLifecyclePrimesLocalChildBeforeOSRead(t *testing.T) {
+	const image = "example.invalid/local:built"
+	root, child := digest.FromString("local index"), digest.FromString("unnamed child")
+	pinned := "example.invalid/local@" + child.String()
+	cfg := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
+	opts := &types.Options{Image: image, Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: "https://mirror.invalid/products"}
+	var requests lifecycleTestMirror
+	original := http.DefaultTransport
+	http.DefaultTransport = &requests
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, tc := range []struct {
+		name     string
+		resolved digest.Digest
+		valid    bool
+	}{
+		{"index", root, true}, {"child", child, true}, {"moved tag", digest.FromString("moved"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := new(mocks.MockGWClient)
+			prime := gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, tc.resolved, cfg, nil).Once()
+			target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, image: pinned, localRoot: root, child: child}
+			if !tc.valid {
+				_, err := suppliedConfig(t.Context(), gateway, target, opts)
+				require.ErrorContains(t, err, "changed after capture")
+				gateway.AssertExpectations(t)
+				return
+			}
+			gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return(pinned, child, cfg, nil).NotBefore(prime)
+			ref := new(mocks.MockReference)
+			gateway.On("Solve", mock.Anything, mock.Anything).Return(&gw.Result{Ref: ref}, nil)
+			data := []byte("ID=ubuntu\nVERSION_ID=20.04\n")
+			ref.On("StatFile", mock.Anything, gw.StatRequest{Path: "/etc/os-release"}).Return(&fstypes.Stat{Size: int64(len(data))}, nil)
+			ref.On("ReadFile", mock.Anything, mock.Anything).Return(data, nil)
+			require.ErrorIs(t, lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target}), types.ErrLifecyclePolicy)
+			gateway.AssertExpectations(t)
+			ref.AssertExpectations(t)
+		})
+	}
+	require.EqualValues(t, 2, requests.Load())
+}
+
+func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
+	oldWorkers, oldClient, transport := listWorkers, bkNewClient, http.DefaultTransport
+	t.Cleanup(func() { listWorkers, bkNewClient, http.DefaultTransport = oldWorkers, oldClient, transport })
+	source := openSolveTestSource(t)
+	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+	require.NoError(t, err)
+	bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+		return client.New(ctx, "unix://"+t.TempDir()+"/offline.sock")
+	}
+	var requests lifecycleTestMirror
+	http.DefaultTransport = &requests
+	opts := &types.Options{
+		OCISource: source, PatchedTag: "example.org/a:patched", Report: "parsed", PkgTypes: "os",
+		Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: "https://mirror.invalid/products",
+	}
+	updates := &unversioned.UpdateManifest{
+		ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+		OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}},
+	}
+	failure := errors.New("worker list unavailable")
+	for _, stall := range []bool{false, true} {
+		listWorkers = func(ctx context.Context, _ *client.Client) ([]*client.WorkerInfo, error) {
+			if stall {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return nil, failure
+		}
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		result, err := patchSingleArchImageWithUpdates(parent, opts, platform, false, nil, updates)
+		cancel()
+		require.Nil(t, result)
+		require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+		if stall {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		} else {
+			require.ErrorIs(t, err, failure)
+		}
+	}
+	require.EqualValues(t, 2, requests.Load())
+}
