@@ -246,3 +246,25 @@ func TestCheckEOSLRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckEOSLUsesCanonicalPublicRoutes(t *testing.T) {
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	for _, tc := range []struct{ distro, version, route string }{
+		{"alpine", "3.18.4", "alpine-linux/releases/3.18"},
+		{"redhat", "8.9", "rhel/releases/8"},
+		{"rocky", "8.9", "rocky-linux/releases/8"},
+		{"alma", "8.9", "almalinux/releases/8"},
+	} {
+		t.Run(tc.distro, func(t *testing.T) {
+			http.DefaultTransport = eolTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://endoflife.date/api/v1/products/"+tc.route, r.URL.String())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"result":{"isEol":true,"eolFrom":"2025-05-09"}}`))}, nil
+			})
+			eol, date, err := CheckEOSL(tc.distro, tc.version)
+			require.NoError(t, err)
+			require.True(t, eol)
+			require.Equal(t, "2025-05-09", date)
+		})
+	}
+}

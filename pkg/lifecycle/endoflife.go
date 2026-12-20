@@ -101,13 +101,13 @@ func (p *endOfLifeProvider) release(ctx context.Context, route eolRoute) (eolRel
 	return response.Result, err
 }
 
-// CheckEOSL preserves the single-route and maintenance policy of utils.CheckEOSL.
+// CheckEOSL retains the advisory maintenance policy and makes one release lookup.
 func CheckEOSL(base, name, version string) (bool, string, error) {
 	if name == "" || version == "" {
 		return false, "", errors.New("internal error: OS type and version must be provided for EOL check")
 	}
-	legacy, _ := productRoutes(strings.ToLower(name), strings.ToLower(version))
-	if !legacySegment.MatchString(legacy.product) || !legacySegment.MatchString(legacy.cycle) {
+	route, canonical := productRoutes(strings.ToLower(name), strings.ToLower(version))
+	if !legacySegment.MatchString(route.product) || !legacySegment.MatchString(route.cycle) {
 		log.Warn("Unable to determine OS product and version; skipping EOL check")
 		return false, "Normalization Failed", nil
 	}
@@ -115,13 +115,18 @@ func CheckEOSL(base, name, version string) (bool, string, error) {
 	if err != nil {
 		return false, "", err
 	}
+	// The public service redirects old names to different paths. Request
+	// the canonical release directly; keep the original routes for mirrors.
+	if p.base == DefaultEOLAPIBaseURL && canonical.product != "" {
+		route = canonical
+	}
 	// Four backoffs (15s total) plus a final request.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second+p.client.Timeout)
 	defer cancel()
-	r, err := p.release(ctx, legacy)
+	r, err := p.release(ctx, route)
 	switch {
 	case errors.Is(err, errProviderNotFound):
-		log.Warnf("EOL Check: OS/Version %s/%s not found in the database (404).", legacy.product, legacy.cycle)
+		log.Warnf("EOL Check: OS/Version %s/%s not found in the database (404).", route.product, route.cycle)
 		return false, "Not in EOL DB", nil
 	case errors.Is(err, errProviderRateLimited), ctx.Err() != nil:
 		return false, "API Rate Limited", errors.New("rate limited by EOL API, retry timeout exceeded")
