@@ -24,7 +24,7 @@ Copa sends known product and release cycles, not package names, image names or l
 
 The scanner-only check does not inspect the filesystem for applications or prove which files belong to a distribution. A missing inventory is a coverage gap, not evidence of support.
 
-Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
+Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. For Go modules, Copa preserves the case of the full module path from Trivy’s `Name` when it agrees with the lowercased PURL. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
 
 If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive. If registry discovery fails during bulk reuse, the report records `platform: unknown` and a coverage gap instead of assigning the scanner’s observations to an unverified image.
 

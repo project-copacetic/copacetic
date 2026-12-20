@@ -42,7 +42,7 @@ func (c *Component) packageIdentity() string { return cmp.Or(c.catalogPURL, c.PU
 
 // Catalog entries (no observed version) must identify a whole package.
 func eolPackageKey(raw, version string) (packageKey, bool) {
-	p, err := packageurl.FromString(raw)
+	p, err := parsePackageURL(raw)
 	if err != nil || cmp.Or(p.Version, version) != version || (version == "" && p.Subpath != "") {
 		return packageKey{}, false
 	}

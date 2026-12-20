@@ -75,6 +75,18 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 	if entry.Version != "" && entry.Version != p.Version {
 		return lifecycle.Component{}, false
 	}
+	// Trivy lowercases both parts of a Go PURL. Recover the case-sensitive
+	// module path only when the full scanner name agrees with that PURL.
+	if p.Type == packageurl.TypeGolang && entry.Name != "" {
+		ns, name, ok := strings.CutLast(entry.Name, "/")
+		if !ok {
+			ns, name = "", entry.Name
+		}
+		if !strings.EqualFold(ns, p.Namespace) || !strings.EqualFold(name, p.Name) {
+			return lifecycle.Component{}, false
+		}
+		p.Namespace, p.Name = ns, name
+	}
 	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, Evidence: "Trivy package inventory"}
 	if entry.Path != "" {
 		c.Paths = []string{path.Join("/", entry.Path)}

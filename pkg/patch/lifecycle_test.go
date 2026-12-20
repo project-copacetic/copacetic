@@ -1021,6 +1021,33 @@ func TestLifecycleTrivyPackageNames(t *testing.T) {
 	}
 }
 
+func TestLifecycleGoModuleCase(t *testing.T) {
+	const (
+		mixed = "example.org/Team/Lib"
+		lower = "example.org/team/lib"
+	)
+	// Trivy lowercases the PURL, not the module path in the Name field.
+	purl := parsedPURL(t, "pkg:golang/"+lower+"@v1.2.3")
+	target := &lifecycleTarget{
+		verifiedReport: true,
+		result:         lifecycle.NewResult("sample", "linux/amd64"),
+		updates: &unversioned.UpdateManifest{Packages: []unversioned.ReportPackage{
+			{PURL: purl, Name: mixed},
+			{PURL: purl, Name: lower},
+			{PURL: purl, Name: "example.org/Other/Lib"},
+			{PURL: purl, Name: "Lib"},
+		}},
+	}
+	components := target.reportInventory()
+	require.Len(t, components, 2)
+	require.Equal(t, mixed, components[0].Name)
+	require.Equal(t, "pkg:golang/"+mixed+"@v1.2.3", components[0].PURL)
+	require.Equal(t, lower, components[1].Name)
+	require.Equal(t, "pkg:golang/"+lower+"@v1.2.3", purl.ToString())
+	require.Len(t, target.result.Gaps, 1)
+	require.Contains(t, target.result.Gaps[0], "Skipped 2")
+}
+
 func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
 	for _, tt := range []struct {
 		purl, version string
