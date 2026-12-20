@@ -187,7 +187,9 @@ Restrictions in bulk mode:
 
 Copa can skip re-patching images that already have patched versions with no fixable vulnerabilities. This saves time and compute in scheduled/CI environments.
 
-With `--exit-on-eol`, Copa checks the OS of the **existing patched tag** before reusing it, even when the report has no fixes. Platform discovery and the OS check share one [lifecycle timeout](./faq.md#how-does-copa-check-for-eol-status). A confirmed EOL result fails that image and prevents publication of any wrapper chart that depends on it. If a BuildKit source policy converts the existing tag to another image reference, Copa rejects reuse rather than checking the replacement and publishing a chart that still names the original tag. With `--ignore-errors`, other images can still be patched, but the command returns the policy error.
+With `--exit-on-eol`, Copa resolves the **existing patched tag** in the output registry and checks each selected, supported platform by digest, even when the report has no fixes. A local image with the same tag cannot substitute for the published image. Registry discovery and the OS checks share one [lifecycle timeout](./faq.md#how-does-copa-check-for-eol-status).
+
+Copa rejects reuse if it confirms OS EOL or a BuildKit source policy substitutes another image. It does not publish a wrapper chart that depends on the rejected tag. With `--ignore-errors`, other images can still be patched, but the command returns the policy error.
 
 :::note
 Reports first decide **whether** an existing output can be skipped. In the

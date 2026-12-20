@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/containerd/platforms"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/client/llb"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
@@ -31,6 +32,7 @@ type lifecycleTarget struct {
 	platform         *types.PatchPlatform
 	image            string
 	localRoot, child digest.Digest
+	registryChild    *ispec.Descriptor
 	updates          *unversioned.UpdateManifest
 	policy           error
 	checked          bool
@@ -82,35 +84,57 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if image != opts.Image {
 		return types.ErrImageReuseConversion
 	}
-	// A clean report can cover only one child of the reused index. Leave
-	// at least half the original budget for checking the selected platforms.
-	var selected []types.PatchPlatform
-	if len(opts.Platforms) == 0 {
-		lookup, cancel := context.WithTimeout(ctx, time.Until(deadline)/2)
-		selected, err = discoverPlatformsForOptions(lookup, opts)
-		cancel()
+	requested := make(map[string]bool, len(opts.Platforms))
+	for _, selector := range opts.Platforms {
+		p, err := resolveSingleReportPlatformWithUpdates([]string{selector}, clean)
 		if err != nil {
-			log.Warnf("Could not discover platforms for %s: %v; checking the report platform", image, err)
+			return err
 		}
-		if len(selected) == 0 {
-			p, err := resolveSingleReportPlatformWithUpdates(nil, clean)
-			if err != nil {
-				return err
-			}
-			selected = append(selected, p)
-		}
-	} else {
-		for _, name := range opts.Platforms {
-			p, err := resolveSingleReportPlatformWithUpdates([]string{name}, clean)
-			if err != nil {
-				return err
-			}
-			selected = append(selected, p)
-		}
+		requested[platforms.Format(p.Platform)] = true
 	}
-	targets := make(lifecycleTargets, 0, len(selected))
-	for i := range selected {
-		targets = append(targets, &lifecycleTarget{platform: &selected[i], image: image, updates: clean})
+	// The output tag names a registry object, not the client's local cache.
+	// Capture it once, then give both BuildKit and the fallback immutable children.
+	ref, err := name.ParseReference(image)
+	if err != nil {
+		return err
+	}
+	lookup, cancel := context.WithTimeout(ctx, time.Until(deadline)/2)
+	defer cancel()
+	manifests, err := registryOutputManifests(lookup, ref)
+	if err != nil {
+		log.Warnf("Could not verify OS support for registry output %s: %v", image, err)
+		return ctx.Err()
+	}
+	var targets lifecycleTargets
+	for i := range manifests {
+		desc := &manifests[i]
+		if !v1types.MediaType(desc.MediaType).IsImage() || (desc.ArtifactType != "" && !v1types.MediaType(desc.ArtifactType).IsConfig()) {
+			continue
+		}
+		if err := desc.Digest.Validate(); err != nil {
+			return fmt.Errorf("invalid registry child digest: %w", err)
+		}
+		child := ref.Context().Digest(desc.Digest.String()).Name()
+		if desc.Platform == nil {
+			desc.Platform, err = registryChildPlatform(lookup, child, desc)
+			if err != nil {
+				log.Warnf("OS support unknown for %s: cannot identify registry platform: %v", child, err)
+				continue
+			}
+		}
+		if desc.Platform.OS == "" || !isSupportedPatchPlatform(desc.Platform) {
+			continue
+		}
+		p := platforms.Normalize(*desc.Platform)
+		if len(requested) > 0 && !requested[platforms.Format(p)] {
+			continue
+		}
+		targets = append(targets, &lifecycleTarget{
+			platform: &types.PatchPlatform{Platform: p}, image: child, registryChild: desc, updates: clean,
+		})
+	}
+	if len(targets) == 0 {
+		log.Warnf("No selected supported platforms in registry output %s; OS support is unknown", image)
 	}
 	return targets.preflight(ctx, opts, nil, deadline)
 }
@@ -251,11 +275,14 @@ func (t *lifecycleTarget) reserveReportTime(ctx context.Context, opts *types.Opt
 
 func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 	if !t.verifiedReport && t.canVerifyReport() {
-		if opts.OCISource != nil {
+		switch {
+		case opts.OCISource != nil:
 			// Layout selection already verified the config against its platform.
 			id, err := opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
 			t.verifiedReport = err == nil && id.String() == t.updates.ImageID
-		} else if t.localRoot == "" {
+		case t.registryChild != nil:
+			t.verifyRegistryChild(ctx, t.image, t.registryChild)
+		case t.localRoot == "":
 			t.verifyRegistryReport(ctx, opts.Image)
 		}
 	}
@@ -283,24 +310,16 @@ func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string
 	if err != nil {
 		return
 	}
+	t.verifyRegistryChild(ctx, child, desc)
+}
+
+func (t *lifecycleTarget) verifyRegistryChild(ctx context.Context, child string, desc *ispec.Descriptor) {
 	manifest, fetched, err := readCapturedManifest(ctx, child, desc)
-	if err != nil || !fetched.MediaType.IsImage() {
+	if err != nil || manifest.Config.Digest.String() != t.updates.ImageID {
 		return
 	}
-	// Only read the config blob of the verified child. A single-manifest
-	// descriptor can carry the requested platform rather than the actual one.
-	const maxConfigSize = 4 << 20
-	cfg := manifest.Config
-	if !v1types.MediaType(cfg.MediaType).IsConfig() || cfg.Size <= 0 || cfg.Size > maxConfigSize ||
-		cfg.Digest.Validate() != nil || cfg.Digest.String() != t.updates.ImageID {
-		return
-	}
-	img, err := fetched.Image()
-	if err != nil {
-		return
-	}
-	data, err := img.RawConfigFile()
-	t.verifiedReport = err == nil && int64(len(data)) == cfg.Size && t.matchesReport(data)
+	data, err := registryImageConfig(fetched, &manifest.Config)
+	t.verifiedReport = err == nil && t.matchesReport(data)
 }
 
 func (t *lifecycleTarget) matchesPlatform(p *ispec.Platform) bool {
@@ -327,6 +346,9 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 	p := &t.platform.Platform
 	source := opts.OCISource
 	if source == nil {
+		if t.registryChild != nil {
+			return buildkit.ReadSuppliedImageWithMode(ctx, c, t.image, p, llb.ResolveModeForcePull)
+		}
 		// Unnamed local children are not necessarily resolvable by digest
 		// until this gateway has seen the original local name.
 		if t.localRoot != "" {
@@ -418,20 +440,26 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os 
 		report := t.updates.Metadata.OS
 		if os == nil {
 			os = &common.OSInfo{Type: report.Type}
-		} else if !lifecycle.SameOSFamily(os.Type, report.Type) {
+		} else if !lifecycle.SameOSFamily(os.Type, lifecycleOSType(report.Type)) {
 			log.Warnf("OS EOL status unknown for %s: image and report distributions disagree", platform)
 			return
 		}
 		os.Version = report.Version
 	}
-	name := strings.ToLower(strings.TrimSpace(os.Type))
-	if name != "rhel" {
-		name = utils.CanonicalOSType(name)
-	}
+	name := lifecycleOSType(os.Type)
 	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, os.Version)
 	if err != nil {
 		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, os.Version, platform, err)
 	} else if eol {
 		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, os.Version, platform)
 	}
+}
+
+// Compare the same canonical scanner spellings we use for release lookups.
+func lifecycleOSType(raw string) string {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "rhel" {
+		return name
+	}
+	return utils.CanonicalOSType(name)
 }

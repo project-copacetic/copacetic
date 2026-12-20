@@ -109,6 +109,72 @@ func captureSourceAnnotationsWith(
 	return buildkit.MergeImageSourceAnnotations(annotations, manifest.Annotations)
 }
 
+// registryOutputManifests resolves the published tag directly. A standalone
+// manifest has no parent descriptor to supply its platform, so read its config.
+func registryOutputManifests(ctx context.Context, ref name.Reference) ([]specs.Descriptor, error) {
+	root, err := remote.Get(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if root.MediaType.IsIndex() {
+		var index specs.Index
+		if err := json.Unmarshal(root.Manifest, &index); err != nil {
+			return nil, err
+		}
+		return index.Manifests, nil
+	}
+	var manifest specs.Manifest
+	if err := json.Unmarshal(root.Manifest, &manifest); err != nil {
+		return nil, err
+	}
+	platform, err := registryConfigPlatform(root, &manifest.Config)
+	if err != nil {
+		return nil, err
+	}
+	return []specs.Descriptor{{MediaType: string(root.MediaType), Digest: digest.Digest(root.Digest.String()), Size: root.Size, Platform: platform}}, nil
+}
+
+// OCI indexes need not specify a platform on every child. Never infer one
+// from the report or the client's default platform.
+func registryChildPlatform(ctx context.Context, child string, desc *specs.Descriptor) (*specs.Platform, error) {
+	manifest, fetched, err := readCapturedManifest(ctx, child, desc)
+	if err != nil {
+		return nil, err
+	}
+	return registryConfigPlatform(fetched, &manifest.Config)
+}
+
+func registryConfigPlatform(fetched *remote.Descriptor, cfg *specs.Descriptor) (*specs.Platform, error) {
+	data, err := registryImageConfig(fetched, cfg)
+	if err != nil {
+		return nil, err
+	}
+	var platform specs.Platform
+	if err := json.Unmarshal(data, &platform); err != nil {
+		return nil, err
+	}
+	return &platform, nil
+}
+
+func registryImageConfig(fetched *remote.Descriptor, cfg *specs.Descriptor) ([]byte, error) {
+	const maxConfigSize = 4 << 20
+	if !fetched.MediaType.IsImage() || !v1types.MediaType(cfg.MediaType).IsConfig() || cfg.Size <= 0 || cfg.Size > maxConfigSize || cfg.Digest.Validate() != nil {
+		return nil, fmt.Errorf("invalid image config descriptor for %s", fetched.Digest)
+	}
+	img, err := fetched.Image()
+	if err != nil {
+		return nil, err
+	}
+	data, err := img.RawConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != cfg.Size || cfg.Digest.Algorithm().FromBytes(data) != cfg.Digest {
+		return nil, fmt.Errorf("image config does not match registry manifest %s", fetched.Digest)
+	}
+	return data, nil
+}
+
 func readCapturedManifest(ctx context.Context, child string, descriptor *specs.Descriptor) (*specs.Manifest, *remote.Descriptor, error) {
 	ref, err := name.NewDigest(child)
 	if err != nil {

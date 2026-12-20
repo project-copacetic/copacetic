@@ -328,3 +328,86 @@ func TestLifecycleOfflineBuilderUsesRegistryConfigPlatform(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
+	// The output registry has a second platform that the daemon does not.
+	var localReads atomic.Int32
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/images/") {
+			localReads.Add(1)
+		}
+		w.Header().Set("API-Version", "1.52")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"Os":"linux","Architecture":"amd64"}`)
+	}))
+	defer daemon.Close()
+	t.Setenv("DOCKER_HOST", "tcp://"+daemon.Listener.Addr().String())
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_API_VERSION", "1.52")
+	reg := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer reg.Close()
+	ref, err := name.NewTag(reg.Listener.Addr().String()+"/fixture/reuse:patched", name.Insecure)
+	require.NoError(t, err)
+	var children []mutate.IndexAddendum
+	var amd v1.Image
+	report := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "arm64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}}}
+	for _, arch := range []string{"amd64", "arm64", "loong64"} {
+		p := &v1.Platform{OS: "linux", Architecture: arch}
+		img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: p.OS, Architecture: arch})
+		require.NoError(t, err)
+		children = append(children, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: p}})
+		if arch == "arm64" {
+			id, err := img.ConfigName()
+			require.NoError(t, err)
+			report.ImageID = id.String()
+		}
+		if arch == "amd64" {
+			amd = img
+		}
+	}
+	index := mutate.AppendManifests(empty.Index, children...)
+	unlabelled := children[1]
+	unlabelled.Platform = nil
+	missingPlatform := mutate.AppendManifests(empty.Index, children[0], unlabelled)
+	m, err := missingPlatform.IndexManifest()
+	require.NoError(t, err)
+	require.Nil(t, m.Manifests[1].Platform)
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ubuntu/releases/20.04" {
+			t.Errorf("unexpected release lookup %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"result":{"isEol":true}}`)
+	}))
+	defer mirror.Close()
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+		// The tag moves between selection and the verified report fallback.
+		require.NoError(t, remote.Write(ref, amd, remote.WithContext(ctx)))
+		return nil, errors.New("unavailable builder")
+	}
+	for _, tc := range []struct {
+		name      string
+		index     v1.ImageIndex
+		platforms []string
+		block     bool
+	}{
+		{"all", index, nil, true},
+		{"arm64", index, []string{"linux/arm64"}, true},
+		{"amd64", index, []string{"linux/amd64"}, false},
+		{"platform from pinned config", missingPlatform, []string{"linux/arm64"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, remote.WriteIndex(ref, tc.index, remote.WithContext(t.Context())))
+			opts := &types.Options{ExitOnEOL: true, Image: ref.Name(), Platforms: tc.platforms, Timeout: time.Minute, EOLAPIBaseURL: mirror.URL}
+			err := CheckReusedImageOS(t.Context(), opts, report)
+			if tc.block {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.ErrorContains(t, err, "linux/arm64")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	require.Zero(t, localReads.Load(), "a registry output must never be selected from the local daemon")
+}

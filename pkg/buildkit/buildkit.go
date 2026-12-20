@@ -539,8 +539,14 @@ func withRequestedVariant(state *llb.State, configData []byte, requested *specs.
 // digest its config was resolved from, without looking up any image its
 // metadata records. It is for exporting the image unchanged.
 func ReadSuppliedImage(ctx context.Context, c gwclient.Client, userImage string, platform *specs.Platform) (*Config, error) {
+	return ReadSuppliedImageWithMode(ctx, c, userImage, platform, llb.ResolveModePreferLocal)
+}
+
+// ReadSuppliedImageWithMode applies the same resolution mode to the config
+// lookup and the filesystem source, so registry-only reads stay registry-only.
+func ReadSuppliedImageWithMode(ctx context.Context, c gwclient.Client, userImage string, platform *specs.Platform, mode llb.ResolveMode) (*Config, error) {
 	resolver := &gatewayImageResolver{ImageMetaResolver: sourceresolver.NewImageMetaResolver(c), client: c}
-	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: llb.ResolveModePreferLocal.String()}}
+	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: mode.String()}}
 	resolved, dgst, configData, err := resolver.ResolveImageConfig(ctx, userImage, resolveOpt)
 	if err != nil {
 		return nil, err
@@ -558,7 +564,7 @@ func ReadSuppliedImage(ctx context.Context, c gwclient.Client, userImage string,
 		return nil, err
 	}
 	config := &Config{ImageName: userImage, Platform: platform, ConfigData: configData, Client: c, SuppliedImage: source}
-	imageOpts := []llb.ImageOption{llb.ResolveModePreferLocal, llb.WithMetaResolver(resolver)}
+	imageOpts := []llb.ImageOption{mode, llb.WithMetaResolver(resolver)}
 	if platform != nil {
 		imageOpts = append(imageOpts, llb.Platform(*platform))
 	}

@@ -17,7 +17,10 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/client/llb/sourceresolver"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/moby/buildkit/solver/pb"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/mocks"
@@ -526,30 +529,48 @@ func TestLifecycleGatewayReportPlatform(t *testing.T) {
 }
 
 // A slow registry must not give the builder a fresh budget after discovery.
-type stalledLifecycleRegistry struct{}
+type slowLifecycleRegistry struct{ delay time.Duration }
 
-func (stalledLifecycleRegistry) RoundTrip(req *http.Request) (*http.Response, error) {
-	<-req.Context().Done()
-	return nil, req.Context().Err()
+func (r slowLifecycleRegistry) RoundTrip(req *http.Request) (*http.Response, error) {
+	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
+	if req.URL.Path == "/v2/" {
+		return response, nil
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(r.delay):
+	}
+	body := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":100,"platform":{"os":"linux","architecture":"amd64"}}]}`,
+		ispec.MediaTypeImageIndex, ispec.MediaTypeImageManifest, digest.FromString("manifest"))
+	response.Header.Set("Content-Type", ispec.MediaTypeImageIndex)
+	response.Body = io.NopCloser(strings.NewReader(body))
+	return response, nil
 }
 
 func TestLifecycleReuseSharesDiscoveryDeadline(t *testing.T) {
-	t.Setenv("DOCKER_HOST", "unix:///copa-test-no-daemon.sock")
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	oldRegistry, oldBuilder := remote.DefaultTransport, bkNewClient
 	t.Cleanup(func() { remote.DefaultTransport, bkNewClient = oldRegistry, oldBuilder })
-	remote.DefaultTransport = stalledLifecycleRegistry{}
 	synctest.Test(t, func(t *testing.T) {
 		opts := &types.Options{Image: "registry.invalid/app:patched", ExitOnEOL: true, Timeout: time.Minute}
 		clean := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}}}
 		start := time.Now()
+		remote.DefaultTransport = slowLifecycleRegistry{delay: time.Second}
 		bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
-			require.Equal(t, lifecycleTimeout(opts.Timeout)/2, time.Since(start))
+			require.Equal(t, time.Second, time.Since(start))
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
 		require.Equal(t, lifecycleTimeout(opts.Timeout), time.Since(start))
+		// Without a registry snapshot, never send the mutable tag to a builder.
+		remote.DefaultTransport = slowLifecycleRegistry{delay: time.Hour}
+		bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+			t.Fatal("used an unverified output")
+			return nil, nil
+		}
+		require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
 	})
 }
 
@@ -562,6 +583,10 @@ func TestLifecycleMissingVersionUsesOnlyMatchingReportFamily(t *testing.T) {
 	}{
 		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
 		{"equivalent IDs use the installed family", "NAME=\"Red Hat Enterprise Linux\"\nID=rhel\n", "rhel", "7.1", "/redhat/releases/7.1", true},
+		{"openSUSE dot alias", "ID=opensuse-leap\n", "opensuse.leap", "15.4", "/opensuse-leap/releases/15.4", true},
+		{"openSUSE space alias", "ID=opensuse-leap\n", "openSUSE Leap", "15.4", "/opensuse-leap/releases/15.4", true},
+		{"legacy SLES", "ID=sles\n", "SUSE Linux Enterprise Server", "15.4", "/sles/releases/15.4", true},
+		{"SLES is not Leap", "ID=sles\n", "opensuse.leap", "15.4", "", false},
 		{"different family", "ID=debian\n", "ubuntu", "20.04", "", false},
 		{"unknown distribution", "ID=wolfi\n", "ubuntu", "20.04", "", false},
 		{"complete image wins", "ID=ubuntu\nVERSION_ID=24.04\n", "debian", "9", "/ubuntu/releases/24.04", false},
@@ -599,4 +624,28 @@ func TestLifecycleMissingVersionUsesOnlyMatchingReportFamily(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLifecycleReusedChildUsesRegistryForConfigAndLayers(t *testing.T) {
+	child := digest.FromString("registry arm64 child")
+	pinned := "example.invalid/app@" + child.String()
+	platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}}
+	target := &lifecycleTarget{platform: platform, image: pinned, registryChild: &ispec.Descriptor{Digest: child}}
+	gateway := new(mocks.MockGWClient)
+	mode := llb.ResolveModeForcePull.String()
+	config := []byte(`{"os":"linux","architecture":"arm64","rootfs":{"type":"layers","diff_ids":[]}}`)
+	gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.MatchedBy(func(opt sourceresolver.Opt) bool {
+		return opt.ImageOpt != nil && opt.ImageOpt.ResolveMode == mode
+	})).Return(pinned, child, config, nil)
+	cfg, err := suppliedConfig(t.Context(), gateway, target, &types.Options{Image: "example.invalid/app:patched"})
+	require.NoError(t, err)
+	def, err := cfg.ImageState.Marshal(t.Context(), llb.Platform(platform.Platform))
+	require.NoError(t, err)
+	var op pb.Op
+	require.NoError(t, op.UnmarshalVT(def.Def[0]))
+	src := op.GetSource()
+	require.NotNil(t, src)
+	require.Equal(t, "docker-image://"+pinned, src.Identifier)
+	require.Equal(t, mode, src.Attrs[pb.AttrImageResolveMode])
+	gateway.AssertExpectations(t)
 }
