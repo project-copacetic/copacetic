@@ -54,7 +54,7 @@ func cleanProductsURL(u *url.URL) bool {
 type eolRelease struct {
 	Name, EOLFrom string
 	IsEOL         *bool
-	IsMaintained  bool
+	IsMaintained  *bool
 }
 
 // ValidateEndpoint rejects a malformed mirror before attempting a patch.
@@ -74,34 +74,42 @@ func CheckOS(ctx context.Context, base, name, version string) (bool, error) {
 	if route.product == "" {
 		return false, errors.New("unknown OS release")
 	}
-	if p.base != DefaultEOLAPIBaseURL && legacy != route {
-		r, err := p.release(ctx, legacy)
-		if !errors.Is(err, errProviderNotFound) {
-			return decision(legacy, r, err)
-		}
-	}
-	r, err := p.release(ctx, route)
-	return decision(route, r, err)
-}
-
-func decision(route eolRoute, r eolRelease, err error) (bool, error) {
+	r, err := p.osRelease(ctx, legacy, route)
 	if err != nil {
 		return false, err
 	}
-	if r.IsEOL == nil || cmp.Or(r.Name, route.cycle) != route.cycle {
-		return false, errors.New("missing or mismatched OS release decision")
+	if r.IsEOL == nil {
+		return false, errors.New("missing OS release decision")
 	}
 	return *r.IsEOL, nil
+}
+
+// Mirrors may only serve the legacy route. Try a distinct canonical route
+// on that same mirror only after a 404, within the original lookup budget.
+func (p *endOfLifeProvider) osRelease(ctx context.Context, legacy, canonical eolRoute) (eolRelease, error) {
+	if canonical.product == "" {
+		return p.release(ctx, legacy) // Advisory-only legacy identifiers.
+	}
+	if p.base != DefaultEOLAPIBaseURL && legacy != canonical {
+		r, err := p.release(ctx, legacy)
+		if !errors.Is(err, errProviderNotFound) {
+			return r, err
+		}
+	}
+	return p.release(ctx, canonical)
 }
 
 func (p *endOfLifeProvider) release(ctx context.Context, route eolRoute) (eolRelease, error) {
 	var response struct{ Result eolRelease }
 	endpoint := p.base + "/" + route.product + "/releases/" + route.cycle
 	err := providerJSON(ctx, &p.client, endpoint, 1<<20, &response)
+	if err == nil && response.Result.Name != "" && response.Result.Name != route.cycle {
+		return eolRelease{}, errors.New("mismatched release cycle")
+	}
 	return response.Result, err
 }
 
-// CheckEOSL retains the advisory maintenance policy and makes one release lookup.
+// CheckEOSL warns on explicit end of maintenance as well as end of life.
 func CheckEOSL(base, name, version string) (bool, string, error) {
 	if name == "" || version == "" {
 		return false, "", errors.New("internal error: OS type and version must be provided for EOL check")
@@ -115,15 +123,10 @@ func CheckEOSL(base, name, version string) (bool, string, error) {
 	if err != nil {
 		return false, "", err
 	}
-	// The public service redirects old names to different paths. Request
-	// the canonical release directly; keep the original routes for mirrors.
-	if p.base == DefaultEOLAPIBaseURL && canonical.product != "" {
-		route = canonical
-	}
 	// Four backoffs (15s total) plus a final request.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second+p.client.Timeout)
 	defer cancel()
-	r, err := p.release(ctx, route)
+	r, err := p.osRelease(ctx, route, canonical)
 	switch {
 	case errors.Is(err, errProviderNotFound):
 		log.Warnf("EOL Check: OS/Version %s/%s not found in the database (404).", route.product, route.cycle)
@@ -132,11 +135,13 @@ func CheckEOSL(base, name, version string) (bool, string, error) {
 		return false, "API Rate Limited", errors.New("rate limited by EOL API, retry timeout exceeded")
 	case err != nil:
 		return false, "", err
+	case r.IsMaintained == nil && r.IsEOL == nil:
+		return false, "", errors.New("missing OS release decision")
 	}
 	if r.EOLFrom == "" || strings.EqualFold(r.EOLFrom, "null") {
 		r.EOLFrom = "Unknown"
 	}
-	return !r.IsMaintained || (r.IsEOL != nil && *r.IsEOL), r.EOLFrom, nil
+	return (r.IsMaintained != nil && !*r.IsMaintained) || (r.IsEOL != nil && *r.IsEOL), r.EOLFrom, nil
 }
 
 type providerStatus int

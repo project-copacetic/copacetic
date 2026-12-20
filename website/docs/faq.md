@@ -289,7 +289,7 @@ Missing evidence or an inconclusive lookup produces a warning, not a support ver
 
 Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
 
-`--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
+`--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Both advisory and enforced OS checks try the legacy mirror path first. Only an HTTP 404 triggers a second request to a distinct canonical path on that same mirror, such as `alpine-linux/releases/3.18` after `alpine/releases/3.18`.
 
 ### Retry Behavior
 
