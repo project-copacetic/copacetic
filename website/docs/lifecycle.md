@@ -36,7 +36,7 @@ The scanner-only check does not inspect the filesystem for applications or prove
 
 Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
 
-If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive.
+If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive. If registry discovery fails during bulk reuse, the report records `platform: unknown` and a coverage gap instead of assigning the scanner’s observations to an unverified image.
 
 Platform checks run concurrently. After any required pull, each check has up to 10% of the patch timeout, capped at 30 seconds, including retries. For an empty report, Copa keeps the filesystem check within that budget and reserves time to check verified OS metadata when `--exit-on-eol` is set. A failed lifecycle check does not suppress a patch error or turn an otherwise successful empty report into a failure.
 

@@ -743,7 +743,21 @@ func TestLifecycleReuseSharesDiscoveryDeadline(t *testing.T) {
 			t.Fatal("used an unverified output")
 			return nil, nil
 		}
+		run, err := lifecycle.NewRun(nil, "https://mirror.invalid/products", true)
+		require.NoError(t, err)
+		opts.Lifecycle = run
+		start = time.Now()
 		require.NoError(t, CheckReusedImageOS(t.Context(), opts, clean))
+		require.Equal(t, lifecycleTimeout(opts.Timeout)/2, time.Since(start))
+		results := readLifecycleResults(t, run)
+		require.Len(t, results, 1)
+		require.Equal(t, opts.Image, results[0].Image)
+		require.Equal(t, "unknown", results[0].Platform)
+		require.Empty(t, results[0].Digest)
+		require.Equal(t, lifecycle.NotInspected, results[0].Inspection)
+		require.NotEmpty(t, results[0].Gaps)
+		require.Empty(t, results[0].Components)
+		require.Empty(t, results[0].Findings)
 	})
 }
 
