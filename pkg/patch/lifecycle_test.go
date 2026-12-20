@@ -984,16 +984,22 @@ func TestLifecyclePinnedPatchConversion(t *testing.T) {
 	opts := &types.Options{Image: "example.invalid/app:original", ExitOnEOL: true, IgnoreError: true, Timeout: time.Minute}
 	policy := filepath.Join(t.TempDir(), "policy.json")
 	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", policy)
+	mirror := "docker-image://mirror.invalid/app@" + child.String()
+	const filesystem = `,"constraints":[{"key":"image.resolvemode","value":"local"}]`
 	for _, tc := range []struct {
-		name, constraint, replacement string
-		allow                         bool
+		name, constraint, updates string
+		allow                     bool
 	}{
-		{"metadata", "", "example.invalid/app:replacement", false},
-		{"filesystem", `,"constraints":[{"key":"image.resolvemode","value":"local"}]`, "example.invalid/app@" + digest.FromString("replacement").String(), false},
-		{"same content on mirror", "", "mirror.invalid/app@" + child.String(), true},
+		{"metadata", "", `{"identifier":"docker-image://example.invalid/app:replacement"}`, false},
+		{"filesystem", filesystem, `{"identifier":"docker-image://example.invalid/app@` + digest.FromString("replacement").String() + `"}`, false},
+		{"same content on mirror", "", `{"identifier":"` + mirror + `"}`, true},
+		{"mirror with layer limit", "", `{"identifier":"` + mirror + `","attrs":{"image.layerlimit":"1"}}`, false},
+		{"filesystem layer limit", filesystem, `{"attrs":{"image.layerlimit":"1"}}`, false},
+		{"metadata layer limit", `,"constraints":[{"key":"image.resolvemode","value":""}]`, `{"attrs":{"image.layerlimit":"1"}}`, false},
+		{"unchanged filesystem attributes", filesystem, `{"attrs":{"image.resolvemode":"local"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := fmt.Sprintf(`{"rules":[{"action":"CONVERT","selector":{"identifier":"docker-image://%s"%s},"updates":{"identifier":"docker-image://%s"}}]}`, pinned, tc.constraint, tc.replacement)
+			body := fmt.Sprintf(`{"rules":[{"action":"CONVERT","selector":{"identifier":"docker-image://%s"%s},"updates":%s}]}`, pinned, tc.constraint, tc.updates)
 			require.NoError(t, os.WriteFile(policy, []byte(body), 0o600))
 			bk := new(recordingBuildClient)
 			target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, image: pinned}
