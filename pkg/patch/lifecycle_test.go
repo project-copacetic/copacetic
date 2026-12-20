@@ -1062,21 +1062,21 @@ func TestLifecycleVerifiedTrivyInventory(t *testing.T) {
 		},
 	}
 	input.verifiedReport = input.matchesReport(cfg)
-	components := input.reportInventory()
+	components := input.reportInventory(new(lifecycle.Run))
 	require.Len(t, components, 1)
 	require.Equal(t, "org.demo/example", components[0].Name)
 	require.Equal(t, []string{"/lib/app.jar"}, components[0].Paths)
 	require.Len(t, input.result.Gaps, 1)
 	input.updates.Metadata.Config.Arch = "arm64"
 	input.verifiedReport = input.matchesReport(cfg)
-	require.Empty(t, input.reportInventory())
+	require.Empty(t, input.reportInventory(new(lifecycle.Run)))
 	input.updates.Metadata.Config.Arch = "amd64"
 	input.updates.ImageID = digest.FromString("different").String()
 	input.verifiedReport = input.matchesReport(cfg)
-	require.Empty(t, input.reportInventory())
+	require.Empty(t, input.reportInventory(new(lifecycle.Run)))
 	input.updates.ImageID = ""
 	input.verifiedReport = input.matchesReport(cfg)
-	require.Empty(t, input.reportInventory())
+	require.Empty(t, input.reportInventory(new(lifecycle.Run)))
 }
 
 func TestLifecycleOutputRespectsLayoutInput(t *testing.T) {
@@ -1097,6 +1097,8 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		updates: &unversioned.UpdateManifest{
 			ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
 			Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, "pkg:gem/Demo@1.2.3"), Name: "Demo"},
+				{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3?repository_url=custom"), Name: "Demo"},
 				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
 				{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=custom")},
 				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
@@ -1105,15 +1107,54 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 			},
 		},
 	}
-	found := target.reportInventory()
-	require.Len(t, found, 5)
+	found := target.reportInventory(new(lifecycle.Run))
+	require.Len(t, found, 6)
+	require.Len(t, target.result.Gaps, 1)
 	for _, c := range found {
 		require.True(t, c.Private, c.Name)
 	}
 }
 
+type inventoryRequestCounter struct{ atomic.Int32 }
+
+func (c *inventoryRequestCounter) RoundTrip(*http.Request) (*http.Response, error) {
+	c.Add(1)
+	return nil, errors.New("unexpected external lookup")
+}
+
+func TestLifecyclePrivateGemConflictAcrossImages(t *testing.T) {
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	requests := new(inventoryRequestCounter)
+	http.DefaultTransport = requests
+	run, err := lifecycle.NewRun([]string{"depsdev"}, "", false)
+	require.NoError(t, err)
+	assess := func(image, purl string) *lifecycle.Result {
+		target := &lifecycleTarget{
+			verifiedReport: true,
+			result:         lifecycle.NewResult(image, "linux/amd64"),
+			updates: &unversioned.UpdateManifest{Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, purl), Name: "Demo"},
+			}},
+		}
+		target.assessInventory(t.Context(), run)
+		return target.result
+	}
+	first := assess("first", "pkg:gem/demo@1.2.3?repository_url=custom")
+	require.Empty(t, first.Components)
+	second := assess("second", "pkg:gem/Demo@2.0.0")
+	require.Len(t, second.Components, 1)
+	require.Zero(t, requests.Load())
+}
+
 func TestLifecycleTrivyPackageNames(t *testing.T) {
 	for _, tc := range []struct{ purl, name, want string }{
+		{"pkg:gem/demo@1.2.3", "Demo", ""},
+		{"pkg:gem/Demo@1.2.3", "demo", ""},
+		{"pkg:gem/Demo@1.2.3", "Demo", "Demo"},
+		{"pkg:gem/demo@1.2.3", "", "demo"},
+		{"pkg:gem/other/demo@1.2.3", "demo", ""},
+		{"pkg:gem/other%2Fdemo@1.2.3", "other/demo", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "org.demo:lib", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "Org.demo/Lib", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "lib", ""},
@@ -1132,7 +1173,7 @@ func TestLifecycleTrivyPackageNames(t *testing.T) {
 					{PURL: parsedPURL(t, tc.purl), Name: tc.name},
 				}},
 			}
-			got := target.reportInventory()
+			got := target.reportInventory(new(lifecycle.Run))
 			if tc.want == "" {
 				require.Empty(t, got)
 				require.Len(t, target.result.Gaps, 1)
@@ -1165,7 +1206,7 @@ func TestLifecycleGoModuleCase(t *testing.T) {
 			{PURL: purl, Name: "Lib"},
 		}},
 	}
-	components := target.reportInventory()
+	components := target.reportInventory(new(lifecycle.Run))
 	require.Len(t, components, 2)
 	require.Equal(t, mixed, components[0].Name)
 	require.Equal(t, "pkg:golang/"+mixed+"@v1.2.3", components[0].PURL)

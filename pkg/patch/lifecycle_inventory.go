@@ -14,10 +14,10 @@ import (
 
 func (t *lifecycleTarget) assessInventory(ctx context.Context, run *lifecycle.Run) {
 	t.result.Gaps = append(t.result.Gaps, "Scanner inventory cannot establish filesystem coverage or file ownership.")
-	t.result.Assess(ctx, run, t.reportInventory())
+	t.result.Assess(ctx, run, t.reportInventory(run))
 }
 
-func (t *lifecycleTarget) reportInventory() []lifecycle.Component {
+func (t *lifecycleTarget) reportInventory(run *lifecycle.Run) []lifecycle.Component {
 	if t.updates == nil || len(t.updates.Packages) == 0 {
 		t.result.Gaps = append(t.result.Gaps, "No scanner package inventory available.")
 		return nil
@@ -30,13 +30,16 @@ func (t *lifecycleTarget) reportInventory() []lifecycle.Component {
 	private := map[string]bool{}
 	for _, entry := range t.updates.Packages {
 		c, ok := reportComponent(entry)
-		if !ok {
-			continue
-		}
+		// A name conflict disqualifies the finding, not a private repository
+		// qualifier that also protects another copy of the same package.
 		if c.Private {
-			private[c.PrivacyKey()] = true
+			key := c.PrivacyKey()
+			private[key] = true
+			run.RememberPrivate(key)
 		}
-		found = append(found, c)
+		if ok {
+			found = append(found, c)
+		}
 	}
 	// Privacy applies to every observation of the project, not just one version.
 	for i := range found {
@@ -98,6 +101,12 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 		if p.Type == packageurl.TypeApk && strings.EqualFold(entry.Name, p.Name) {
 			c.Name = entry.Name
 		}
+	case packageurl.TypeGem:
+		// RubyGems has flat, case-sensitive names. A namespace or an
+		// encoded path separator cannot identify an installed gem.
+		if p.Namespace != "" || strings.ContainsAny(p.Name, `/\`) {
+			return lifecycle.Component{}, false
+		}
 	case packageurl.TypePyPi:
 		p.Name = lifecycle.NormalizePyPIName(p.Name)
 		c.Name = p.Name
@@ -117,7 +126,7 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 	switch p.Type {
 	case packageurl.TypeMaven:
 		return c, entry.Name == p.Name || entry.Name == c.Name || (p.Namespace != "" && entry.Name == p.Namespace+":"+p.Name)
-	case packageurl.TypeRPM, packageurl.TypePyPi:
+	case packageurl.TypeRPM, packageurl.TypePyPi, packageurl.TypeGem:
 		return c, entry.Name == p.Name
 	default:
 		return c, strings.EqualFold(entry.Name, p.Name) || strings.EqualFold(entry.Name, c.Name)

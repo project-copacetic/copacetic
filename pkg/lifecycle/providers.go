@@ -76,6 +76,16 @@ func NewRun(names []string, baseURL string, exitOnEOL bool) (*Run, error) {
 
 func (run *Run) Disabled() bool { return len(run.selected) == 0 }
 
+// RememberPrivate protects later images even when a conflicting scanner
+// entry was rejected and will never appear in a provider batch.
+func (run *Run) RememberPrivate(key string) {
+	for _, provider := range run.selected {
+		if p, ok := provider.impl.(*depsDevProvider); ok {
+			p.private.Store(key, true)
+		}
+	}
+}
+
 // Providers run concurrently; answers retain selection order.
 func (run *Run) Lookup(ctx context.Context, b Batch) LookupResult {
 	results := make([]LookupResult, len(run.selected))
