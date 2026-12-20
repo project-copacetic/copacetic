@@ -58,6 +58,7 @@ func patchMultiPlatformImage(
 			var err error
 			platforms, err = buildkit.DiscoverPlatformsWithContext(ctx, image, reportDir, opts.Scanner)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return err
 			}
 		} else {
@@ -183,6 +184,7 @@ func patchPreparedMultiPlatformImage(
 		var err error
 		source, err = captureMultiPlatformSource(ctx, image)
 		if err != nil {
+			recordSourceGap(opts, "")
 			return fmt.Errorf("capture source index metadata for %s: %w", image, err)
 		}
 		capturedRoot = source.Current.Descriptor.Digest
@@ -193,10 +195,12 @@ func patchPreparedMultiPlatformImage(
 			key := buildkit.PlatformKey(p.Platform)
 			ref, err := platformSourceReference(source.Current, &p.Platform)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return fmt.Errorf("capture source platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
 			}
 			desc, err := sourcePlatformDescriptor(source.Current, &p.Platform)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return fmt.Errorf("capture source descriptor %s: %w", buildkit.FormatPlatform(p.Platform), err)
 			}
 			sourceImages[key], sourceDescriptors[key] = ref, desc
@@ -206,6 +210,7 @@ func patchPreparedMultiPlatformImage(
 		// immutable remote child, before any platform can publish or move the tag.
 		sourceAnnotations, err = captureSelectedSourceAnnotations(ctx, image, source.local, platforms, sourceImages, sourceDescriptors)
 		if err != nil {
+			recordSourceGap(opts, "")
 			return err
 		}
 	}

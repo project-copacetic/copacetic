@@ -308,6 +308,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 			sourceAnnotations, captureErr = captureSourceAnnotations(ctx, image, buildkitImageRef.String(), capturedDescriptor, &targetPlatform.Platform)
 		}
 		if captureErr != nil {
+			recordSourceGap(opts, expectedSourceDigest)
 			return nil, fmt.Errorf("capture source manifest identity for %s: %w", image, captureErr)
 		} else if expectedSourceDigest.Validate() == nil {
 			log.Debugf("Captured platform source digest %s for lineage validation; preserving BuildKit source reference %s", expectedSourceDigest, buildkitImageRef)
@@ -316,6 +317,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if capturedRoot != "" && expectedSourceDigest != "" {
 		if _, local, _ := localPlatformDescriptor(ctx, image, &targetPlatform.Platform); local {
 			if err := primeLocalSource(ctx, bkClient, image, capturedRoot, expectedSourceDigest, &targetPlatform.Platform); err != nil {
+				if !multiPlatform {
+					recordSourceGap(opts, expectedSourceDigest)
+				}
 				return nil, fmt.Errorf("prepare captured local source for %s: %w", image, err)
 			}
 		}

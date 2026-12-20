@@ -42,7 +42,7 @@ If the filesystem is unavailable, Copa uses report OS metadata only when it can 
 
 If BuildKit fails and the report cannot be verified, lifecycle output records a coverage gap without using the report’s packages or OS. The patch error is preserved.
 
-If registry discovery fails during bulk reuse or a child’s platform is incomplete, Copa records `platform: unknown` and a coverage gap, retaining the child digest when known.
+If Copa cannot capture the source image or determine a registry child’s platform, it records `platform: unknown` and a coverage gap. It includes a child digest only if it already identified that child. It does not use scanner metadata to fill the gap.
 
 Platform checks run concurrently. After any required pull, each check has up to 10% of the patch timeout, capped at 30 seconds, including retries. For an empty report, Copa keeps the filesystem check within that budget and reserves time to check verified OS metadata when `--exit-on-eol` is set. A failed lifecycle check does not suppress a patch error or turn an otherwise successful empty report into a failure.
 

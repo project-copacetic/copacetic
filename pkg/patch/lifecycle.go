@@ -68,16 +68,16 @@ func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/
 
 const unknownPlatform = "unknown"
 
-// Never assign a report's platform or inventory to an unresolved registry
-// image. Only include a digest if the registry already identified the child.
-func recordRegistryGap(run *lifecycle.Run, image string, child digest.Digest) {
-	if run == nil {
+// A failed source capture must not assign the scanner's platform or packages
+// to an unverified image. Keep a child digest only if it was already pinned.
+func recordSourceGap(opts *types.Options, child digest.Digest) {
+	if !opts.InventoryEnabled() {
 		return
 	}
-	r := lifecycle.NewResult(image, unknownPlatform)
+	r := lifecycle.NewResult(opts.Image, unknownPlatform)
 	r.Digest = child.String()
-	r.Gaps = append(r.Gaps, "Registry discovery failed; the image platform and scanner inventory could not be verified.")
-	run.Record(r)
+	r.Gaps = append(r.Gaps, "Image source or platform could not be verified; scanner inventory was not assessed.")
+	opts.Lifecycle.Record(r)
 }
 
 // CheckReusedImageOS applies the OS gate to an existing bulk target. Never
@@ -127,7 +127,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	manifests, err := registryOutputManifests(lookup, ref)
 	if err != nil {
 		log.Warnf("Could not verify OS support for registry output %s: %v", image, err)
-		recordRegistryGap(opts.Lifecycle, image, "")
+		recordSourceGap(opts, "")
 		return ctx.Err()
 	}
 	var targets lifecycleTargets
@@ -144,7 +144,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 			desc.Platform, err = registryChildPlatform(lookup, child, desc)
 			if err != nil {
 				log.Warnf("OS support unknown for %s: cannot identify registry platform: %v", child, err)
-				recordRegistryGap(opts.Lifecycle, image, desc.Digest)
+				recordSourceGap(opts, desc.Digest)
 				continue
 			}
 		}
@@ -152,7 +152,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 		// unknown/unknown entry is a non-image placeholder, not a patch target.
 		if !knownLifecyclePlatform(desc.Platform) {
 			if desc.Platform.OS != unknownPlatform || desc.Platform.Architecture != unknownPlatform {
-				recordRegistryGap(opts.Lifecycle, image, desc.Digest)
+				recordSourceGap(opts, desc.Digest)
 			}
 			continue
 		}
