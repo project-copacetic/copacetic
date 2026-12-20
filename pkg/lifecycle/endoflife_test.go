@@ -312,6 +312,26 @@ func TestEndOfLifeMissingCatalog(t *testing.T) {
 	require.Equal(t, []string{mirrorProducts + "/full"}, urls)
 }
 
+func TestEndOfLifeGoModuleCase(t *testing.T) {
+	const catalog = `{"result":[
+		{"name":"mixed","identifiers":[{"type":"purl","id":"pkg:golang/example.org/Team/%4Cib"}],"releases":[{"name":"1","isEol":true}]},
+		{"name":"lower","identifiers":[{"type":"purl","id":"pkg:golang/example.org/team/lib"}],"releases":[{"name":"1","isEol":false}]}
+	]}`
+	provider := eolFixture(t, mirrorProducts, func(*http.Request) *http.Response { return providerReply(200, catalog) })
+	out, err := provider.Lookup(t.Context(), Batch{Components: []Component{
+		{ID: "mixed", Type: Library, PURL: "pkg:golang/example.org/Team/Lib@v1.2.3", Version: "v1.2.3"},
+		{ID: "lower", Type: Library, PURL: "pkg:golang/example.org/team/lib@v1.2.3", Version: "v1.2.3"},
+		{ID: "other", Type: Library, PURL: "pkg:golang/example.org/Team/lib@v1.2.3", Version: "v1.2.3"},
+		{ID: "private", Type: Library, PURL: "pkg:golang/example.org/Team/Lib@v1.2.3?repository_url=mirror", Version: "v1.2.3"},
+	}})
+	require.NoError(t, err)
+	require.Empty(t, out.Errors)
+	require.Len(t, out.Findings, 4)
+	for i, want := range []Status{EOL, Supported, Unknown, Unknown} {
+		require.Equal(t, want, out.Findings[i].Status, out.Findings[i].ID)
+	}
+}
+
 func TestEndOfLifePyPIProjectNames(t *testing.T) {
 	const catalog = `{"result":[
 		{"name":"zope","identifiers":[{"type":"purl","id":"pkg:pypi/zope-interface"}],"releases":[{"name":"5","isEol":true}]},

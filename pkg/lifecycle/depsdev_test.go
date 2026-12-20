@@ -284,6 +284,45 @@ func TestDepsDevPrivateCopySuppressesCoordinate(t *testing.T) {
 	require.Zero(t, calls)
 }
 
+func TestDepsDevGoModuleCase(t *testing.T) {
+	t.Setenv("GOENV", "off")
+	t.Setenv("GONOPROXY", "")
+	t.Setenv("GONOSUMDB", "")
+	const mixed, lower = "example.org/Team/Lib", "example.org/team/lib"
+	for _, tc := range []struct {
+		name, module, purl, private string
+		send                        bool
+	}{
+		{"original path", mixed, mixed, "", true},
+		{"Trivy lowercased PURL", mixed, lower, "", true},
+		{"contradictory case", lower, mixed, "", false},
+		{"original prefix", mixed, mixed, "example.org/Team", false},
+		{"normalized prefix", mixed, mixed, "example.org/team", false},
+		{"normalized input", lower, lower, "example.org/Team", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOPRIVATE", tc.private)
+			var sent []depsRequest
+			p := depsFixture(t, func(r *http.Request) *http.Response {
+				var b struct{ Requests []depsRequest }
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+				sent = append(sent, b.Requests...)
+				return providerReply(200, `{"responses":[{"request":{"versionKey":{"system":"GO","name":"example.org/Team/Lib","version":"v1.0.0"}},"version":{"isDeprecated":true}}]}`)
+			})
+			component := Component{Type: Library, Ecosystem: "golang", ID: "a", Name: tc.module, Version: "v1.0.0", PURL: "pkg:golang/" + tc.purl + "@v1.0.0"}
+			out, err := p.Lookup(t.Context(), Batch{Components: []Component{component}})
+			require.NoError(t, err)
+			if !tc.send {
+				require.Empty(t, sent)
+				return
+			}
+			require.Equal(t, []depsRequest{{Key: depsKey{System: "GO", Name: mixed, Version: "v1.0.0"}}}, sent)
+			require.Len(t, out.Findings, 1)
+			require.Equal(t, Deprecated, out.Findings[0].Status)
+		})
+	}
+}
+
 func TestDepsDevGoPrivacySettings(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "goenv")
 	policy := "GOPRIVATE=example.org/team\r\nGONOSUMDB=example.com/*\nGONOPROXY=example.net/other\n"

@@ -55,7 +55,7 @@ func (p *depsDevProvider) rememberPrivate(ctx context.Context, components []Comp
 		// passing through the scanner's SetPackageURL normalization.
 		e := c.depsEcosystem()
 		qualified := strings.ContainsAny(c.PURL, "?#") && !depsMatchesPURL(&c, e)
-		if c.Private || qualified || (ctx.Err() == nil && e == packageurl.TypeGolang && module.MatchPrefixPatterns(p.goPrivacy(), c.Name)) {
+		if c.Private || qualified || (ctx.Err() == nil && e == packageurl.TypeGolang && p.privateGoModule(c.Name)) {
 			p.private.Store(c.PrivacyKey(), true)
 		}
 	}
@@ -209,7 +209,7 @@ func publicGoModule(name, version string) bool {
 }
 
 func depsMatchesPURL(c *Component, ecosystem string) bool {
-	pkg, err := packageurl.FromString(c.PURL)
+	pkg, err := parsePackageURL(c.PURL)
 	q := pkg.Qualifiers.Map()
 	if err != nil || pkg.Type != ecosystem || cmp.Or(pkg.Version, c.Version) != c.Version ||
 		cmp.Or(pkg.Subpath, q["repository_url"], q["download_url"], q["vcs_url"], q["tag_id"]) != "" {
@@ -219,10 +219,22 @@ func depsMatchesPURL(c *Component, ecosystem string) bool {
 	switch ecosystem {
 	case packageurl.TypePyPi:
 		return NormalizePyPIName(full) == NormalizePyPIName(c.Name)
-	case packageurl.TypeGolang, packageurl.TypeNuget:
+	case packageurl.TypeGolang:
+		// An explicitly mixed-case path must agree exactly. Trivy can also
+		// provide a completely lowercased PURL alongside the original name.
+		folded := strings.ToLower(c.Name)
+		return full == c.Name || full == folded
+	case packageurl.TypeNuget:
 		return strings.EqualFold(full, c.Name)
 	}
 	return full == c.Name && (ecosystem != packageurl.TypeMaven || pkg.Namespace != "")
+}
+
+// Match both the original path and the spelling a scanner may have folded.
+// Only privacy checks use these aliases; outbound requests keep the exact path.
+func (p *depsDevProvider) privateGoModule(name string) bool {
+	patterns := p.goPrivacy()
+	return module.MatchPrefixPatterns(patterns, name) || module.MatchPrefixPatterns(patterns, strings.ToLower(name))
 }
 
 // Read go env -w without invoking a toolchain. Fail closed on unreadable policy.
@@ -256,5 +268,9 @@ func goPrivacyPatterns() string {
 	for i, key := range keys {
 		keys[i] = cmp.Or(os.Getenv(key), stored[key])
 	}
-	return strings.Join(keys, ",")
+	patterns := strings.Join(keys, ",")
+	if folded := strings.ToLower(patterns); folded != patterns {
+		return patterns + "," + folded
+	}
+	return patterns
 }
