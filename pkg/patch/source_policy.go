@@ -194,7 +194,7 @@ func (t *lifecycleTarget) validateSource(ctx context.Context, policy *policytype
 		return err
 	}
 	engine := sourcepolicy.NewEngine([]*policytypes.Policy{policy})
-	for _, attrs := range []map[string]string{nil, {pb.AttrImageResolveMode: t.resolveMode().String()}} {
+	for _, attrs := range []map[string]string{{pb.AttrImageResolveMode: t.resolveMode().String()}, nil} {
 		op := &pb.SourceOp{Identifier: id, Attrs: attrs}
 		_, err := engine.Evaluate(ctx, op)
 		if op.Identifier != id {
@@ -219,12 +219,24 @@ func (p imagePolicy) needsPinnedAllow(ctx context.Context, requestedID, pinnedID
 	engine := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules})
 	needed := false
 	for _, op := range []*pb.SourceOp{p.sourceOp(pinnedID), {Identifier: pinnedID}} {
-		_, err := engine.Evaluate(ctx, op)
+		metadata := op.Attrs == nil
+		mutated, err := engine.Evaluate(ctx, op)
 		if err == nil {
 			continue
 		}
-		if !errors.Is(err, sourcepolicy.ErrSourceDenied) || op.Identifier != pinnedID {
+		if mutated || !errors.Is(err, sourcepolicy.ErrSourceDenied) {
 			return false, err
+		}
+		// If only metadata is denied, carry an allowance only when the tag
+		// itself can be read without resolve-mode attributes.
+		if !needed && metadata {
+			changed, err := engine.Evaluate(ctx, &pb.SourceOp{Identifier: requestedID})
+			if changed || errors.Is(err, sourcepolicy.ErrSourceDenied) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
 		}
 		// Compare the tag and digest for the same operation. Replay only rules
 		// that did not also match the tag, in the original policy order.

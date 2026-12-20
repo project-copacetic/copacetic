@@ -100,6 +100,25 @@ func TestAuthorizePinnedInput(t *testing.T) {
 		_, err = sourcepolicy.NewEngine([]*policytypes.Policy{got}).Evaluate(t.Context(), &pb.SourceOp{Identifier: imageSourceScheme + child})
 		require.NoError(t, err)
 	})
+	t.Run("filesystem-only allowance does not authorize metadata", func(t *testing.T) {
+		for _, mode := range []llb.ResolveMode{llb.ResolveModePreferLocal, llb.ResolveModeForcePull} {
+			policy := allowlist()
+			policy.Rules[1].Selector = &policytypes.Selector{
+				Identifier: imageSourceScheme + repo + "*", MatchType: policytypes.MatchType_WILDCARD,
+				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: mode.String()}},
+			}
+			input := imagePolicy{policy, mode}
+			got, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.NoError(t, err)
+			require.Same(t, policy, got)
+
+			convert := exact(policytypes.PolicyAction_CONVERT, child)
+			convert.Updates = &policytypes.Update{Attrs: map[string]string{"custom": "value"}}
+			policy.Rules = append(policy.Rules, convert)
+			_, err = input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied)
+		}
+	})
 	t.Run("registry allowlist preserves child denials", func(t *testing.T) {
 		for _, mode := range []string{pb.AttrImageResolveModeForcePull, ""} {
 			rule := exact(policytypes.PolicyAction_DENY, child)
