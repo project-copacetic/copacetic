@@ -33,18 +33,14 @@ func readImagePolicy(mode llb.ResolveMode) (imagePolicy, error) {
 	return imagePolicy{rules: policy, mode: mode}, validateSourcePolicy(policy)
 }
 
+// Resolve input conversions before discovery pins the image. Otherwise an exact
+// tag selector would no longer match the immutable reference used by the build.
+// The policy is still supplied to BuildKit for its other sources, including tooling.
 func policyImageReference(ctx context.Context, image string) (string, error) {
 	p, err := readImagePolicy(llb.ResolveModePreferLocal)
 	if err != nil {
 		return "", err
 	}
-	return p.imageReference(ctx, image)
-}
-
-// Resolve input conversions before discovery pins the image. Otherwise an exact
-// tag selector would no longer match the immutable reference used by the build.
-// The policy is still supplied to BuildKit for its other sources, including tooling.
-func (p imagePolicy) imageReference(ctx context.Context, image string) (string, error) {
 	if p.rules == nil {
 		return image, nil
 	}
@@ -182,32 +178,42 @@ func (p imagePolicy) authorizePinnedInput(ctx context.Context, requested string,
 // BuildKit evaluates metadata without attributes and the filesystem with
 // the resolution mode used by the image source.
 func (t *lifecycleTarget) validateSource(ctx context.Context, policy *policytypes.Policy, source string) error {
-	_, expected, pinned := strings.Cut(t.image, "@")
-	if _, actual, _ := strings.Cut(source, "@"); pinned && actual != expected {
-		return fmt.Errorf("%w: expected %s, got %s", t.identityError(), expected, actual)
+	input := imagePolicy{rules: policy, mode: t.resolveMode()}
+	return input.validateSelected(ctx, t.image, source)
+}
+
+func (p imagePolicy) validateSelected(ctx context.Context, selected, source string) error {
+	reuse := p.mode == llb.ResolveModeForcePull
+	mismatch := errOriginIntegrity
+	if reuse {
+		mismatch = types.ErrImageReuseConversion
 	}
-	if policy == nil {
+	_, expected, pinned := strings.Cut(selected, "@")
+	if _, actual, _ := strings.Cut(source, "@"); pinned && actual != expected {
+		return fmt.Errorf("%w: expected %s, got %s", mismatch, expected, actual)
+	}
+	if p.rules == nil {
 		return nil
 	}
 	id, err := imageSourceIdentifier(source)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
-	engine := sourcepolicy.NewEngine([]*policytypes.Policy{policy})
-	for _, attrs := range []map[string]string{{pb.AttrImageResolveMode: t.resolveMode().String()}, nil} {
+	engine := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules})
+	for _, attrs := range []map[string]string{{pb.AttrImageResolveMode: p.mode.String()}, nil} {
 		op := &pb.SourceOp{Identifier: id, Attrs: maps.Clone(attrs)}
 		_, err := engine.Evaluate(ctx, op)
 		// A layer limit can change the filesystem without changing the digest.
 		if !maps.Equal(attrs, op.Attrs) {
-			return fmt.Errorf("%w: source policy changes selected image attributes for %s", t.identityError(), source)
+			return fmt.Errorf("%w: source policy changes selected image attributes for %s", mismatch, source)
 		}
 		if op.Identifier != id {
 			// An ordinary patch can read the same immutable content from a mirror.
 			// Reuse, on the other hand, must check the exact published reference.
 			converted, image := strings.CutPrefix(op.Identifier, imageSourceScheme)
 			_, actual, _ := strings.Cut(converted, "@")
-			if !pinned || t.registryChild != nil || !image || actual != expected {
-				return fmt.Errorf("%w: source policy changes selected image %s", t.identityError(), source)
+			if !pinned || reuse || !image || actual != expected {
+				return fmt.Errorf("%w: source policy changes selected image %s", mismatch, source)
 			}
 		}
 		if err != nil {
