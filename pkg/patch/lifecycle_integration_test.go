@@ -42,8 +42,13 @@ func TestLifecycleCLI(t *testing.T) {
 	require.NoError(t, err)
 	desc := writeSolveTestBlob(t, root, ispec.MediaTypeImageManifest, body)
 	writeRepatchLayout(t, root, &desc)
-	var requests atomic.Int32
+	var requests, catalog atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/full" {
+			catalog.Add(1)
+			fmt.Fprint(w, `{"result":[]}`)
+			return
+		}
 		requests.Add(1)
 		if r.URL.Path != "/ubuntu/releases/20.04" {
 			t.Errorf("unexpected lookup %s", r.URL.Path)
@@ -51,19 +56,23 @@ func TestLifecycleCLI(t *testing.T) {
 		fmt.Fprint(w, `{"result":{"isEol":true}}`)
 	}))
 	defer server.Close()
-	for _, mode := range []string{"plain-report", "no-report", "empty-report", "fixable-report"} {
+	for _, mode := range []string{"plain-report", "no-report", "empty-report", "fixable-report", "inventory"} {
 		t.Run(mode, func(t *testing.T) {
 			requests.Store(0)
+			catalog.Store(0)
 			out := t.TempDir()
 			layout := filepath.Join(out, "layout")
 			vex := filepath.Join(out, "vex.json")
-			args := []string{"patch", "-w", filepath.Join(out, "work"), "--input-oci-layout", root, "--oci-dir", layout, "--tag", "example.org/sample:patched", "--eol-api-url", server.URL, "-o", vex}
+			args := []string{
+				"--debug", "patch", "-w", filepath.Join(out, "work"),
+				"--input-oci-layout", root, "--oci-dir", layout, "--tag", "example.org/sample:patched", "--eol-api-url", server.URL, "-o", vex,
+			}
 			if addr := os.Getenv("COPA_BUILDKIT_ADDR"); addr != "" {
 				args = append(args, "--addr", addr)
 			}
 			if mode != "no-report" {
 				report := filepath.Join(dir, mode+".json")
-				results := "[]"
+				results := `[{"Class":"lang-pkgs","Packages":[{"Identifier":{"PURL":"pkg:maven/org.example/app@1.0"}}]}]`
 				if mode == "fixable-report" {
 					results = `[{"Class":"os-pkgs","Type":"ubuntu","Vulnerabilities":[{"PkgName":"libc6","InstalledVersion":"1","FixedVersion":"2","VulnerabilityID":"CVE-2099-1"}]}]`
 				}
@@ -76,9 +85,22 @@ func TestLifecycleCLI(t *testing.T) {
 			if mode != "plain-report" {
 				args = append(args, "--exit-on-eol", "--ignore-errors")
 			}
+			file := filepath.Join(out, "inventory.json")
+			if mode == "inventory" {
+				args = append(args, "--lifecycle-output", file)
+			}
 			start := time.Now()
 			text, err := exec.CommandContext(t.Context(), cli, args...).CombinedOutput()
 			t.Logf("%s in %s: %s", mode, time.Since(start), text)
+			if mode == "inventory" {
+				require.EqualValues(t, 1, catalog.Load())
+				doc, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.Contains(t, string(doc), "pkg:maven/org.example/app@1.0")
+			} else {
+				require.Zero(t, catalog.Load())
+				require.NotContains(t, string(text), "Read lifecycle inventory from BuildKit worker")
+			}
 			if mode == "plain-report" {
 				require.NoError(t, err)
 				require.Zero(t, requests.Load())

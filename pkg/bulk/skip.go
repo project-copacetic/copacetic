@@ -450,10 +450,10 @@ func (idx *reportIndex) lookup(imageRef string) (string, bool) {
 	return path, found
 }
 
-var parsePatchReport = report.TryParseScanReport
+var parsePatchReport = report.ParseScanReport
 
 // evaluatePatchAction orchestrates the full workflow: discover existing tags, check report if needed, and decide whether to patch.
-func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string) skipCheckResult {
+func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string, inventory bool) skipCheckResult {
 	// Discover existing patched tags
 	existingTags, err := discoverExistingPatchTags(repo, baseTag)
 	if err != nil {
@@ -490,7 +490,7 @@ func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pk
 	}
 
 	log.Debugf("Checking vulnerability report '%s' for image '%s'", reportPath, imageRef)
-	updates, err := parsePatchReport(reportPath, scanner, pkgTypes, libraryPatchLevel)
+	updates, err := parsePatchReport(reportPath, scanner, pkgTypes, libraryPatchLevel, inventory)
 	if err != nil {
 		// Fail-open: if report parsing fails, proceed with patching
 		log.Warnf("Failed to parse report '%s': %v. Proceeding with patch (fail-open).", reportPath, err)

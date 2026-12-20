@@ -38,6 +38,8 @@ type lifecycleTarget struct {
 	localRoot, child digest.Digest
 	registryChild    *ispec.Descriptor
 	updates          *unversioned.UpdateManifest
+	result           *lifecycle.Result
+	unavailable      error
 	policy           error
 	checked          bool
 	verifiedReport   bool
@@ -66,15 +68,17 @@ func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/
 // CheckReusedImageOS applies the OS gate to an existing bulk target. Never
 // run a patch or reparse a report that could have changed since skip selection.
 func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversioned.UpdateManifest) error {
-	if !opts.ExitOnEOL {
+	if !opts.ExitOnEOL && opts.Lifecycle == nil {
 		return nil
 	}
 	deadline := time.Now().Add(lifecycleTimeout(opts.Timeout))
 	if !clean.Empty() {
 		return errors.New("expected a clean report for image reuse")
 	}
-	if err := lifecycle.ValidateEndpoint(lifecycleEndpoint(opts)); err != nil {
-		return err
+	if opts.Lifecycle == nil {
+		if err := lifecycle.ValidateEndpoint(lifecycleEndpoint(opts)); err != nil {
+			return err
+		}
 	}
 	if err := report.ValidatePlatformOS(clean, LINUX); err != nil {
 		return err
@@ -144,7 +148,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
-	if !opts.ExitOnEOL {
+	if !opts.ExitOnEOL && opts.Lifecycle == nil {
 		return nil
 	}
 	var targets lifecycleTargets
@@ -177,10 +181,20 @@ func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkit
 }
 
 func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time) error {
-	if !opts.ExitOnEOL {
+	if !opts.ExitOnEOL && opts.Lifecycle == nil {
 		return nil
 	}
-	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool { return !isSupportedPatchPlatform(&t.platform.Platform) })
+	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool {
+		unsupported := !isSupportedPatchPlatform(&t.platform.Platform)
+		if opts.Lifecycle != nil {
+			t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
+			if unsupported {
+				t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
+				opts.Lifecycle.Record(t.result)
+			}
+		}
+		return unsupported
+	})
 	if len(targets) == 0 {
 		return nil
 	}
@@ -223,6 +237,12 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 	}
 	var policy error
 	for _, t := range targets {
+		if t.result != nil {
+			if t.policy != nil && !errors.Is(t.policy, types.ErrLifecyclePolicy) {
+				t.result.Gap(t.policy)
+			}
+			opts.Lifecycle.Record(t.result)
+		}
 		policy = errors.Join(policy, t.policy)
 	}
 	// A deadline on a sibling must not turn a confirmed rejection into
@@ -231,6 +251,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 }
 
 func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, opts *types.Options, solve *client.SolveOpt) error {
+	if len(ts) == 1 && ts[0].unavailable != nil {
+		return ts[0].unavailable
+	}
 	// Empty reports share a short budget. If any child actually needs its
 	// layers, allow cold startup until the patch deadline, reserving only
 	// the last half-check for verified reports if BuildKit is unavailable.
@@ -325,7 +348,7 @@ func (t *lifecycleTarget) pinPolicyInput(ctx context.Context, bk buildkitBuildCl
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
-	if t.updates == nil || t.updates.Metadata.OS.Type == "" || t.updates.Metadata.OS.Version == "" {
+	if t.updates == nil || (len(t.updates.Packages) == 0 && (t.updates.Metadata.OS.Type == "" || t.updates.Metadata.OS.Version == "")) {
 		return false
 	}
 	cfg := t.updates.Metadata.Config
@@ -405,6 +428,9 @@ func (t *lifecycleTarget) verifyRegistryChild(ctx context.Context, child string,
 	}
 	data, err := registryImageConfig(fetched, &manifest.Config)
 	t.verifiedReport = err == nil && t.matchesReport(data)
+	if t.result != nil && t.verifiedReport {
+		t.result.Digest = desc.Digest.String()
+	}
 }
 
 func (t *lifecycleTarget) matchesPlatform(p *ispec.Platform) bool {
@@ -488,6 +514,14 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 			return
 		}
 	}
+	if t.result != nil {
+		_, t.result.Digest, _ = strings.Cut(cfg.SuppliedImage, "@")
+		if opts.OCISource != nil {
+			if desc, err := opts.OCISource.PlatformDescriptor(ctx, p); err == nil {
+				t.result.Digest = desc.Digest.String()
+			}
+		}
+	}
 	t.config = cfg
 	t.verifiedReport = t.matchesReport(cfg.ConfigData)
 	if t.needsInput() {
@@ -515,7 +549,7 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 		}
 		return
 	}
-	if !t.needsInput() {
+	if opts.ExitOnEOL && !t.needsInput() {
 		// Only positive evidence rejects a targeted patch. Do not retry an
 		// inconclusive check outside the shared image budget.
 		t.nativeChisel, _ = hasNativeChiselManifest(read, c, t.config, &t.platform.Platform)
@@ -535,6 +569,9 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, release common.OSRelease) {
 	t.checked = true
 	platform := buildkit.FormatPlatform(t.platform.Platform)
+	if t.result != nil {
+		defer t.assessInventory(ctx, opts.Lifecycle)
+	}
 	// An explicit ID takes precedence. Preserve the display name's mirror
 	// route only when it identifies the same distribution.
 	id := lifecycleOSID(release.ID)
@@ -543,13 +580,15 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 		name = id
 	}
 	version := strings.TrimSpace(release.VersionID)
-	if t.verifiedReport {
+	evidence := "/etc/os-release"
+	if t.verifiedReport && t.updates.Metadata.OS.Type != "" {
 		report := t.updates.Metadata.OS
 		reported := lifecycleOSType(report.Type)
 		// A report may fill missing fields, but not replace an explicitly
 		// unknown distribution or supply a version for a different family.
 		if id == "" && strings.TrimSpace(release.Name) == "" {
 			name = reported
+			evidence = "scan report OS metadata"
 		}
 		if version == "" && name != "" {
 			if !lifecycle.SameOSFamily(name, reported) {
@@ -557,16 +596,25 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 				return
 			}
 			version = report.Version
+			evidence = "scan report OS metadata"
 		}
 	}
 	if name == "" || version == "" {
 		log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
 		return
 	}
-	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, version)
-	if err != nil {
-		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, version, platform, err)
-	} else if eol {
+	var eol bool
+	if t.result != nil {
+		t.result.Assess(ctx, opts.Lifecycle, []lifecycle.Component{{Type: lifecycle.OS, Name: name, Version: version, Evidence: evidence}})
+		eol = t.result.OSStatus() == lifecycle.EOL
+	} else {
+		var err error
+		eol, err = lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, version)
+		if err != nil {
+			log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, version, platform, err)
+		}
+	}
+	if opts.ExitOnEOL && eol {
 		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, version, platform)
 	}
 }

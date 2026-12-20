@@ -289,6 +289,8 @@ Platform checks run concurrently, each limited to 10% of the patch timeout or 30
 
 `--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
 
+For advisory package inventory, explicitly opt in with `--lifecycle` or `--lifecycle-output`. See [software lifecycle checks](./lifecycle.md).
+
 ### Retry Behavior
 
 If the EOL API returns a rate limit response (HTTP 429), Copa will automatically retry with exponential backoff:

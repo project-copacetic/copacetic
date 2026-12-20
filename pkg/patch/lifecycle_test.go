@@ -2,6 +2,7 @@ package patch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,12 +24,14 @@ import (
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
+	packageurl "github.com/package-url/packageurl-go"
 	"github.com/project-copacetic/copacetic/mocks"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	fstypes "github.com/tonistiigi/fsutil/types"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -40,6 +43,17 @@ func offlineLifecycleClient(t *testing.T) {
 	old := bkNewClient
 	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) { return nil, errors.New("no BuildKit") }
 	t.Cleanup(func() { bkNewClient = old })
+}
+
+func readLifecycleResults(t *testing.T, run *lifecycle.Run) []lifecycle.Result {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, run.Write(name))
+	data, err := os.ReadFile(name)
+	require.NoError(t, err)
+	var report struct{ Results []lifecycle.Result }
+	require.NoError(t, json.Unmarshal(data, &report))
+	return report.Results
 }
 
 func TestLifecyclePolicyPrecedesAllPlatformWorkers(t *testing.T) {
@@ -295,6 +309,29 @@ func TestLifecycleEmptyReportUsesOneBoundedConnection(t *testing.T) {
 	}
 }
 
+func TestLifecycleAdvisoryPreservesChiselDeadline(t *testing.T) {
+	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	require.NoError(t, err)
+	opts := &types.Options{OCISource: openSolveTestSource(t), PatchedTag: "example.org/a:b", Report: "parsed", PkgTypes: "os", Lifecycle: run, Timeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(t.Context(), opts.Timeout)
+	defer cancel()
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	var deadlines []time.Time
+	bkNewClient = func(ctx context.Context, _ buildkit.Opts) (*client.Client, error) {
+		d, _ := ctx.Deadline()
+		deadlines = append(deadlines, d)
+		return nil, context.DeadlineExceeded
+	}
+	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	_, err = patchSingleArchImageWithUpdates(ctx, opts, platform, false, nil, &unversioned.UpdateManifest{})
+	require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+	require.Len(t, deadlines, 2)
+	patchDeadline, _ := ctx.Deadline()
+	require.True(t, deadlines[0].Before(patchDeadline))
+	require.Equal(t, patchDeadline, deadlines[1])
+}
+
 // Use an in-memory transport so the timeout checks can run entirely on
 // the test clock, including the time reserved for the report fallback.
 type lifecycleTestMirror struct{ atomic.Int32 }
@@ -512,6 +549,17 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 	require.Equal(t, deadline, clientDeadline)
 	require.Equal(t, deadline, workerDeadline)
 	require.EqualValues(t, 2, requests.Load(), "the platform worker must not repeat the OS lookup")
+
+	// An advisory lookup must not borrow time from a required connection.
+	opts.ExitOnEOL = false
+	opts.Lifecycle, err = lifecycle.NewRun(opts.EOLAPIBaseURL)
+	require.NoError(t, err)
+	_, err = patchSingleArchImageWithUpdates(parent, opts, platform, false, nil, updates)
+	require.ErrorIs(t, err, failure)
+	require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+	require.Equal(t, deadline, clientDeadline)
+	require.Equal(t, deadline, workerDeadline)
+	require.EqualValues(t, 3, requests.Load())
 }
 
 func TestLifecycleReportImageID(t *testing.T) {
@@ -850,4 +898,203 @@ func TestLifecycleChecksResolvedMirrorBeforeReadingLayers(t *testing.T) {
 	err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
 	require.ErrorIs(t, err, errOriginIntegrity)
 	gateway.AssertExpectations(t)
+}
+
+func parsedPURL(t *testing.T, raw string) *packageurl.PackageURL {
+	t.Helper()
+	p, err := packageurl.FromString(raw)
+	require.NoError(t, err)
+	return &p
+}
+
+func TestLifecycleVerifiedTrivyInventory(t *testing.T) {
+	cfg := []byte(`{"os":"linux","architecture":"amd64"}`)
+	input := &lifecycleTarget{
+		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		result:   lifecycle.NewResult("sample", "linux/amd64"),
+		updates: &unversioned.UpdateManifest{
+			ImageID: digest.FromBytes(cfg).String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
+			Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, "pkg:maven/org.demo/example@1.2"), Path: "lib/app.jar", Name: "org.demo:example", Version: "1.2"},
+				{PURL: parsedPURL(t, "pkg:pypi/django@3.2"), Version: "2.3"},
+			},
+		},
+	}
+	input.verifiedReport = input.matchesReport(cfg)
+	components := input.reportInventory()
+	require.Len(t, components, 1)
+	require.Equal(t, "org.demo/example", components[0].Name)
+	require.Equal(t, []string{"/lib/app.jar"}, components[0].Paths)
+	require.Len(t, input.result.Gaps, 1)
+	input.updates.Metadata.Config.Arch = "arm64"
+	input.verifiedReport = input.matchesReport(cfg)
+	require.Empty(t, input.reportInventory())
+	input.updates.Metadata.Config.Arch = "amd64"
+	input.updates.ImageID = digest.FromString("different").String()
+	input.verifiedReport = input.matchesReport(cfg)
+	require.Empty(t, input.reportInventory())
+	input.updates.ImageID = ""
+	input.verifiedReport = input.matchesReport(cfg)
+	require.Empty(t, input.reportInventory())
+}
+
+func TestLifecycleOutputRespectsLayoutInput(t *testing.T) {
+	source := openSolveTestSource(t)
+	hardlink := filepath.Join(t.TempDir(), "inventory.json")
+	require.NoError(t, os.Link(filepath.Join(source.Path, "index.json"), hardlink))
+	for _, name := range []string{hardlink, filepath.Join(source.Path, "lifecycle.json")} {
+		opts := &types.Options{InputOCILayout: source.Path, OCIDir: filepath.Join(t.TempDir(), "out"), LifecycleOutput: name}
+		require.ErrorContains(t, patchWithContext(t.Context(), opts), "OCI layout input")
+	}
+}
+
+func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
+	id := digest.FromString("selected input")
+	target := &lifecycleTarget{
+		result:         lifecycle.NewResult("sample", "linux/amd64"),
+		verifiedReport: true, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
+		updates: &unversioned.UpdateManifest{
+			ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
+			Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
+				{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=custom")},
+				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
+				{PURL: parsedPURL(t, "pkg:pypi/my_demo@1.0.0?repository_url=custom"), Path: "app/lib"},
+				{PURL: parsedPURL(t, "pkg:npm/widget@2.0.0?repository_url=https%3A%2F%2Fmirror.example"), Path: "app/node_modules/widget/package.json"},
+			},
+		},
+	}
+	found := target.reportInventory()
+	require.Len(t, found, 5)
+	for _, c := range found {
+		require.True(t, c.Private, c.Name)
+	}
+}
+
+func TestLifecycleTrivyDistributionEpoch(t *testing.T) {
+	for _, tt := range []struct {
+		purl, version string
+		valid         bool
+	}{
+		{"pkg:deb/debian/passwd@4.13-1?arch=amd64&epoch=1", "1:4.13-1", true},
+		{"pkg:rpm/redhat/openssl-libs@3.0.1-2.el9?epoch=2", "2:3.0.1-2.el9", true},
+		{"pkg:rpm/redhat/openssl-libs@3.0.1-2.el9?epoch=2", "1:3.0.1-2.el9", false},
+		{"pkg:deb/debian/passwd@4.13-1?epoch=bogus", "4.13-1", false},
+		{"pkg:deb/debian/passwd@4.13-1?epoch=0", "4.13-1", true},
+		{"pkg:deb/debian/passwd@4.13-1", "1:4.13-1", false},
+	} {
+		c, ok := reportComponent(unversioned.ReportPackage{PURL: parsedPURL(t, tt.purl), Version: tt.version})
+		require.Equal(t, tt.valid, ok, tt.purl)
+		if ok {
+			require.Equal(t, tt.version, c.Version)
+			require.Equal(t, lifecycle.OSPackage, c.Type)
+			// Once normalized, a provider must see the same full version on both fields.
+			again, valid := reportComponent(unversioned.ReportPackage{PURL: parsedPURL(t, c.PURL), Version: tt.version})
+			require.True(t, valid)
+			require.Equal(t, c, again)
+		}
+	}
+}
+
+func TestLifecycleTrivyIdentityQualifiers(t *testing.T) {
+	p := parsedPURL(t, "pkg:rpm/fedora/tool@3.2?arch=x86_64&epoch=1&repository_url=mirror&tag_id=abc#bin")
+	c, ok := reportComponent(unversioned.ReportPackage{PURL: p, Version: "1:3.2"})
+	require.True(t, ok)
+	require.True(t, c.Private)
+	got := parsedPURL(t, c.PURL)
+	require.Equal(t, "1:3.2", got.Version)
+	require.Empty(t, got.Subpath)
+	require.Empty(t, got.Qualifiers, "only local lookups receive repository and tag qualifiers")
+	require.Len(t, p.Qualifiers, 4)
+}
+
+func TestLifecycleTrivyRepositoryPolicy(t *testing.T) {
+	for _, repo := range []string{"file:///tmp/packages", "https://user@mirror.example", "https://mirror.example/?token=private", "https://mirror.example/private-token/npm/"} {
+		p := packageurl.NewPackageURL("npm", "", "demo", "1.0.0", packageurl.Qualifiers{{Key: "repository_url", Value: repo}}, "")
+		c, ok := reportComponent(unversioned.ReportPackage{PURL: p})
+		require.True(t, ok)
+		require.True(t, c.Private)
+		require.Equal(t, "pkg:npm/demo@1.0.0", c.PURL)
+		data, err := json.Marshal(c)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "repository_url")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/full" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected provider URL: %s", r.URL)
+		}
+		fmt.Fprint(w, `{"result":[
+			{"name":"default","identifiers":[{"type":"purl","id":"pkg:npm/demo"}],"releases":[{"name":"1","isEol":true}]},
+			{"name":"scoped","identifiers":[{"type":"purl","id":"pkg:npm/demo?repository_url=mirror&tag_id=abc"}],"releases":[{"name":"1","isEol":false}]}
+		]}`)
+	}))
+	defer server.Close()
+	run, err := lifecycle.NewRun(server.URL)
+	require.NoError(t, err)
+	r := lifecycle.NewResult("sample", "linux/amd64")
+	for _, tc := range []struct {
+		qualifiers string
+		want       lifecycle.Status
+	}{
+		{"", lifecycle.EOL},
+		{"?repository_url=mirror&tag_id=abc", lifecycle.Supported},
+		{"?repository_url=mirror&tag_id=other", lifecycle.Unknown},
+		{"?vcs_url=private", lifecycle.Unknown},
+		{"?download_url=private", lifecycle.Unknown},
+	} {
+		c, ok := reportComponent(unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0"+tc.qualifiers)})
+		require.True(t, ok)
+		require.NotContains(t, c.PURL, "private")
+		r.Assess(t.Context(), run, []lifecycle.Component{c})
+		require.Equal(t, tc.want, r.Findings[len(r.Findings)-1].Status, tc.qualifiers)
+	}
+	require.Len(t, r.Findings, 5)
+}
+
+func TestLifecycleTrivyAPKPreservesPackageCase(t *testing.T) {
+	entry := unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:apk/wolfi/pqc-mldsa@1-r0?arch=x86_64"), Name: "PQC-MLDSA", Version: "1-r0"}
+	c, ok := reportComponent(entry)
+	require.True(t, ok)
+	require.Equal(t, entry.Name, c.Name)
+	entry.Name = "unrelated"
+	_, ok = reportComponent(entry)
+	require.False(t, ok)
+}
+
+func TestInventoryOptInWithUnavailableBuilder(t *testing.T) {
+	offlineLifecycleClient(t)
+	source := openSolveTestSource(t)
+	platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+	require.NoError(t, err)
+	var catalog atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/full" {
+			catalog.Add(1)
+			fmt.Fprint(w, `{"result":[]}`)
+			return
+		}
+		fmt.Fprint(w, `{"result":{"isEol":true}}`)
+	}))
+	defer server.Close()
+	for _, inventory := range []bool{false, true} {
+		opts := &types.Options{OCISource: source, ExitOnEOL: true, EOLAPIBaseURL: server.URL, Timeout: time.Minute}
+		if inventory {
+			opts.Lifecycle, err = lifecycle.NewRun(server.URL)
+			require.NoError(t, err)
+		}
+		target := &lifecycleTarget{platform: platform, updates: &unversioned.UpdateManifest{ImageID: id.String(), Metadata: unversioned.Metadata{
+			Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"},
+		}, Packages: []unversioned.ReportPackage{{PURL: parsedPURL(t, "pkg:npm/demo@1.2.3")}}}}
+		require.ErrorIs(t, lifecyclePreflight(t.Context(), opts, nil, lifecycleTargets{target}), types.ErrLifecyclePolicy)
+		if inventory {
+			require.EqualValues(t, 1, catalog.Load())
+			r := readLifecycleResults(t, opts.Lifecycle)
+			require.Len(t, r, 1)
+			require.Len(t, r[0].Components, 2)
+			require.NotEmpty(t, r[0].Gaps)
+		} else {
+			require.Zero(t, catalog.Load())
+		}
+	}
 }

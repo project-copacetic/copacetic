@@ -492,7 +492,7 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 
 				// Evaluate whether patching is needed and resolve the final tag
 				// Use targetRepo for skip detection (queries the registry where patched images are pushed)
-				action := evaluatePatchAction(targetRepo, targetTag, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel)
+				action := evaluatePatchAction(targetRepo, targetTag, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
 				finalTag := action.ResolvedTag
 				patchedImageRef := fmt.Sprintf("%s:%s", targetRepo, finalTag)
 				jobOpts := *opts // Shallow copy of the global options

@@ -334,11 +334,11 @@ func TestCheckReportForVulnerabilities(t *testing.T) {
 		}`
 		require.NoError(t, os.WriteFile(reportPath, []byte(report), 0o600))
 
-		updates, err := parsePatchReport(reportPath, "native", "os", "")
+		updates, err := parsePatchReport(reportPath, "native", "os", "", false)
 		require.NoError(t, err)
 		assert.True(t, updates.Empty())
 
-		updates, err = parsePatchReport(reportPath, "native", "os,library", "")
+		updates, err = parsePatchReport(reportPath, "native", "os,library", "", false)
 		require.NoError(t, err)
 		assert.False(t, updates.Empty())
 	})
@@ -668,7 +668,7 @@ func TestEvaluatePatchAction(t *testing.T) {
 			oldCheck := parsePatchReport
 			defer func() { parsePatchReport = oldCheck }()
 			checkCalled := false
-			parsePatchReport = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+			parsePatchReport = func(reportPath, scanner, pkgTypes, libraryPatchLevel string, _ bool) (*unversioned.UpdateManifest, error) {
 				checkCalled = true
 				if tt.reportError != nil {
 					return nil, tt.reportError
@@ -680,7 +680,7 @@ func TestEvaluatePatchAction(t *testing.T) {
 				return updates, nil
 			}
 
-			result := evaluatePatchAction(tt.repo, tt.baseTag, tt.scanner, tt.reports, "os", "patch")
+			result := evaluatePatchAction(tt.repo, tt.baseTag, tt.scanner, tt.reports, "os", "patch", false)
 
 			assert.Equal(t, tt.expectedSkip, result.CleanReport != nil, "ShouldSkip mismatch")
 			assert.Equal(t, tt.expectedReason, result.Reason, "Reason mismatch")

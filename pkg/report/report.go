@@ -53,11 +53,16 @@ func ValidatePlatformOS(manifest *unversioned.UpdateManifest, targetOS string) e
 // --library-patch-level: Trivy reports use the default "patch", and plugin reports keep the plugin's
 // own fixed versions.
 func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+	return ParseScanReport(file, scanner, pkgTypes, libraryPatchLevel, false)
+}
+
+// ParseScanReport optionally retains Trivy package inventory without changing update selection.
+func ParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string, inventory bool) (*unversioned.UpdateManifest, error) {
 	if scanner == "trivy" {
 		if libraryPatchLevel == "" {
 			libraryPatchLevel = utils.PatchTypePatch
 		}
-		return defaultParseScanReport(file, pkgTypes, libraryPatchLevel)
+		return defaultParseScanReport(file, pkgTypes, libraryPatchLevel, inventory)
 	}
 	manifest, err := customParseScanReport(file, scanner)
 	if err != nil {
@@ -215,9 +220,9 @@ func customParseScanReport(file, scanner string) (*unversioned.UpdateManifest, e
 	return updateManifest, nil
 }
 
-func defaultParseScanReport(file, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+func defaultParseScanReport(file, pkgTypes, libraryPatchLevel string, inventory bool) (*unversioned.UpdateManifest, error) {
 	allParsers := []ScanReportParser{
-		&TrivyParser{},
+		&TrivyParser{inventory: inventory},
 	}
 	for _, parser := range allParsers {
 		var manifest *unversioned.UpdateManifest

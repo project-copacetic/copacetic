@@ -10,13 +10,14 @@ import (
 	"strconv"
 	"strings"
 
+	scanutils "github.com/aquasecurity/trivy/pkg/scan/utils"
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
-type TrivyParser struct{}
+type TrivyParser struct{ inventory bool }
 
 var (
 	nodeVersionRe = regexp.MustCompile(`ENV NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)`)
@@ -626,6 +627,19 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	for i := range report.Results {
 		r := &report.Results[i]
 
+		// Capture only on explicit opt-in, before package-type filtering.
+		if t.inventory {
+			for j := range r.Packages {
+				pkg := &r.Packages[j]
+				location := pkg.FilePath
+				if location == "" && r.Class == trivyTypes.ClassLangPkg && strings.Contains(r.Target, "/") {
+					location = r.Target
+				}
+				updates.Packages = append(updates.Packages, unversioned.ReportPackage{
+					PURL: pkg.Identifier.PURL, Name: pkg.Name, Version: scanutils.FormatVersion(*pkg), Path: location,
+				})
+			}
+		}
 		// Process OS packages
 		if includeOS && r.Class == "os-pkgs" {
 			for v := range r.Vulnerabilities {

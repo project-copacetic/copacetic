@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -19,8 +21,38 @@ import (
 const DefaultEOLAPIBaseURL = "https://endoflife.date/api/v1/products"
 
 type endOfLifeProvider struct {
-	client http.Client
-	base   string
+	client   http.Client
+	base     string
+	catalog  *eolResource[eolCatalog]
+	mu       sync.Mutex
+	releases map[eolRoute]*eolResource[eolRelease]
+}
+
+// Waiters can leave independently; interrupted requests are never cached.
+type eolResource[T any] struct {
+	lock   chan struct{}
+	loaded bool
+	value  T
+	err    error
+}
+
+func newEOLResource[T any]() *eolResource[T] {
+	return &eolResource[T]{lock: make(chan struct{}, 1)}
+}
+
+func (r *eolResource[T]) get(ctx context.Context, load func(context.Context) (T, error)) (T, error) {
+	select {
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	case r.lock <- struct{}{}:
+		defer func() { <-r.lock }()
+	}
+	if !r.loaded {
+		r.value, r.err = load(ctx)
+		r.loaded = ctx.Err() == nil && (r.err == nil || errors.Is(r.err, errProviderNotFound))
+	}
+	return r.value, r.err
 }
 
 func newEndOfLife(base string) (*endOfLifeProvider, error) {
@@ -29,7 +61,7 @@ func newEndOfLife(base string) (*endOfLifeProvider, error) {
 		return nil, errors.New("invalid endoflife products base URL")
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/")
-	p := &endOfLifeProvider{base: u.String()}
+	p := &endOfLifeProvider{base: u.String(), catalog: newEOLResource[eolCatalog](), releases: make(map[eolRoute]*eolResource[eolRelease])}
 	p.client.Timeout = 10 * time.Second
 	p.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		// A response may omit the cycle name. Only an explicit 404 fallback
@@ -51,53 +83,103 @@ func cleanProductsURL(u *url.URL) bool {
 	return *u == plain && u.EscapedPath() == u.Path && (u.Path == "" || u.JoinPath().Path == u.Path)
 }
 
-type eolRelease struct {
-	Name, EOLFrom string
-	IsEOL         *bool
-	IsMaintained  bool
-}
-
 // ValidateEndpoint rejects a malformed mirror before attempting a patch.
 func ValidateEndpoint(base string) error {
 	_, err := newEndOfLife(base)
 	return err
 }
 
-// CheckOS requires an explicit isEol decision for the requested release.
-// Missing data and API failures never establish support or end of life.
+type eolRelease struct {
+	Name, EOLFrom string
+	IsEOL         *bool
+	IsMaintained  bool
+}
+
+// CheckOS requires an explicit decision for the requested release.
 func CheckOS(ctx context.Context, base, name, version string) (bool, error) {
 	p, err := newEndOfLife(base)
 	if err != nil {
 		return false, err
 	}
-	legacy, route := productRoutes(name, strings.ToLower(strings.TrimSpace(version)))
-	if route.product == "" {
-		return false, errors.New("unknown OS release")
-	}
-	if p.base != DefaultEOLAPIBaseURL && legacy != route {
-		r, err := p.release(ctx, legacy)
-		if !errors.Is(err, errProviderNotFound) {
-			return decision(legacy, r, err)
-		}
-	}
-	r, err := p.release(ctx, route)
-	return decision(route, r, err)
-}
-
-func decision(route eolRoute, r eolRelease, err error) (bool, error) {
+	r, err := p.lookupRelease(ctx, &Component{Type: OS, Name: name, Version: version})
 	if err != nil {
 		return false, err
 	}
-	if r.IsEOL == nil || cmp.Or(r.Name, route.cycle) != route.cycle {
-		return false, errors.New("missing or mismatched OS release decision")
+	if r.IsEOL == nil {
+		return false, errors.New("unknown OS release")
 	}
 	return *r.IsEOL, nil
+}
+
+func (p *endOfLifeProvider) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
+	result := LookupResult{APIVersion: APIVersion}
+	var catalogErr error
+	for i := range batch.Components {
+		c := &batch.Components[i]
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		// One failed catalog fetch is enough for this batch, not for later images.
+		var release eolRelease
+		var err error
+		if c.Type == OSPackage || c.Type == Library {
+			if catalogErr == nil {
+				release, catalogErr = p.lookupPackage(ctx, c, batch.Distribution)
+			}
+			err = catalogErr
+		} else {
+			release, err = p.lookupRelease(ctx, c)
+		}
+		if err != nil && !errors.Is(err, errProviderNotFound) {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			result.Errors = append(result.Errors, ComponentError{ID: c.ID, Source: endOfLifeName, Reason: err.Error()})
+			continue
+		}
+		f := Finding{ID: c.ID, Source: endOfLifeName, Scope: Upstream, Status: Unknown, EOLDate: release.EOLFrom}
+		if c.Type == OS {
+			f.Scope = DistributionScope
+		}
+		if release.IsEOL != nil {
+			f.Status = Supported
+			if *release.IsEOL {
+				f.Status = EOL
+			}
+		}
+		result.Findings = append(result.Findings, f)
+	}
+	return result, nil
+}
+
+func (p *endOfLifeProvider) lookupRelease(ctx context.Context, c *Component) (eolRelease, error) {
+	for _, route := range eolRoutes(c, p.base != DefaultEOLAPIBaseURL) {
+		p.mu.Lock()
+		resource := p.releases[route]
+		if resource == nil {
+			resource = newEOLResource[eolRelease]()
+			p.releases[route] = resource
+		}
+		p.mu.Unlock()
+		r, err := resource.get(ctx, func(ctx context.Context) (eolRelease, error) {
+			release, err := p.release(ctx, route)
+			if err == nil && (release.IsEOL == nil || cmp.Or(release.Name, route.cycle) != route.cycle) {
+				return eolRelease{}, errors.New("missing or mismatched release decision")
+			}
+			return release, err
+		})
+		if errors.Is(err, errProviderNotFound) {
+			continue // Only 404 permits the canonical mirror alias.
+		}
+		return r, err
+	}
+	return eolRelease{}, nil
 }
 
 func (p *endOfLifeProvider) release(ctx context.Context, route eolRoute) (eolRelease, error) {
 	var response struct{ Result eolRelease }
 	endpoint := p.base + "/" + route.product + "/releases/" + route.cycle
-	err := providerJSON(ctx, &p.client, endpoint, 1<<20, &response)
+	err := providerJSON(ctx, &p.client, endpoint, nil, 1<<20, &response)
 	return response.Result, err
 }
 
@@ -106,7 +188,7 @@ func CheckEOSL(base, name, version string) (bool, string, error) {
 	if name == "" || version == "" {
 		return false, "", errors.New("internal error: OS type and version must be provided for EOL check")
 	}
-	route, canonical := productRoutes(strings.ToLower(name), strings.ToLower(version))
+	route, canonical := productRoutes(OS, strings.ToLower(name), strings.ToLower(version))
 	if !legacySegment.MatchString(route.product) || !legacySegment.MatchString(route.cycle) {
 		log.Warn("Unable to determine OS product and version; skipping EOL check")
 		return false, "Normalization Failed", nil
@@ -150,18 +232,22 @@ const (
 	errProviderRateLimited providerStatus = http.StatusTooManyRequests
 )
 
-// Use the caller's budget, including retries. Never include
+// Both providers use the caller's budget, including retries. Never include
 // response bodies, redirect targets or request data in reported errors.
-func providerJSON[T any](ctx context.Context, client *http.Client, endpoint string, limit int64, dst *T) error {
+func providerJSON[T any](ctx context.Context, client *http.Client, endpoint string, body []byte, limit int64, dst *T) error {
 	for delay := time.Second; ; delay *= 2 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return errors.New("invalid provider request")
 		}
 		req.Header.Set("User-Agent", "copacetic")
+		if body != nil {
+			req.Method = http.MethodPost
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return providerIOError(ctx, err)

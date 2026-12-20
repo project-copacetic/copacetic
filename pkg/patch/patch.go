@@ -147,7 +147,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		}
 	}
 	image := opts.Image
-	if opts.ExitOnEOL {
+	if opts.ExitOnEOL && opts.Lifecycle == nil {
 		if err := lifecycle.ValidateEndpoint(lifecycleEndpoint(opts)); err != nil {
 			return err
 		}
@@ -174,13 +174,16 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if err := source.ValidateTempDir(os.TempDir()); err != nil {
 			return err
 		}
-		for _, path := range []string{opts.Output, opts.WorkingFolder} {
+		for _, path := range []string{opts.Output, opts.LifecycleOutput, opts.WorkingFolder} {
 			if err := source.ValidateWritePath(path); err != nil {
 				return err
 			}
 			if err := ocilayout.ValidateOutputWritePath(opts.OCIDir, path); err != nil {
 				return err
 			}
+		}
+		if err := source.ValidateNotInputFile(opts.LifecycleOutput); err != nil {
+			return err
 		}
 		if opts.Output != "" {
 			// The VEX writer stages a new file beside its destination. Use the
@@ -341,7 +344,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	log.Debugf("Using report file: %s", reportPath)
 	var parsedUpdates *unversioned.UpdateManifest
 	if len(targetPlatforms) == 0 || opts.OCISource != nil {
-		parsedUpdates, err = report.TryParseScanReport(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel)
+		parsedUpdates, err = report.ParseScanReport(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel, opts.Lifecycle != nil)
 		if err != nil {
 			return err
 		}
