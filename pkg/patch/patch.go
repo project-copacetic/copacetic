@@ -80,7 +80,8 @@ func Patch(ctx context.Context, opts *types.Options) error {
 		// Preserve completed outcomes, including a policy rejection that
 		// finished cleanup after the deadline. Other errors here are usually
 		// the cancellation itself, which is reported below.
-		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound) || errors.Is(err, types.ErrLifecyclePolicy)) {
+		if finished && (err == nil || errors.Is(err, types.ErrNoUpdatesFound) ||
+			errors.Is(err, types.ErrLifecyclePolicy) || (opts.ExitOnEOL && errors.Is(err, errOriginIntegrity))) {
 			return err
 		}
 

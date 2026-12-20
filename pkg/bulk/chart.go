@@ -100,7 +100,7 @@ func PatchChart(ctx context.Context, opts *types.Options) error {
 			if !opts.IgnoreError {
 				return err
 			}
-			if errors.Is(err, types.ErrLifecyclePolicy) {
+			if blocksImageOutput(opts, err) {
 				policyErr = errors.Join(policyErr, err)
 			}
 			continue

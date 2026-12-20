@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -93,7 +94,10 @@ func TestPatchChartCannotPublishAfterLifecycleRejection(t *testing.T) {
 	var tried []string
 	patchImage = func(_ context.Context, opts *types.Options) error {
 		tried = append(tried, opts.Image)
-		if len(tried) <= 2 {
+		if len(tried) == 1 {
+			return buildkit.ErrOriginIntegrity
+		}
+		if len(tried) == 2 {
 			return types.ErrLifecyclePolicy
 		}
 		return nil
@@ -106,6 +110,7 @@ func TestPatchChartCannotPublishAfterLifecycleRejection(t *testing.T) {
 		ChartName: "app", ChartVersion: "1", ChartRepo: "oci://example.org/charts",
 		ChartRegistry: "oci://example.org/patched", Push: true, IgnoreError: true, ExitOnEOL: true,
 	})
+	require.ErrorIs(t, err, buildkit.ErrOriginIntegrity)
 	require.ErrorIs(t, err, types.ErrLifecyclePolicy)
 	require.ElementsMatch(t, []string{"redis:7.0", "worker:1.0", "api:2.0"}, tried)
 	require.ErrorContains(t, err, tried[0])

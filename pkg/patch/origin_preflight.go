@@ -72,7 +72,7 @@ func preflightMultiPlatformOrigins(ctx context.Context, opts *types.Options, pla
 			}
 			_, err := initializePatchConfig(ctx, c, &Options{
 				ImageName: input.image, BaseImageLocator: input.locator, TargetPlatform: &p, SourceImageName: resolveImageReference(source),
-				ExpectedSourceDigest: input.digest, RequireBaseManifest: true,
+				ExpectedSourceDigest: input.digest, RequireBaseManifest: true, lifecycleChecked: opts.ExitOnEOL,
 			}, input.annotations)
 			if err != nil {
 				return nil, fmt.Errorf("validate origin for platform %s: %w", buildkit.FormatPlatform(p.Platform), err)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -326,6 +327,11 @@ func chartHasFailedPatches(res *chartResolution, failedSources map[string]struct
 	return false
 }
 
+// A failed identity check cannot authorize an image or a chart mapping.
+func blocksImageOutput(opts *types.Options, err error) bool {
+	return errors.Is(err, types.ErrLifecyclePolicy) || errors.Is(err, types.ErrImageReuseConversion) || (opts.ExitOnEOL && errors.Is(err, buildkit.ErrOriginIntegrity))
+}
+
 // PatchFromConfig orchestrates the bulk patching process based on a configuration file.
 func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options) error {
 	yamlFile, err := os.ReadFile(configPath) // #nosec G304 - configPath is provided by user via CLI flag
@@ -553,7 +559,7 @@ func PatchFromConfig(ctx context.Context, configPath string, opts *types.Options
 
 	var multiErr *multierror.Error
 	for err := range errChan {
-		if !opts.IgnoreError || errors.Is(err, types.ErrLifecyclePolicy) || errors.Is(err, types.ErrImageReuseConversion) {
+		if !opts.IgnoreError || blocksImageOutput(opts, err) {
 			multiErr = multierror.Append(multiErr, err)
 		}
 	}

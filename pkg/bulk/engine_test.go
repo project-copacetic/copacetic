@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
+	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -283,6 +284,11 @@ images:
 		require.ErrorIs(t, err, types.ErrLifecyclePolicy)
 		require.ErrorContains(t, err, "example.org/app:old")
 	}
+	patchImage = func(context.Context, *types.Options) error {
+		return fmt.Errorf("pinned input changed: %w", buildkit.ErrOriginIntegrity)
+	}
+	require.ErrorIs(t, PatchFromConfig(t.Context(), file, &types.Options{IgnoreError: true, ExitOnEOL: true}), buildkit.ErrOriginIntegrity)
+	require.NoError(t, PatchFromConfig(t.Context(), file, &types.Options{IgnoreError: true}))
 	patchImage = func(context.Context, *types.Options) error { return assert.AnError }
 	require.NoError(t, PatchFromConfig(t.Context(), file, &types.Options{IgnoreError: true, ExitOnEOL: true}))
 }

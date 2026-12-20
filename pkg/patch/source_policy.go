@@ -165,23 +165,33 @@ func authorizePinnedInput(
 	return &policytypes.Policy{Version: policy.Version, Rules: append(slices.Clone(policy.Rules), extra...)}, nil
 }
 
-// checkReuseChild uses the effective policy, including the exact ALLOWs
-// added by authorizePinnedInput. BuildKit resolves metadata without source
-// attributes and reads the pinned filesystem with registry-only resolution.
-func checkReuseChild(ctx context.Context, policy *policytypes.Policy, child string) error {
-	id, err := imageSourceIdentifier(child)
+// Check the effective policy after authorizePinnedInput adds exact ALLOWs.
+// BuildKit evaluates metadata without attributes and the filesystem with
+// the resolution mode used by the image source.
+func (t *lifecycleTarget) checkPinnedChild(ctx context.Context, policy *policytypes.Policy) error {
+	_, expected, pinned := strings.Cut(t.image, "@")
+	if !pinned {
+		return nil
+	}
+	id, err := imageSourceIdentifier(t.image)
 	if err != nil {
 		return err
 	}
 	engine := sourcepolicy.NewEngine([]*policytypes.Policy{policy})
-	for _, attrs := range []map[string]string{nil, {pb.AttrImageResolveMode: pb.AttrImageResolveModeForcePull}} {
+	for _, attrs := range []map[string]string{nil, {pb.AttrImageResolveMode: t.resolveMode().String()}} {
 		op := &pb.SourceOp{Identifier: id, Attrs: attrs}
 		_, err := engine.Evaluate(ctx, op)
 		if op.Identifier != id {
-			return fmt.Errorf("%w: %s", types.ErrImageReuseConversion, child)
+			// An ordinary patch can read the same immutable content from a mirror.
+			// Reuse, on the other hand, must check the exact published reference.
+			converted, image := strings.CutPrefix(op.Identifier, imageSourceScheme)
+			_, actual, _ := strings.Cut(converted, "@")
+			if t.registryChild != nil || !image || actual != expected {
+				return fmt.Errorf("%w: source policy changes pinned child %s", t.identityError(), t.image)
+			}
 		}
 		if err != nil {
-			return fmt.Errorf("evaluate source policy for reused child %s: %w", child, err)
+			return fmt.Errorf("evaluate source policy for pinned child %s: %w", t.image, err)
 		}
 	}
 	return nil

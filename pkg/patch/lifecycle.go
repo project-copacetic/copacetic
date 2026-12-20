@@ -198,10 +198,10 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		return err
 	}
 	for _, t := range targets {
-		if solve.SourcePolicy == nil || t.registryChild == nil {
+		if solve.SourcePolicy == nil || opts.OCISource != nil {
 			continue
 		}
-		if err := checkReuseChild(ctx, solve.SourcePolicy, t.image); err != nil {
+		if err := t.checkPinnedChild(ctx, solve.SourcePolicy); err != nil {
 			return err
 		}
 	}
@@ -353,13 +353,24 @@ func (t *lifecycleTarget) matchesReport(data []byte) bool {
 	return json.Unmarshal(data, &actual) == nil && t.matchesPlatform(&actual)
 }
 
+func (t *lifecycleTarget) resolveMode() llb.ResolveMode {
+	if t.registryChild != nil {
+		return llb.ResolveModeForcePull
+	}
+	return llb.ResolveModePreferLocal
+}
+
+func (t *lifecycleTarget) identityError() error {
+	if t.registryChild != nil {
+		return types.ErrImageReuseConversion
+	}
+	return errOriginIntegrity
+}
+
 func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *types.Options) (*buildkit.Config, error) {
 	p := &t.platform.Platform
 	source := opts.OCISource
 	if source == nil {
-		if t.registryChild != nil {
-			return buildkit.ReadSuppliedImageWithMode(ctx, c, t.image, p, llb.ResolveModeForcePull)
-		}
 		// Unnamed local children are not necessarily resolvable by digest
 		// until this gateway has seen the original local name.
 		if t.localRoot != "" {
@@ -367,7 +378,7 @@ func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *
 				return nil, err
 			}
 		}
-		return buildkit.ReadSuppliedImage(ctx, c, t.image, p)
+		return buildkit.ReadSuppliedImageWithMode(ctx, c, t.image, p, t.resolveMode())
 	}
 	data, err := source.ResolveImageConfig(ctx, c, p)
 	if err != nil {
@@ -389,12 +400,9 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 	if opts.OCISource == nil {
 		_, actual, _ := strings.Cut(cfg.SuppliedImage, "@")
 		if _, selected, pinned := strings.Cut(t.image, "@"); pinned && selected != actual {
-			if t.registryChild != nil {
-				t.policy = fmt.Errorf("%w: expected %s, got %s", types.ErrImageReuseConversion, selected, actual)
-				t.checked = true
-				return
-			}
-			log.Warn("Resolved image digest differs from selected input")
+			// A different input is a confirmed integrity failure, not missing OS evidence.
+			t.policy = fmt.Errorf("%w: expected %s, got %s", t.identityError(), selected, actual)
+			t.checked = true
 			return
 		}
 	}

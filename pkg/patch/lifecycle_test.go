@@ -679,18 +679,59 @@ func TestLifecycleReusedChildUsesRegistryForConfigAndLayers(t *testing.T) {
 	gateway.AssertExpectations(t)
 }
 
-func TestLifecycleRejectsReusedChildDigestMismatch(t *testing.T) {
+func TestLifecycleRejectsChildDigestMismatch(t *testing.T) {
 	child := digest.FromString("published child")
 	pinned := "example.invalid/app@" + child.String()
-	target := &lifecycleTarget{
-		platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}},
-		image:    pinned, registryChild: &ispec.Descriptor{Digest: child}, updates: &unversioned.UpdateManifest{},
+	for _, tc := range []struct {
+		name    string
+		reuse   *ispec.Descriptor
+		updates *unversioned.UpdateManifest
+		want    error
+	}{
+		{"patch", nil, nil, errOriginIntegrity},
+		{"clean report", nil, &unversioned.UpdateManifest{}, errOriginIntegrity},
+		{"reuse", &ispec.Descriptor{Digest: child}, &unversioned.UpdateManifest{}, types.ErrImageReuseConversion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, image: pinned, registryChild: tc.reuse, updates: tc.updates}
+			gateway := new(mocks.MockGWClient)
+			gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return("example.invalid/app:other", digest.FromString("other"), []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
+			opts := &types.Options{Image: "example.invalid/app:patched", ExitOnEOL: true, IgnoreError: true, Timeout: time.Minute}
+			err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+			require.ErrorIs(t, err, tc.want)
+			require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
+			gateway.AssertExpectations(t)
+		})
 	}
-	gateway := new(mocks.MockGWClient)
-	gateway.On("ResolveImageConfig", mock.Anything, pinned, mock.Anything).Return("example.invalid/app:other", digest.FromString("other"), []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
-	opts := &types.Options{Image: "example.invalid/app:patched", ExitOnEOL: true, Timeout: time.Minute}
-	err := lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
-	require.ErrorIs(t, err, types.ErrImageReuseConversion)
-	require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
-	gateway.AssertExpectations(t)
+}
+
+func TestLifecyclePinnedPatchConversion(t *testing.T) {
+	child := digest.FromString("selected child")
+	pinned := "example.invalid/app@" + child.String()
+	opts := &types.Options{Image: "example.invalid/app:original", ExitOnEOL: true, IgnoreError: true, Timeout: time.Minute}
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", policy)
+	for _, tc := range []struct {
+		name, constraint, replacement string
+		allow                         bool
+	}{
+		{"metadata", "", "example.invalid/app:replacement", false},
+		{"filesystem", `,"constraints":[{"key":"image.resolvemode","value":"local"}]`, "example.invalid/app@" + digest.FromString("replacement").String(), false},
+		{"same content on mirror", "", "mirror.invalid/app@" + child.String(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"rules":[{"action":"CONVERT","selector":{"identifier":"docker-image://%s"%s},"updates":{"identifier":"docker-image://%s"}}]}`, pinned, tc.constraint, tc.replacement)
+			require.NoError(t, os.WriteFile(policy, []byte(body), 0o600))
+			bk := new(recordingBuildClient)
+			target := &lifecycleTarget{platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, image: pinned}
+			err := lifecyclePreflight(t.Context(), opts, bk, lifecycleTargets{target})
+			if tc.allow {
+				require.NoError(t, err)
+				require.Len(t, bk.solveOpts, 1)
+				return
+			}
+			require.ErrorIs(t, err, errOriginIntegrity)
+			require.Empty(t, bk.solveOpts)
+		})
+	}
 }

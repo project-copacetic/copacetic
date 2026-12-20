@@ -283,7 +283,9 @@ Copa checks the supplied image, not a previous base image or a Chisel release ov
 
 Use reports from a trusted scanner. The configuration digest identifies the image, but it does not authenticate the distribution or version stated in the report. If Copa cannot read `os-release`, an altered report could hide an EOL release or cause a false rejection.
 
-Missing evidence or an inconclusive lookup produces a warning, not a support verdict. Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
+Missing evidence or an inconclusive lookup produces a warning, not a support verdict. If BuildKit resolves a different image digest after Copa has selected the input, `--exit-on-eol` stops the patch with an integrity error, even when the replacement has valid patch history.
+
+Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
 
 `--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Only a 404 on a legacy release path permits trying its canonical alias on the same mirror.
 

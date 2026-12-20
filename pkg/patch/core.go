@@ -40,7 +40,7 @@ type Options struct {
 	// while content is read through ImageName. Empty means ImageName.
 	BaseImageLocator string
 	// ExpectedSourceDigest is the captured child-manifest digest that the
-	// BuildKit resolution must match on a first multi-platform patch.
+	// BuildKit resolution must match, independently of any recorded base.
 	ExpectedSourceDigest digest.Digest
 	// RequireBaseManifest omits unverified lineage on older re-patched
 	// multi-platform children rather than publishing a top-level index digest as
@@ -394,6 +394,15 @@ func initializePatchConfig(ctx context.Context, c gwclient.Client, opts *Options
 }
 
 func sourceLineageForPatch(config *buildkit.Config, opts *Options) (*types.SourceLineage, error) {
+	// On a re-patch SourceLineage describes the original base, not the
+	// supplied child. Check the latter against the lifecycle selection even
+	// when recovery of the recorded base succeeded.
+	if opts.lifecycleChecked && opts.RequireBaseManifest && config != nil && config.SuppliedImage != "" {
+		_, supplied, _ := strings.Cut(config.SuppliedImage, "@")
+		if supplied != opts.ExpectedSourceDigest.String() {
+			return nil, fmt.Errorf("BuildKit source does not match captured source manifest: expected %q, resolved %q", opts.ExpectedSourceDigest, supplied)
+		}
+	}
 	if opts.RequireBaseManifest && (config == nil || config.PatchedConfigData == nil) && !isUnverifiedLegacyFallback(config) {
 		var resolved digest.Digest
 		if config != nil && config.SourceLineage.Valid() {
