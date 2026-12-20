@@ -241,7 +241,8 @@ func patchSingleArchImageWithSourceAndUpdates(
 	}
 	release()
 	if err != nil {
-		if !multiPlatform && (opts.ExitOnEOL || opts.Lifecycle != nil) && target.canVerifyReport() {
+		// Inventory still needs a coverage gap when there is no verifiable report.
+		if !multiPlatform && (opts.Lifecycle != nil || (opts.ExitOnEOL && target.canVerifyReport())) {
 			target.image = ref
 			target.unavailable = err
 			return nil, errors.Join(err, lifecyclePreflight(ctx, opts, nil, lifecycleTargets{target}))

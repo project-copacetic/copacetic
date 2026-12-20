@@ -150,7 +150,12 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 				continue
 			}
 		}
-		if desc.Platform.OS == "" {
+		// Don't let normalization fill an absent OS from the host. An explicit
+		// unknown/unknown entry is a non-image placeholder, not a patch target.
+		if !knownLifecyclePlatform(desc.Platform) {
+			if desc.Platform.OS != unknownPlatform || desc.Platform.Architecture != unknownPlatform {
+				recordRegistryGap(opts.Lifecycle, image, desc.Digest)
+			}
 			continue
 		}
 		p := platforms.Normalize(*desc.Platform)
@@ -167,13 +172,17 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	return targets.preflight(ctx, opts, nil, deadline, policy)
 }
 
+func knownLifecyclePlatform(p *ispec.Platform) bool {
+	return p.OS != "" && p.OS != unknownPlatform && p.Architecture != "" && p.Architecture != unknownPlatform
+}
+
 // Supported siblings outside the selection are out of scope. Keep known
 // unsupported platforms only so preflight can record a gap without a solve.
 func includeLifecyclePlatform(opts *types.Options, p *ispec.Platform, selected bool) bool {
 	if isSupportedPatchPlatform(p) {
 		return selected
 	}
-	return opts.Lifecycle != nil && p.OS != "" && p.OS != unknownPlatform && p.Architecture != "" && p.Architecture != unknownPlatform
+	return opts.Lifecycle != nil && knownLifecyclePlatform(p)
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
@@ -222,6 +231,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		unsupported := !isSupportedPatchPlatform(&t.platform.Platform)
 		if opts.Lifecycle != nil {
 			t.result = lifecycle.NewResult(sourceDisplayName(opts), buildkit.FormatPlatform(t.platform.Platform))
+			if t.registryChild != nil {
+				t.result.Digest = t.registryChild.Digest.String()
+			}
 			if unsupported {
 				t.result.Gap(fmt.Errorf("unsupported patch platform %s", t.result.Platform))
 				opts.Lifecycle.Record(t.result)
@@ -265,6 +277,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 		defer cancel()
 		targets.each(func(t *lifecycleTarget) {
 			if !t.checked {
+				if t.result != nil {
+					t.result.Gaps = append(t.result.Gaps, "BuildKit could not inspect the input image.")
+				}
 				t.reportOnly(fallback, opts, solve.SourcePolicy)
 			}
 		})

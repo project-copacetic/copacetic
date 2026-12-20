@@ -1208,6 +1208,40 @@ func TestLifecycleTrivyAPKPreservesPackageCase(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestLifecycleBuilderFailureWithUnverifiedInventory(t *testing.T) {
+	var attempts, requests atomic.Int32
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	unavailable := errors.New("unavailable builder")
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+		attempts.Add(1)
+		return nil, unavailable
+	}
+	mirror := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer mirror.Close()
+	for _, id := range []string{"", "malformed"} {
+		run, err := lifecycle.NewRun(mirror.URL)
+		require.NoError(t, err)
+		opts := &types.Options{Image: "example.invalid/app:1", PatchedTag: "patched", Report: "parsed", PkgTypes: "os", Lifecycle: run, Timeout: time.Minute}
+		platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+		updates := &unversioned.UpdateManifest{
+			ImageID: id, Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}},
+			OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}},
+			Packages:  []unversioned.ReportPackage{{PURL: parsedPURL(t, "pkg:npm/demo@1.2.3")}},
+		}
+		_, err = patchSingleArchImageWithUpdates(t.Context(), opts, platform, false, nil, updates)
+		require.ErrorIs(t, err, unavailable)
+		require.EqualValues(t, 1, attempts.Swap(0))
+		require.Zero(t, requests.Load())
+		results := readLifecycleResults(t, run)
+		require.Len(t, results, 1)
+		require.Equal(t, lifecycle.NotInspected, results[0].Inspection)
+		require.Contains(t, strings.Join(results[0].Gaps, " "), "BuildKit")
+		require.Empty(t, results[0].Components)
+		require.Empty(t, results[0].Findings)
+	}
+}
+
 func TestInventoryOptInWithUnavailableBuilder(t *testing.T) {
 	offlineLifecycleClient(t)
 	source := openSolveTestSource(t)
