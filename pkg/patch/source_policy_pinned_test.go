@@ -100,6 +100,17 @@ func TestAuthorizePinnedInput(t *testing.T) {
 		_, err = sourcepolicy.NewEngine([]*policytypes.Policy{got}).Evaluate(t.Context(), &pb.SourceOp{Identifier: imageSourceScheme + child})
 		require.NoError(t, err)
 	})
+	t.Run("exact tag filesystem allowance does not grant child metadata", func(t *testing.T) {
+		for _, mode := range []llb.ResolveMode{llb.ResolveModePreferLocal, llb.ResolveModeForcePull} {
+			policy := allowlist()
+			policy.Rules[1].Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: mode.String()}}
+			input := imagePolicy{policy, mode}
+			got, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.NoError(t, err)
+			_, err = sourcepolicy.NewEngine([]*policytypes.Policy{got}).Evaluate(t.Context(), &pb.SourceOp{Identifier: imageSourceScheme + child})
+			require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied, mode.String())
+		}
+	})
 	t.Run("filesystem-only allowance does not authorize metadata", func(t *testing.T) {
 		for _, mode := range []llb.ResolveMode{llb.ResolveModePreferLocal, llb.ResolveModeForcePull} {
 			policy := allowlist()

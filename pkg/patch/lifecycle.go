@@ -66,13 +66,15 @@ func lifecycleEndpoint(opts *types.Options) string {
 
 func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
 
+const unknownPlatform = "unknown"
+
 // Never assign a report's platform or inventory to an unresolved registry
 // image. Only include a digest if the registry already identified the child.
 func recordRegistryGap(run *lifecycle.Run, image string, child digest.Digest) {
 	if run == nil {
 		return
 	}
-	r := lifecycle.NewResult(image, "unknown")
+	r := lifecycle.NewResult(image, unknownPlatform)
 	r.Digest = child.String()
 	r.Gaps = append(r.Gaps, "Registry discovery failed; the image platform and scanner inventory could not be verified.")
 	run.Record(r)
@@ -149,11 +151,11 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 				continue
 			}
 		}
-		if desc.Platform.OS == "" || !isSupportedPatchPlatform(desc.Platform) {
+		if desc.Platform.OS == "" {
 			continue
 		}
 		p := platforms.Normalize(*desc.Platform)
-		if len(requested) > 0 && !requested[platforms.Format(p)] {
+		if !includeLifecyclePlatform(opts, &p, len(requested) == 0 || requested[platforms.Format(p)]) {
 			continue
 		}
 		targets = append(targets, &lifecycleTarget{
@@ -166,6 +168,15 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	return targets.preflight(ctx, opts, nil, deadline, policy)
 }
 
+// Supported siblings outside the selection are out of scope. Keep known
+// unsupported platforms only so preflight can record a gap without a solve.
+func includeLifecyclePlatform(opts *types.Options, p *ispec.Platform, selected bool) bool {
+	if isSupportedPatchPlatform(p) {
+		return selected
+	}
+	return opts.InventoryEnabled() && p.OS != "" && p.OS != unknownPlatform && p.Architecture != "" && p.Architecture != unknownPlatform
+}
+
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
 	if !opts.ExitOnEOL && opts.Lifecycle == nil {
 		return nil
@@ -173,8 +184,8 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 	var targets lifecycleTargets
 	for i := range platforms {
 		p := &platforms[i]
-		in := inputs[buildkit.PlatformKey(p.Platform)]
-		if !p.ShouldPreserve {
+		if includeLifecyclePlatform(opts, &p.Platform, !p.ShouldPreserve) {
+			in := inputs[buildkit.PlatformKey(p.Platform)]
 			targets = append(targets, &lifecycleTarget{platform: p, image: in.image, updates: in.updates, localRoot: in.localRoot, child: in.digest})
 		}
 	}

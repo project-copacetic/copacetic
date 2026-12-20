@@ -227,9 +227,9 @@ func (p imagePolicy) needsPinnedAllow(ctx context.Context, requestedID, pinnedID
 		if mutated || !errors.Is(err, sourcepolicy.ErrSourceDenied) {
 			return false, err
 		}
-		// If only metadata is denied, carry an allowance only when the tag
-		// itself can be read without resolve-mode attributes.
-		if !needed && metadata {
+		// A filesystem allowance cannot authorize an attribute-free metadata
+		// read. Check the tag even if the filesystem also needed a rule.
+		if metadata {
 			changed, err := engine.Evaluate(ctx, &pb.SourceOp{Identifier: requestedID})
 			if changed || errors.Is(err, sourcepolicy.ErrSourceDenied) {
 				return false, nil

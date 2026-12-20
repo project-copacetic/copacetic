@@ -29,6 +29,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/stretchr/testify/require"
@@ -207,6 +208,16 @@ func TestUnsupportedRegistryPlatformsStopBeforeBuildKit(t *testing.T) {
 	}
 	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
 	require.ErrorContains(t, patchWithContext(t.Context(), opts), "no supported patch platforms")
+	t.Run("registry reuse reports unsupported images without inspecting them", func(t *testing.T) {
+		run, err := lifecycle.NewRun(nil, "https://mirror.invalid/products", false)
+		require.NoError(t, err)
+		reuse := &types.Options{Image: ref.Name(), Lifecycle: run, Timeout: time.Minute}
+		require.NoError(t, CheckReusedImageOS(t.Context(), reuse, &unversioned.UpdateManifest{}))
+		results := readLifecycleResults(t, run)
+		require.Len(t, results, 2)
+		require.Equal(t, "freebsd/amd64", results[0].Platform)
+		require.Equal(t, "linux/loong64", results[1].Platform)
+	})
 	// A directory may contain reports for both supported and unsupported
 	// children. Only the supported one should reach origin preflight.
 	opts.Report = t.TempDir()
@@ -524,7 +535,7 @@ func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 			{Action: policytypes.PolicyAction_DENY, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Context().Name() + "*", MatchType: policytypes.MatchType_WILDCARD}},
 			{Action: policytypes.PolicyAction_ALLOW, Selector: &policytypes.Selector{
 				Identifier:  imageSourceScheme + ref.Name(),
-				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}},
+				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Condition: policytypes.AttrMatch_NOTEQUAL, Value: pb.AttrImageResolveModePreferLocal}},
 			}},
 			{
 				Action: policytypes.PolicyAction_CONVERT,

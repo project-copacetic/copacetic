@@ -34,7 +34,9 @@ Repeat `--lifecycle-providers` or separate names with commas. An explicit list o
 
 The scanner-only check does not inspect the filesystem for applications or prove which files belong to a distribution. A missing inventory is a coverage gap, not evidence of support.
 
-Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. For Go modules, Copa preserves the case of the full module path from Trivy’s `Name` when it agrees with the lowercased PURL. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
+When patching a mixed-platform image, Copa lists preserved unsupported platforms as `not-inspected` with a coverage gap. The lifecycle check does not pull their layers or query providers for them. Supported platforms outside the patch selection are omitted.
+
+Trivy's optional `Results[].Packages` can add versioned PURLs from other ecosystems, including Maven. Copa checks the platform and image configuration digest before accepting the inventory. Unverified entries are skipped. A versioned PURL is enough when Trivy omits the package name. If Trivy also supplies a name or version, it must agree with the PURL. For Go modules, Copa preserves the case of the full module path from Trivy’s `Name` when it agrees with the lowercased PURL. Lifecycle findings never select updates, contribute to vulnerability counts or establish VEX remediation.
 
 If the filesystem is unavailable, Copa uses report OS metadata only when it can verify the platform and configuration digest. Otherwise the OS check is inconclusive. A selected plugin can assess a verified distribution ID such as `wolfi` even when the built-in provider has no matching product. Copa does not send unmapped IDs to endoflife.date or its mirror. This does not add patch support for new distributions.
 

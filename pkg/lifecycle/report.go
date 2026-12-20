@@ -147,7 +147,7 @@ func providerReason(reason string) string {
 }
 
 func (r *Result) summary() {
-	prefix := fmt.Sprintf("Lifecycle for %s (%s, input image)", r.Image, r.Platform)
+	prefix := fmt.Sprintf("Lifecycle for %s (%s, input image)", display(r.Image), display(r.Platform))
 	if r.OSStatus() == Unknown {
 		log.Warnf("%s: OS support check inconclusive; proceeding without a confirmed OS status", prefix)
 	}
