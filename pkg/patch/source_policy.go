@@ -195,8 +195,12 @@ func (t *lifecycleTarget) validateSource(ctx context.Context, policy *policytype
 	}
 	engine := sourcepolicy.NewEngine([]*policytypes.Policy{policy})
 	for _, attrs := range []map[string]string{{pb.AttrImageResolveMode: t.resolveMode().String()}, nil} {
-		op := &pb.SourceOp{Identifier: id, Attrs: attrs}
+		op := &pb.SourceOp{Identifier: id, Attrs: maps.Clone(attrs)}
 		_, err := engine.Evaluate(ctx, op)
+		// A layer limit can change the filesystem without changing the digest.
+		if !maps.Equal(attrs, op.Attrs) {
+			return fmt.Errorf("%w: source policy changes selected image attributes for %s", t.identityError(), source)
+		}
 		if op.Identifier != id {
 			// An ordinary patch can read the same immutable content from a mirror.
 			// Reuse, on the other hand, must check the exact published reference.

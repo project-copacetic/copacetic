@@ -372,23 +372,26 @@ images:
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 	child := tag.Context().Digest(manifest.String()).Name()
+	replacement := &policytypes.Update{Identifier: "docker-image://" + repo + "/app:other"}
 	for _, tc := range []struct {
 		name, ref string
+		update    *policytypes.Update
 		want      error
 	}{
-		{"tag conversion", tag.Name(), types.ErrImageReuseConversion},
-		{"digest conversion", child, types.ErrImageReuseConversion},
-		{"tag pull denied", tag.Name(), sourcepolicy.ErrSourceDenied},
-		{"digest pull denied", child, sourcepolicy.ErrSourceDenied},
+		{"tag conversion", tag.Name(), replacement, types.ErrImageReuseConversion},
+		{"digest conversion", child, replacement, types.ErrImageReuseConversion},
+		{"digest layer limit", child, &policytypes.Update{Attrs: map[string]string{pb.AttrImageLayerLimit: "1"}}, types.ErrImageReuseConversion},
+		{"tag pull denied", tag.Name(), nil, sourcepolicy.ErrSourceDenied},
+		{"digest pull denied", child, nil, sourcepolicy.ErrSourceDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := &policytypes.Rule{Selector: &policytypes.Selector{Identifier: "docker-image://" + tc.ref}}
-			if tc.want == sourcepolicy.ErrSourceDenied {
+			if tc.update == nil {
 				rule.Action = policytypes.PolicyAction_DENY
 				rule.Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}}
 			} else {
 				rule.Action = policytypes.PolicyAction_CONVERT
-				rule.Updates = &policytypes.Update{Identifier: "docker-image://" + repo + "/app:other"}
+				rule.Updates = tc.update
 			}
 			policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{rule}})
 			require.NoError(t, err)
