@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/solver/pb"
+	"github.com/moby/buildkit/sourcepolicy"
 	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
@@ -405,6 +406,37 @@ func TestLifecycleReuseSHA512Config(t *testing.T) {
 	require.ErrorIs(t, CheckReusedImageOS(t.Context(), opts, report), types.ErrLifecyclePolicy)
 }
 
+func TestLifecycleReuseChecksTagPolicyBeforeRegistry(t *testing.T) {
+	var reads atomic.Int32
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer reg.Close()
+	image := reg.Listener.Addr().String() + "/fixture/app:patched"
+	path := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", path)
+	for _, tc := range []struct {
+		action string
+		want   error
+	}{
+		{"DENY", sourcepolicy.ErrSourceDenied},
+		{"CONVERT", types.ErrImageReuseConversion},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			policy := fmt.Sprintf(`{"rules":[{"action":%q,"selector":{"identifier":"docker-image://%s","match_type":"EXACT",
+				"constraints":[{"key":"image.resolvemode","value":"pull"}]},"updates":{"identifier":"docker-image://replacement.invalid/app:other"}}]}`, tc.action, image)
+			require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
+			selected, err := policyImageReference(t.Context(), image)
+			require.NoError(t, err)
+			require.Equal(t, image, selected, "ordinary patch selection still prefers local images")
+			opts := &types.Options{ExitOnEOL: true, Image: image, Timeout: time.Minute}
+			require.ErrorIs(t, CheckReusedImageOS(t.Context(), opts, &unversioned.UpdateManifest{}), tc.want)
+			require.Zero(t, reads.Load())
+		})
+	}
+}
+
 func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 	// The output registry has a second platform that the daemon does not.
 	var localReads atomic.Int32
@@ -490,7 +522,10 @@ func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 		child := ref.Context().Digest(m.Manifests[1].Digest.String()).Name()
 		policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{
 			{Action: policytypes.PolicyAction_DENY, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Context().Name() + "*", MatchType: policytypes.MatchType_WILDCARD}},
-			{Action: policytypes.PolicyAction_ALLOW, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Name()}},
+			{Action: policytypes.PolicyAction_ALLOW, Selector: &policytypes.Selector{
+				Identifier:  imageSourceScheme + ref.Name(),
+				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}},
+			}},
 			{
 				Action: policytypes.PolicyAction_CONVERT,
 				Selector: &policytypes.Selector{

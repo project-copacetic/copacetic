@@ -79,9 +79,13 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if err := report.ValidatePlatformOS(clean, LINUX); err != nil {
 		return err
 	}
-	image, err := policyImageReference(ctx, opts.Image)
+	policy, err := readImagePolicy(llb.ResolveModeForcePull)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
+	}
+	image, err := policy.imageReference(ctx, opts.Image)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
 	// A reuse mapping still names the original tag. Never authorize that
 	// mapping by inspecting a policy-selected replacement instead.
@@ -140,7 +144,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if len(targets) == 0 {
 		log.Warnf("No selected supported platforms in registry output %s; OS support is unknown", image)
 	}
-	return targets.preflight(ctx, opts, nil, deadline)
+	return targets.preflight(ctx, opts, nil, deadline, policy)
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
@@ -173,13 +177,18 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 // An empty-report-only run budgets even the builder connection. Otherwise
 // required pulls use the patch deadline. Checks overlap; none may outlive the patch.
 func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, targets lifecycleTargets) error {
-	return targets.preflight(parent, opts, bk, time.Now().Add(lifecycleTimeout(opts.Timeout)))
-}
-
-func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time) error {
 	if !opts.ExitOnEOL {
 		return nil
 	}
+	deadline := time.Now().Add(lifecycleTimeout(opts.Timeout))
+	policy, err := readImagePolicy(llb.ResolveModePreferLocal)
+	if err != nil {
+		return err
+	}
+	return targets.preflight(parent, opts, bk, deadline, policy)
+}
+
+func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time, input imagePolicy) error {
 	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool { return !isSupportedPatchPlatform(&t.platform.Platform) })
 	if len(targets) == 0 {
 		return nil
@@ -196,9 +205,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 	for _, t := range targets {
 		images = append(images, t.image)
 	}
-	solve, err := preflightSolve(ctx, opts, images)
+	solve, err := input.preflightSolve(ctx, opts, images)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
 	for _, t := range targets {
 		if solve.SourcePolicy == nil || opts.OCISource != nil {

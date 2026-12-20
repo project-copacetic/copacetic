@@ -6,6 +6,7 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -54,7 +55,11 @@ func preflightMultiPlatformOrigins(ctx context.Context, opts *types.Options, pla
 	for _, p := range selected {
 		pinned = append(pinned, inputs[buildkit.PlatformKey(p.Platform)].image)
 	}
-	solveOpt, err := preflightSolve(ctx, opts, pinned)
+	policy, err := readImagePolicy(llb.ResolveModePreferLocal)
+	if err != nil {
+		return err
+	}
+	solveOpt, err := policy.preflightSolve(ctx, opts, pinned)
 	if err != nil {
 		return err
 	}
@@ -85,20 +90,14 @@ func preflightMultiPlatformOrigins(ctx context.Context, opts *types.Options, pla
 
 // Origin validation and lifecycle inspection use the same authenticated,
 // export-free solve and source policy for the same pinned inputs.
-func preflightSolve(ctx context.Context, opts *types.Options, pinned []string) (client.SolveOpt, error) {
+func (p imagePolicy) preflightSolve(ctx context.Context, opts *types.Options, pinned []string) (client.SolveOpt, error) {
 	solve := authenticatedSolveOpt()
-	policy, err := readSourcePolicy()
-	if err != nil {
-		return solve, err
-	}
-	if err = validateSourcePolicy(policy); err != nil {
-		return solve, err
-	}
 	if opts.OCISource != nil {
 		opts.OCISource.AddToSolveOpt(&solve)
-	} else {
-		policy, err = authorizePinnedInput(ctx, policy, opts.Image, pinned...)
+		solve.SourcePolicy = p.rules
+		return solve, nil
 	}
-	solve.SourcePolicy = policy
+	var err error
+	solve.SourcePolicy, err = p.authorizePinnedInput(ctx, opts.Image, pinned...)
 	return solve, err
 }
