@@ -535,7 +535,7 @@ func TestLifecycleReuseChecksRegistryNotDaemon(t *testing.T) {
 			{Action: policytypes.PolicyAction_DENY, Selector: &policytypes.Selector{Identifier: imageSourceScheme + ref.Context().Name() + "*", MatchType: policytypes.MatchType_WILDCARD}},
 			{Action: policytypes.PolicyAction_ALLOW, Selector: &policytypes.Selector{
 				Identifier:  imageSourceScheme + ref.Name(),
-				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}},
+				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Condition: policytypes.AttrMatch_NOTEQUAL, Value: pb.AttrImageResolveModePreferLocal}},
 			}},
 			{
 				Action: policytypes.PolicyAction_CONVERT,
