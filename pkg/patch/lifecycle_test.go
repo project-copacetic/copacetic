@@ -171,7 +171,13 @@ func TestLifecyclePluginChecksVerifiedReportFamily(t *testing.T) {
 	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
 	id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
 	require.NoError(t, err)
-	mirror := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	var streamLookup atomic.Bool
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/centos-stream/releases/9" {
+			streamLookup.Store(true)
+			fmt.Fprint(w, `{"result":{"isEol":false}}`)
+			return
+		}
 		t.Errorf("unexpected built-in lookup %s", r.URL.Path)
 	}))
 	defer mirror.Close()
@@ -184,6 +190,7 @@ echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"eol","scope":"ve
 	require.NoError(t, os.Chmod(plugin, 0o700))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, tc := range []struct{ name, family, imageID, arch, want string }{
+		{"CentOS Stream", "centos-stream", id.String(), "amd64", "centos-stream"},
 		{"custom family", " Wolfi ", id.String(), "amd64", "wolfi"},
 		{"not a display name", "notubuntu", id.String(), "amd64", "notubuntu"},
 		{"stale report", "wolfi", digest.FromString("other").String(), "amd64", ""},
@@ -198,9 +205,10 @@ echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"eol","scope":"ve
 			opts := &types.Options{OCISource: source, Lifecycle: run, ExitOnEOL: true, IgnoreError: true, Timeout: time.Minute}
 			report := &unversioned.UpdateManifest{ImageID: tc.imageID, Metadata: unversioned.Metadata{
 				Config: unversioned.Config{OS: "linux", Arch: tc.arch},
-				OS:     unversioned.OS{Type: tc.family, Version: "2024.1"},
+				OS:     unversioned.OS{Type: tc.family, Version: "9"},
 			}}
 			err = lifecyclePreflight(t.Context(), opts, nil, lifecycleTargets{{platform: &platform, updates: report}})
+			require.Equal(t, tc.want == "centos-stream", streamLookup.Swap(false))
 			if tc.want == "" {
 				require.NoError(t, err)
 				require.NoFileExists(t, request)
@@ -211,7 +219,7 @@ echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"eol","scope":"ve
 			require.NoError(t, err)
 			var batch lifecycle.Batch
 			require.NoError(t, json.Unmarshal(data, &batch))
-			require.Equal(t, &lifecycle.Distribution{ID: tc.want, Version: "2024.1"}, batch.Distribution)
+			require.Equal(t, &lifecycle.Distribution{ID: tc.want, Version: "9"}, batch.Distribution)
 			require.Len(t, batch.Components, 1)
 			require.Equal(t, tc.want, batch.Components[0].Name)
 		})
@@ -821,8 +829,16 @@ func TestLifecycleOSReleaseEvidence(t *testing.T) {
 		name, data, reported, version, route string
 		block                                bool
 	}{
+		{"installed Stream", "ID=centos\nNAME=\"CentOS Stream\"\nVERSION_ID=9\n", "centos", "8", "/centos-stream/releases/9", false},
+		{"Stream machine ID", "ID=centos-stream\nVERSION_ID=8\n", "", "", "/centos-stream/releases/8", true},
+		{"verified Stream report", "", "centos-stream", "9", "/centos-stream/releases/9", true},
+		{"Stream refines generic ID", "ID=centos\n", "centos-stream", "9", "/centos-stream/releases/9", true},
+		{"Stream retains installed version", "ID=centos\nVERSION_ID=9\n", "centos-stream", "8", "/centos-stream/releases/9", false},
+		{"CentOS Linux wins", "ID=centos\nNAME=\"CentOS Linux\"\nVERSION_ID=8\n", "centos-stream", "9", "/centos/releases/8", true},
+		{"Stream cannot fill CentOS Linux version", "ID=centos\nNAME=\"CentOS Linux\"\n", "centos-stream", "9", "", false},
+		{"CentOS Linux cannot fill Stream version", "ID=centos\nNAME=\"CentOS Stream\"\n", "centos", "8", "", false},
+		{"unrelated ID wins over Stream name", "ID=debian\nNAME=\"CentOS Stream\"\nVERSION_ID=12\n", "centos-stream", "9", "/debian/releases/12", false},
 		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
-		{"CentOS Stream alias", "ID=centos\n", "centos-stream", "9", "/centos/releases/9", true},
 		{"custom report is not Ubuntu", "ID=ubuntu\n", "notubuntu", "20.04", "", false},
 		{"no distribution fields", "PRETTY_NAME=Linux\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
 		{"only image version", "VERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},
@@ -1008,14 +1024,16 @@ func TestLifecycleCleanReportAllowsSelectedTag(t *testing.T) {
 		{"action":"DENY","selector":{"identifier":"docker-image://example.invalid/app*","match_type":"WILDCARD"}},
 		{"action":"ALLOW","selector":{"identifier":"docker-image://example.invalid/app:old"}}
 	]}`), 0o600))
-	solve, err := preflightSolve(t.Context(), &types.Options{Image: image}, []string{image})
+	policy, err := readImagePolicy(llb.ResolveModePreferLocal)
+	require.NoError(t, err)
+	solve, err := policy.preflightSolve(t.Context(), &types.Options{Image: image}, []string{image})
 	require.NoError(t, err)
 	gateway := new(mocks.MockGWClient)
 	gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, id, []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
 	target := &lifecycleTarget{image: image, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
 	require.NoError(t, target.pinPolicyInput(t.Context(), lifecycleBuild{gateway}, &solve))
 	require.Equal(t, pinned, target.image)
-	allowed, err := policyAllowsUnchanged(t.Context(), solve.SourcePolicy, imageSourceScheme+pinned)
+	allowed, err := (imagePolicy{solve.SourcePolicy, llb.ResolveModePreferLocal}).allowsUnchanged(t.Context(), imageSourceScheme+pinned)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	gateway.AssertExpectations(t)
@@ -1101,6 +1119,12 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 				{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3?repository_url=custom"), Name: "Demo"},
 				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
 				{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=custom")},
+				{PURL: parsedPURL(t, "pkg:npm/conflict@1.0.0")},
+				{PURL: parsedPURL(t, "pkg:npm/conflict@2.0.0?repository_url=mirror"), Version: "1.0.0"},
+				{PURL: parsedPURL(t, "pkg:pypi/zope.interface?vcs_url=mirror")},
+				{PURL: parsedPURL(t, "pkg:pypi/zope-interface@7.2")},
+				{PURL: parsedPURL(t, "pkg:golang/example.org/team/lib@v1.0.0?download_url=mirror"), Name: "example.org/other/lib"},
+				{PURL: parsedPURL(t, "pkg:golang/example.org/team/lib@v1.0.0"), Name: "example.org/Team/Lib"},
 				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
 				{PURL: parsedPURL(t, "pkg:pypi/my_demo@1.0.0?repository_url=custom"), Path: "app/lib"},
 				{PURL: parsedPURL(t, "pkg:npm/widget@2.0.0?repository_url=https%3A%2F%2Fmirror.example"), Path: "app/node_modules/widget/package.json"},
@@ -1108,11 +1132,20 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		},
 	}
 	found := target.reportInventory(new(lifecycle.Run))
-	require.Len(t, found, 6)
+	require.Len(t, found, 9)
 	require.Len(t, target.result.Gaps, 1)
+	require.Contains(t, target.result.Gaps[0], "Skipped 4")
 	for _, c := range found {
 		require.True(t, c.Private, c.Name)
 	}
+	// A malformed gem namespace cannot identify the flat gem with that basename.
+	target.updates.Packages = []unversioned.ReportPackage{
+		{PURL: parsedPURL(t, "pkg:gem/team/demo@1.2.3?repository_url=mirror")},
+		{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3")},
+	}
+	found = target.reportInventory(new(lifecycle.Run))
+	require.Len(t, found, 1)
+	require.False(t, found[0].Private)
 }
 
 type inventoryRequestCounter struct{ atomic.Int32 }
@@ -1122,29 +1155,37 @@ func (c *inventoryRequestCounter) RoundTrip(*http.Request) (*http.Response, erro
 	return nil, errors.New("unexpected external lookup")
 }
 
-func TestLifecyclePrivateGemConflictAcrossImages(t *testing.T) {
+func TestLifecyclePrivateConflictsAcrossImages(t *testing.T) {
 	old := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = old })
 	requests := new(inventoryRequestCounter)
 	http.DefaultTransport = requests
 	run, err := lifecycle.NewRun([]string{"depsdev"}, "", false)
 	require.NoError(t, err)
-	assess := func(image, purl string) *lifecycle.Result {
+	assess := func(image string, packages ...unversioned.ReportPackage) *lifecycle.Result {
 		target := &lifecycleTarget{
 			verifiedReport: true,
 			result:         lifecycle.NewResult(image, "linux/amd64"),
-			updates: &unversioned.UpdateManifest{Packages: []unversioned.ReportPackage{
-				{PURL: parsedPURL(t, purl), Name: "Demo"},
-			}},
+			updates:        &unversioned.UpdateManifest{Packages: packages},
 		}
 		target.assessInventory(t.Context(), run)
 		return target.result
 	}
-	first := assess("first", "pkg:gem/demo@1.2.3?repository_url=custom")
+	first := assess("first",
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3?repository_url=custom"), Name: "Demo"},
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=mirror"), Version: "1.0.0"},
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:pypi/zope.interface?vcs_url=mirror")},
+	)
 	require.Empty(t, first.Components)
-	second := assess("second", "pkg:gem/Demo@2.0.0")
-	require.Len(t, second.Components, 1)
+	second := assess("second",
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:gem/Demo@2.0.0"), Name: "Demo"},
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
+		unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:pypi/zope-interface@7.2")},
+	)
+	require.Len(t, second.Components, 3)
 	require.Zero(t, requests.Load())
+	assess("control", unversioned.ReportPackage{PURL: parsedPURL(t, "pkg:npm/unrelated@1.0.0")})
+	require.EqualValues(t, 1, requests.Load())
 }
 
 func TestLifecycleTrivyPackageNames(t *testing.T) {

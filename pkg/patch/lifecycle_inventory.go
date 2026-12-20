@@ -30,8 +30,7 @@ func (t *lifecycleTarget) reportInventory(run *lifecycle.Run) []lifecycle.Compon
 	private := map[string]bool{}
 	for _, entry := range t.updates.Packages {
 		c, ok := reportComponent(entry)
-		// A name conflict disqualifies the finding, not a private repository
-		// qualifier that also protects another copy of the same package.
+		// Even a rejected entry can identify a private repository for another copy.
 		if c.Private {
 			key := c.PrivacyKey()
 			private[key] = true
@@ -67,17 +66,12 @@ func restoreEpoch(p *packageurl.PackageURL, value string) bool {
 }
 
 func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool) {
-	if entry.PURL == nil || entry.PURL.Version == "" {
+	if entry.PURL == nil {
 		return lifecycle.Component{}, false
 	}
 	p := *entry.PURL
-	q := p.Qualifiers.Map()
-	if !restoreEpoch(&p, q["epoch"]) {
-		return lifecycle.Component{}, false
-	}
-	if entry.Version != "" && entry.Version != p.Version {
-		return lifecycle.Component{}, false
-	}
+	valid := p.Version != "" && restoreEpoch(&p, p.Qualifiers.Map()["epoch"]) &&
+		(entry.Version == "" || entry.Version == p.Version)
 	// Trivy lowercases both parts of a Go PURL. Recover the case-sensitive
 	// module path only when the full scanner name agrees with that PURL.
 	if p.Type == packageurl.TypeGolang && entry.Name != "" {
@@ -85,10 +79,11 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 		if !ok {
 			ns, name = "", entry.Name
 		}
-		if !strings.EqualFold(ns, p.Namespace) || !strings.EqualFold(name, p.Name) {
-			return lifecycle.Component{}, false
+		if strings.EqualFold(ns, p.Namespace) && strings.EqualFold(name, p.Name) {
+			p.Namespace, p.Name = ns, name
+		} else {
+			valid = false
 		}
-		p.Namespace, p.Name = ns, name
 	}
 	c := lifecycle.Component{Type: lifecycle.Library, Ecosystem: p.Type, Name: p.Name, Version: p.Version, Evidence: "Trivy package inventory"}
 	if entry.Path != "" {
@@ -120,8 +115,8 @@ func reportComponent(entry unversioned.ReportPackage) (lifecycle.Component, bool
 		}
 	}
 	c.SetPackageURL(&p)
-	if entry.Name == "" {
-		return c, true // Some scanner records supply only a PURL.
+	if !valid || entry.Name == "" {
+		return c, valid // Some scanner records supply only a PURL.
 	}
 	switch p.Type {
 	case packageurl.TypeMaven:

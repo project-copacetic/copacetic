@@ -96,9 +96,13 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if err := report.ValidatePlatformOS(clean, LINUX); err != nil {
 		return err
 	}
-	image, err := policyImageReference(ctx, opts.Image)
+	policy, err := readImagePolicy(llb.ResolveModeForcePull)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
+	}
+	image, err := policy.imageReference(ctx, opts.Image)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
 	// A reuse mapping still names the original tag. Never authorize that
 	// mapping by inspecting a policy-selected replacement instead.
@@ -159,7 +163,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	if len(targets) == 0 {
 		log.Warnf("No selected supported platforms in registry output %s; OS support is unknown", image)
 	}
-	return targets.preflight(ctx, opts, nil, deadline)
+	return targets.preflight(ctx, opts, nil, deadline, policy)
 }
 
 func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platforms []types.PatchPlatform, inputs map[string]platformPatchInput) error {
@@ -192,13 +196,18 @@ func preflightPlatformLifecycle(ctx context.Context, opts *types.Options, platfo
 // An empty-report-only run budgets even the builder connection. Otherwise
 // required pulls use the patch deadline. Checks overlap; none may outlive the patch.
 func lifecyclePreflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, targets lifecycleTargets) error {
-	return targets.preflight(parent, opts, bk, time.Now().Add(lifecycleTimeout(opts.Timeout)))
-}
-
-func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time) error {
 	if !opts.ExitOnEOL && opts.Lifecycle == nil {
 		return nil
 	}
+	deadline := time.Now().Add(lifecycleTimeout(opts.Timeout))
+	policy, err := readImagePolicy(llb.ResolveModePreferLocal)
+	if err != nil {
+		return err
+	}
+	return targets.preflight(parent, opts, bk, deadline, policy)
+}
+
+func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Options, bk buildkitBuildClient, deadline time.Time, input imagePolicy) error {
 	targets = slices.DeleteFunc(slices.Clone(targets), func(t *lifecycleTarget) bool {
 		unsupported := !isSupportedPatchPlatform(&t.platform.Platform)
 		if opts.Lifecycle != nil {
@@ -230,9 +239,9 @@ func (targets lifecycleTargets) preflight(parent context.Context, opts *types.Op
 	for _, t := range targets {
 		images = append(images, t.image)
 	}
-	solve, err := preflightSolve(ctx, opts, images)
+	solve, err := input.preflightSolve(ctx, opts, images)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
 	}
 	for _, t := range targets {
 		if solve.SourcePolicy == nil || opts.OCISource != nil {
@@ -596,6 +605,10 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 	// route only when it identifies the same distribution.
 	id := lifecycleOSID(release.ID)
 	name := lifecycleOSType(release.Name)
+	// CentOS Linux and Stream both set ID=centos. NAME distinguishes them.
+	if id == utils.OSTypeCentOS && name == utils.OSTypeCentOSStream {
+		id = name
+	}
 	if id != "" && !lifecycle.SameOSFamily(id, name) {
 		name = id
 	}
@@ -604,9 +617,10 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 	if t.verifiedReport && t.updates.Metadata.OS.Type != "" {
 		report := t.updates.Metadata.OS
 		reported := lifecycleReportOS(report.Type)
-		// A report may fill missing fields, but not replace an explicitly
-		// unknown distribution or supply a version for a different family.
-		if id == "" && strings.TrimSpace(release.Name) == "" {
+		// A verified report may disambiguate a bare ID=centos, but cannot
+		// override a named distribution or supply another family's version.
+		stream := id == utils.OSTypeCentOS && reported == utils.OSTypeCentOSStream
+		if strings.TrimSpace(release.Name) == "" && (id == "" || stream) {
 			name = reported
 			evidence = "scan report OS metadata"
 		}
@@ -658,7 +672,7 @@ func lifecycleOSType(raw string) string {
 	if name == "rhel" {
 		return name
 	}
-	return utils.CanonicalOSType(name)
+	return utils.DistributionID(name)
 }
 
 var reportFamilyID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
@@ -669,7 +683,7 @@ var reportFamilyID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 func lifecycleReportOS(raw string) string {
 	id := lifecycleOSID(raw)
 	switch id {
-	case "centos-stream", "mariner", "opensuse.leap", "opensuse.tumbleweed",
+	case "mariner", "opensuse.leap", "opensuse.tumbleweed",
 		"alpine-linux", "amazon-linux", "amazonlinux", "oracle-linux", "oraclelinux", "rocky-linux", "rockylinux":
 		return utils.CanonicalOSType(id)
 	}
