@@ -312,6 +312,41 @@ func TestLifecycleOfflineBuilderRegistryReport(t *testing.T) {
 	}
 	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
 	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
+	t.Run("offline fallback checks the selected child policy", func(t *testing.T) {
+		var calls atomic.Int32
+		supported := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			fmt.Fprint(w, `{"result":{"isEol":false}}`)
+		}))
+		defer supported.Close()
+		child, err := children[1].Add.Digest()
+		require.NoError(t, err)
+		id := imageSourceScheme + ref.Context().Digest(child.String()).Name()
+		file := filepath.Join(t.TempDir(), "policy.json")
+		t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", file)
+		check := *opts
+		check.EOLAPIBaseURL, check.IgnoreError = supported.URL, true
+		for _, tc := range []struct {
+			name, rules string
+			want        error
+		}{
+			{"deny", fmt.Sprintf(`{"action":"DENY","selector":{"identifier":%q}}`, id), errOriginIntegrity},
+			{"convert", fmt.Sprintf(`{"action":"CONVERT","selector":{"identifier":%q},"updates":{"identifier":"docker-image://other.invalid/app:latest"}}`, id), errOriginIntegrity},
+			{"tag allowance", fmt.Sprintf(`{"action":"DENY","selector":{"identifier":"docker-image://*","match_type":"WILDCARD"}},
+				{"action":"ALLOW","selector":{"identifier":%q,"match_type":"EXACT"}}`, imageSourceScheme+ref.Name()), types.ErrNoUpdatesFound},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls.Store(0)
+				require.NoError(t, os.WriteFile(file, []byte(`{"rules":[`+tc.rules+`]}`), 0o600))
+				require.ErrorIs(t, patchWithContext(t.Context(), &check), tc.want)
+				if tc.want == types.ErrNoUpdatesFound {
+					require.EqualValues(t, 1, calls.Load())
+				} else {
+					require.Zero(t, calls.Load())
+				}
+			})
+		}
+	})
 	// A second child needs patches. The offline origin check cannot mask
 	// the first child's policy error, even with --ignore-errors.
 	mixed := *opts
