@@ -970,6 +970,8 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		updates: &unversioned.UpdateManifest{
 			ImageID: id.String(), Metadata: unversioned.Metadata{Config: unversioned.Config{OS: "linux", Arch: "amd64"}},
 			Packages: []unversioned.ReportPackage{
+				{PURL: parsedPURL(t, "pkg:gem/Demo@1.2.3"), Name: "Demo"},
+				{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3?repository_url=custom"), Name: "Demo"},
 				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
 				{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=custom")},
 				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
@@ -979,7 +981,8 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		},
 	}
 	found := target.reportInventory()
-	require.Len(t, found, 5)
+	require.Len(t, found, 6)
+	require.Len(t, target.result.Gaps, 1)
 	for _, c := range found {
 		require.True(t, c.Private, c.Name)
 	}
@@ -987,6 +990,12 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 
 func TestLifecycleTrivyPackageNames(t *testing.T) {
 	for _, tc := range []struct{ purl, name, want string }{
+		{"pkg:gem/demo@1.2.3", "Demo", ""},
+		{"pkg:gem/Demo@1.2.3", "demo", ""},
+		{"pkg:gem/Demo@1.2.3", "Demo", "Demo"},
+		{"pkg:gem/demo@1.2.3", "", "demo"},
+		{"pkg:gem/other/demo@1.2.3", "demo", ""},
+		{"pkg:gem/other%2Fdemo@1.2.3", "other/demo", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "org.demo:lib", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "Org.demo/Lib", ""},
 		{"pkg:maven/org.demo/Lib@1.2", "lib", ""},
