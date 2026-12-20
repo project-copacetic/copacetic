@@ -165,6 +165,59 @@ func TestLifecycleEmptyReportWithoutBuildKit(t *testing.T) {
 	}
 }
 
+func TestLifecyclePluginChecksVerifiedReportFamily(t *testing.T) {
+	offlineLifecycleClient(t)
+	source := openSolveTestSource(t)
+	platform := types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}
+	id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+	require.NoError(t, err)
+	mirror := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected built-in lookup %s", r.URL.Path)
+	}))
+	defer mirror.Close()
+	dir := t.TempDir()
+	plugin := filepath.Join(dir, "copa-lifecycle-vendor")
+	require.NoError(t, os.WriteFile(plugin, []byte(`#!/bin/sh
+cat > "$PLUGIN_REQUEST"
+echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","status":"eol","scope":"vendor"}]}'
+`), 0o600))
+	require.NoError(t, os.Chmod(plugin, 0o700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct{ name, family, imageID, arch, want string }{
+		{"custom family", " Wolfi ", id.String(), "amd64", "wolfi"},
+		{"not a display name", "notubuntu", id.String(), "amd64", "notubuntu"},
+		{"stale report", "wolfi", digest.FromString("other").String(), "amd64", ""},
+		{"wrong platform", "wolfi", id.String(), "arm64", ""},
+		{"not an identifier", "../custom", id.String(), "amd64", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := filepath.Join(t.TempDir(), "request.json")
+			t.Setenv("PLUGIN_REQUEST", request)
+			run, err := lifecycle.NewRun([]string{"endoflife,vendor"}, mirror.URL, true)
+			require.NoError(t, err)
+			opts := &types.Options{OCISource: source, Lifecycle: run, ExitOnEOL: true, IgnoreError: true, Timeout: time.Minute}
+			report := &unversioned.UpdateManifest{ImageID: tc.imageID, Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "linux", Arch: tc.arch},
+				OS:     unversioned.OS{Type: tc.family, Version: "2024.1"},
+			}}
+			err = lifecyclePreflight(t.Context(), opts, nil, lifecycleTargets{{platform: &platform, updates: report}})
+			if tc.want == "" {
+				require.NoError(t, err)
+				require.NoFileExists(t, request)
+				return
+			}
+			require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+			data, err := os.ReadFile(request)
+			require.NoError(t, err)
+			var batch lifecycle.Batch
+			require.NoError(t, json.Unmarshal(data, &batch))
+			require.Equal(t, &lifecycle.Distribution{ID: tc.want, Version: "2024.1"}, batch.Distribution)
+			require.Len(t, batch.Components, 1)
+			require.Equal(t, tc.want, batch.Components[0].Name)
+		})
+	}
+}
+
 func TestLifecycleBudgetAndPreservation(t *testing.T) {
 	require.Equal(t, 30*time.Second, lifecycleTimeout(time.Hour))
 	require.Equal(t, time.Second, lifecycleTimeout(10*time.Second))
@@ -769,6 +822,8 @@ func TestLifecycleOSReleaseEvidence(t *testing.T) {
 		block                                bool
 	}{
 		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
+		{"CentOS Stream alias", "ID=centos\n", "centos-stream", "9", "/centos/releases/9", true},
+		{"custom report is not Ubuntu", "ID=ubuntu\n", "notubuntu", "20.04", "", false},
 		{"no distribution fields", "PRETTY_NAME=Linux\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
 		{"only image version", "VERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},
 		{"display name does not hide ID", "NAME=Custom\nID=ubuntu\nVERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},

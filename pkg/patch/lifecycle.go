@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -602,7 +603,7 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 	evidence := "/etc/os-release"
 	if t.verifiedReport && t.updates.Metadata.OS.Type != "" {
 		report := t.updates.Metadata.OS
-		reported := lifecycleOSType(report.Type)
+		reported := lifecycleReportOS(report.Type)
 		// A report may fill missing fields, but not replace an explicitly
 		// unknown distribution or supply a version for a different family.
 		if id == "" && strings.TrimSpace(release.Name) == "" {
@@ -614,7 +615,7 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, rel
 				log.Warnf("OS EOL status unknown for %s: image and report distributions disagree", platform)
 				return
 			}
-			version = report.Version
+			version = strings.TrimSpace(report.Version)
 			evidence = "scan report OS metadata"
 		}
 	}
@@ -658,4 +659,25 @@ func lifecycleOSType(raw string) string {
 		return name
 	}
 	return utils.CanonicalOSType(name)
+}
+
+var reportFamilyID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// A verified scanner family is an identifier, not a package-manager choice.
+// Preserve custom IDs for plugins; only use display-name matching for legacy
+// spellings. The built-in provider still has its own product allowlist.
+func lifecycleReportOS(raw string) string {
+	id := lifecycleOSID(raw)
+	switch id {
+	case "centos-stream", "mariner", "opensuse.leap", "opensuse.tumbleweed",
+		"alpine-linux", "amazon-linux", "amazonlinux", "oracle-linux", "oraclelinux", "rocky-linux", "rockylinux":
+		return utils.CanonicalOSType(id)
+	}
+	if reportFamilyID.MatchString(id) {
+		return id
+	}
+	if strings.Contains(id, " ") {
+		return lifecycleOSType(id)
+	}
+	return ""
 }
