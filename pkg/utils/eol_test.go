@@ -28,29 +28,72 @@ func useEOLServer(t *testing.T, handler http.HandlerFunc) {
 func TestCheckEOSL(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		status  int
 		product EOLProductInfo
 		eol     bool
 		date    string
 	}{
-		{"EOL", 200, EOLProductInfo{IsEOL: true, EOLDate: "2022-06-30"}, true, "2022-06-30"},
-		{"maintained", 200, EOLProductInfo{IsMaintained: true, EOLDate: "2026-07-01"}, false, "2026-07-01"},
-		{"unmaintained", 200, EOLProductInfo{}, true, "Unknown"},
-		{"EOL despite maintenance", 200, EOLProductInfo{IsEOL: true, IsMaintained: true, EOLDate: "NULL"}, true, "Unknown"},
-		{"no alias fallback", 404, EOLProductInfo{}, false, "Not in EOL DB"},
+		{"EOL", EOLProductInfo{IsEOL: true, EOLDate: "2022-06-30"}, true, "2022-06-30"},
+		{"maintained", EOLProductInfo{IsMaintained: true, EOLDate: "2026-07-01"}, false, "2026-07-01"},
+		{"unmaintained", EOLProductInfo{}, true, "Unknown"},
+		{"EOL despite maintenance", EOLProductInfo{IsEOL: true, IsMaintained: true, EOLDate: "NULL"}, true, "Unknown"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			useEOLServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/products/alpine/releases/3.18" || r.UserAgent() != "copacetic" {
 					t.Errorf("unexpected request: %s (%s)", r.URL, r.UserAgent())
 				}
-				w.WriteHeader(tt.status)
 				_ = json.NewEncoder(w).Encode(EOLAPIResponse{Result: tt.product})
 			})
 			eol, date, err := CheckEOSL(OSTypeAlpine, "3.18.4")
 			require.NoError(t, err)
 			require.Equal(t, tt.eol, eol)
 			require.Equal(t, tt.date, date)
+		})
+	}
+}
+
+func TestCheckEOSLMirrorAlias(t *testing.T) {
+	const base = "https://mirror.example/internal/products/"
+	previous := GetEOLAPIBaseURL()
+	t.Cleanup(func() { SetEOLAPIBaseURL(previous) })
+	SetEOLAPIBaseURL(base)
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	alpine := []string{"alpine/releases/3.18", "alpine-linux/releases/3.18"}
+	for _, tc := range []struct {
+		name, distro, version string
+		paths                 []string
+		status                int
+		body, date            string
+		eol, wantErr          bool
+	}{
+		{"canonical product", "alpine", "3.18.4", alpine, 200, `{"result":{"isEol":true,"eolFrom":"2025-05-09"}}`, "2025-05-09", true, false},
+		{"no maintenance field", "alpine", "3.18", alpine, 200, `{"result":{"isEol":false}}`, "Unknown", false, false},
+		{"wrong cycle", "alpine", "3.18", alpine, 200, `{"result":{"name":"3.17","isEol":true}}`, "", false, true},
+		{"no decision", "alpine", "3.18", alpine, 200, `{"result":{}}`, "", false, true},
+		{"canonical cycle", "redhat", "8.9", []string{"redhat/releases/8.9", "rhel/releases/8"}, 200, `{"result":{"name":"8","isMaintained":false}}`, "Unknown", true, false},
+		{"both missing", "rocky", "8.5", []string{"rocky/releases/8", "rocky-linux/releases/8"}, 404, "", "Not in EOL DB", false, false},
+		{"same route", "debian", "12", []string{"debian/releases/12"}, 404, "", "Not in EOL DB", false, false},
+		{"unmapped", "customos", "v2", []string{"customos/releases/v2"}, 404, "", "Not in EOL DB", false, false},
+		{"server failure", "alpine", "3.18", alpine[:1], 500, "", "", false, true},
+		{"malformed response", "alpine", "3.18", alpine[:1], 200, `{`, "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			http.DefaultTransport = eolTransport(func(req *http.Request) (*http.Response, error) {
+				require.Less(t, calls, len(tc.paths))
+				require.Equal(t, base+tc.paths[calls], req.URL.String())
+				calls++
+				if calls < len(tc.paths) {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			eol, date, err := CheckEOSL(tc.distro, tc.version)
+			require.Equal(t, len(tc.paths), calls)
+			require.Equal(t, tc.wantErr, err != nil)
+			require.Equal(t, tc.eol, eol)
+			require.Equal(t, tc.date, date)
 		})
 	}
 }
@@ -284,11 +327,11 @@ func TestCheckEOSLRoutes(t *testing.T) {
 				if want := "/products/" + tt.expectedAPIProduct + "/releases/" + tt.expectedAPIVersion; r.URL.Path != want {
 					t.Errorf("got %s, want %s", r.URL.Path, want)
 				}
-				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"result":{"isMaintained":true}}`)
 			})
-			_, date, err := CheckEOSL(tt.osType, tt.osVersion)
+			eol, _, err := CheckEOSL(tt.osType, tt.osVersion)
 			require.NoError(t, err)
-			require.Equal(t, "Not in EOL DB", date)
+			require.False(t, eol)
 		})
 	}
 }
