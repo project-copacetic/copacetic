@@ -65,6 +65,18 @@ func lifecycleEndpoint(opts *types.Options) string {
 
 func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
 
+// Never assign a report's platform or inventory to an unresolved registry
+// image. Only include a digest if the registry already identified the child.
+func recordRegistryGap(run *lifecycle.Run, image string, child digest.Digest) {
+	if run == nil {
+		return
+	}
+	r := lifecycle.NewResult(image, "unknown")
+	r.Digest = child.String()
+	r.Gaps = append(r.Gaps, "Registry discovery failed; the image platform and scanner inventory could not be verified.")
+	run.Record(r)
+}
+
 // CheckReusedImageOS applies the OS gate to an existing bulk target. Never
 // run a patch or reparse a report that could have changed since skip selection.
 func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversioned.UpdateManifest) error {
@@ -111,6 +123,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 	manifests, err := registryOutputManifests(lookup, ref)
 	if err != nil {
 		log.Warnf("Could not verify OS support for registry output %s: %v", image, err)
+		recordRegistryGap(opts.Lifecycle, image, "")
 		return ctx.Err()
 	}
 	var targets lifecycleTargets
@@ -127,6 +140,7 @@ func CheckReusedImageOS(ctx context.Context, opts *types.Options, clean *unversi
 			desc.Platform, err = registryChildPlatform(lookup, child, desc)
 			if err != nil {
 				log.Warnf("OS support unknown for %s: cannot identify registry platform: %v", child, err)
+				recordRegistryGap(opts.Lifecycle, image, desc.Digest)
 				continue
 			}
 		}
