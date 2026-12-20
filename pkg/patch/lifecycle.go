@@ -362,10 +362,25 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 // A builder outage need not hide an EOL decision for a registry
 // report. Never substitute a remote image for a daemon-local input.
 func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string) {
-	if _, local, _ := localPlatformDescriptor(ctx, image, &t.platform.Platform); local {
-		return
+	var source *buildkit.ImageSource
+	var err error
+	if index, top, complete, found, inspectErr := localSourceIndex(ctx, image); found {
+		// Only a confirmed classic store lacks an authoritative manifest.
+		// An older API can omit descriptors even for a containerd store.
+		if inspectErr != nil || index != nil || top != nil || !complete {
+			return
+		}
+		if keeps, storeErr := localStoreKeepsManifests(ctx); storeErr != nil || keeps {
+			return
+		}
+		ref, parseErr := name.ParseReference(t.image)
+		if parseErr != nil {
+			return
+		}
+		source, err = buildkit.ResolveRegistryImageSource(ctx, ref)
+	} else {
+		source, err = resolveImageSource(ctx, t.image)
 	}
-	source, err := resolveImageSource(ctx, t.image)
 	if err != nil || !source.Registry {
 		return
 	}

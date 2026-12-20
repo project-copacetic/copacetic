@@ -259,6 +259,45 @@ func TestLifecycleOfflineBuilderRegistryReport(t *testing.T) {
 			require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
 		}
 	}
+	// A cached tag without per-platform descriptors can be a classic store
+	// or an older API on a manifest-keeping store. Only the former uses the
+	// registry identity. Neither should require exporting the daemon image.
+	cached := fmt.Sprintf(`{"Id":%q,"Os":"linux","Architecture":"amd64"}`, digest.FromString("cached config"))
+	local := fmt.Sprintf(`{"Descriptor":{"mediaType":%q,"digest":%q}}`, specs.MediaTypeImageManifest, digest.FromString("local manifest"))
+	for _, tc := range []struct {
+		name, inspect, info string
+		want                error
+	}{
+		{"classic store", cached, `{"Driver":"overlay2"}`, types.ErrLifecyclePolicy},
+		{"manifest-keeping store", cached, `{"DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]]}`, types.ErrNoUpdatesFound},
+		{"unknown store", cached, "", types.ErrNoUpdatesFound},
+		{"local manifest", local, `{"Driver":"overlay2"}`, types.ErrNoUpdatesFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("API-Version", "1.52")
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/_ping"):
+					fmt.Fprint(w, "OK")
+				case strings.HasSuffix(r.URL.Path, "/info") && tc.info != "":
+					fmt.Fprint(w, tc.info)
+				case strings.HasSuffix(r.URL.Path, "/info"):
+					w.WriteHeader(http.StatusForbidden)
+				case strings.HasSuffix(r.URL.Path, "/json"):
+					fmt.Fprint(w, tc.inspect)
+				default:
+					t.Errorf("unexpected daemon request %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer daemon.Close()
+			t.Setenv("DOCKER_HOST", "tcp://"+daemon.Listener.Addr().String())
+			t.Setenv("DOCKER_TLS_VERIFY", "")
+			t.Setenv("DOCKER_API_VERSION", "1.52")
+			require.ErrorIs(t, patchWithContext(t.Context(), opts), tc.want)
+		})
+	}
 	require.NoError(t, remote.WriteIndex(ref, mutate.AppendManifests(empty.Index, children...)))
 	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrLifecyclePolicy)
 	// A second child needs patches. The offline origin check cannot mask

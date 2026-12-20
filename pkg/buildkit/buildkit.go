@@ -269,14 +269,20 @@ func ResolveImageSource(ctx context.Context, imageRef string) (*ImageSource, err
 	}
 	log.Debugf("Failed to resolve image source %s from local daemon: %v", named.String(), localErr)
 
-	descriptor, err = getRemoteImageDescriptor(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
+	return ResolveRegistryImageSource(ctx, ref)
+}
+
+// ResolveRegistryImageSource reads the registry identity without inspecting or
+// exporting a cached daemon image. Callers must establish registry authority first.
+func ResolveRegistryImageSource(ctx context.Context, ref name.Reference) (*ImageSource, error) {
+	descriptor, err := getRemoteImageDescriptor(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("resolve image source %q remotely: %w", named.String(), err)
+		return nil, fmt.Errorf("resolve image source %q remotely: %w", ref.String(), err)
 	}
 	if descriptor == nil {
-		return nil, fmt.Errorf("registry returned no descriptor for %q", named.String())
+		return nil, fmt.Errorf("registry returned no descriptor for %q", ref.String())
 	}
-	source, err := imageSourceFromRemoteDescriptor(named.String(), descriptor)
+	source, err := imageSourceFromRemoteDescriptor(ref.String(), descriptor)
 	if err != nil {
 		return nil, err
 	}
