@@ -983,6 +983,12 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 				{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3?repository_url=custom"), Name: "Demo"},
 				{PURL: parsedPURL(t, "pkg:npm/demo@1.0.0")},
 				{PURL: parsedPURL(t, "pkg:npm/demo@2.0.0?repository_url=custom")},
+				{PURL: parsedPURL(t, "pkg:npm/conflict@1.0.0")},
+				{PURL: parsedPURL(t, "pkg:npm/conflict@2.0.0?repository_url=mirror"), Version: "1.0.0"},
+				{PURL: parsedPURL(t, "pkg:pypi/zope.interface?vcs_url=mirror")},
+				{PURL: parsedPURL(t, "pkg:pypi/zope-interface@7.2")},
+				{PURL: parsedPURL(t, "pkg:golang/example.org/team/lib@v1.0.0?download_url=mirror"), Name: "example.org/other/lib"},
+				{PURL: parsedPURL(t, "pkg:golang/example.org/team/lib@v1.0.0"), Name: "example.org/Team/Lib"},
 				{PURL: parsedPURL(t, "pkg:pypi/alpha@1.2?repository_url=https%3A%2F%2Fmirror.example"), Path: "env/alpha.dist-info/METADATA"},
 				{PURL: parsedPURL(t, "pkg:pypi/my_demo@1.0.0?repository_url=custom"), Path: "app/lib"},
 				{PURL: parsedPURL(t, "pkg:npm/widget@2.0.0?repository_url=https%3A%2F%2Fmirror.example"), Path: "app/node_modules/widget/package.json"},
@@ -990,11 +996,20 @@ func TestLifecycleReportCannotRepublishPrivateCoordinates(t *testing.T) {
 		},
 	}
 	found := target.reportInventory()
-	require.Len(t, found, 6)
+	require.Len(t, found, 9)
 	require.Len(t, target.result.Gaps, 1)
+	require.Contains(t, target.result.Gaps[0], "Skipped 4")
 	for _, c := range found {
 		require.True(t, c.Private, c.Name)
 	}
+	// A malformed gem namespace cannot identify the flat gem with that basename.
+	target.updates.Packages = []unversioned.ReportPackage{
+		{PURL: parsedPURL(t, "pkg:gem/team/demo@1.2.3?repository_url=mirror")},
+		{PURL: parsedPURL(t, "pkg:gem/demo@1.2.3")},
+	}
+	found = target.reportInventory()
+	require.Len(t, found, 1)
+	require.False(t, found[0].Private)
 }
 
 func TestLifecycleTrivyPackageNames(t *testing.T) {
