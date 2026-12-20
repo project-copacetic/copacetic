@@ -118,6 +118,18 @@ func TestPluginBatchFailureIsolation(t *testing.T) {
 	}
 }
 
+func TestPluginKeepsCompletedDecisionWithInheritedPipes(t *testing.T) {
+	lifecyclePlugin(t, "vendor", `cat >/dev/null
+sleep 5 &
+echo '{"apiVersion":"v1alpha1","findings":[{"id":"c1","scope":"vendor","status":"eol"}]}'`)
+	run, err := NewRun([]string{"vendor"}, "", true)
+	require.NoError(t, err)
+	r := NewResult("example", "linux/amd64")
+	r.Assess(t.Context(), run, []Component{{Type: OS, Name: "ubuntu", Version: "20.04"}})
+	require.Empty(t, r.Errors)
+	require.Equal(t, EOL, r.OSStatus())
+}
+
 func TestPluginStopsHelpers(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "leaked")
 	t.Setenv("HELPER_MARKER", marker)

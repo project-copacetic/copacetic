@@ -76,15 +76,16 @@ func TestDepsDevBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
 	require.Equal(t, APIVersion, out.APIVersion)
-	require.Empty(t, out.Errors)
-	require.Len(t, out.Findings, 8)
+	require.Equal(t, []ComponentError{{ID: "nuget", Source: depsDevName, Reason: "duplicate deps.dev response"}}, out.Errors)
+	require.Len(t, out.Findings, 7)
 	got := make(map[string]Finding)
 	for _, f := range out.Findings {
 		got[f.ID] = f
 	}
 	require.NotContains(t, got, "go", "no echoed request")
 	require.NotContains(t, got, "rust", "only another version was returned")
-	for _, id := range []string{"py", "nuget", "ruby", "hidden", "home", "forge"} {
+	require.NotContains(t, got, "nuget", "conflicting responses cannot be cached as an answer")
+	for _, id := range []string{"py", "ruby", "hidden", "home", "forge"} {
 		require.Equal(t, Finding{ID: id, Scope: Upstream, Source: "depsdev", Status: Unknown}, got[id])
 	}
 	require.Equal(t, Finding{ID: "npm", Scope: Upstream, Source: "depsdev", Status: Deprecated, Reason: "use v2"}, got["npm"])
@@ -259,6 +260,54 @@ func TestDepsDevRetriesOnlyOmittedResponses(t *testing.T) {
 	require.Len(t, requests, 2, "the retry completed both answers")
 }
 
+func TestDepsDevConflictsRetryWithoutLosingOtherAnswers(t *testing.T) {
+	const deprecated = `{"request":{"versionKey":{"system":"NPM","name":"demo","version":"1.0.0"}},"version":{"isDeprecated":true}}`
+	const current = `{"request":{"versionKey":{"system":"NPM","name":"demo","version":"1.0.0"}},"version":{"isDeprecated":false}}`
+	const other = `{"request":{"versionKey":{"system":"NPM","name":"other","version":"1.0.0"}},"version":{"isDeprecated":true}}`
+	var requests [][]depsRequest
+	provider := depsFixture(t, func(r *http.Request) *http.Response {
+		var b struct{ Requests []depsRequest }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+		requests = append(requests, b.Requests)
+		if len(requests) == 1 {
+			return providerReply(200, `{"responses":[`+deprecated+`,`+current+`,`+deprecated+`,`+other+`]}`)
+		}
+		return providerReply(200, `{"responses":[`+deprecated+`]}`)
+	})
+	p := newCachedProvider(depsDevName, provider)
+	b := Batch{Components: []Component{
+		{ID: "a", Type: Library, Ecosystem: "npm", Name: "demo", Version: "1.0.0"},
+		{ID: "b", Type: Library, Ecosystem: "npm", Name: "other", Version: "1.0.0"},
+	}}
+	first := p.lookup(t.Context(), b)
+	require.Equal(t, Unknown, first.Findings[0].Status)
+	require.Equal(t, Deprecated, first.Findings[1].Status)
+	require.Len(t, first.Errors, 1)
+	require.Equal(t, "a", first.Errors[0].ID)
+	next := p.lookup(t.Context(), b)
+	require.Equal(t, Deprecated, next.Findings[0].Status)
+	require.Equal(t, next, p.lookup(t.Context(), b))
+	require.Len(t, requests, 2)
+	require.Equal(t, requests[0][:1], requests[1])
+}
+
+func TestDepsDevRememberedPrivacyOverridesCachedNotice(t *testing.T) {
+	calls := 0
+	p := depsFixture(t, func(*http.Request) *http.Response {
+		calls++
+		return providerReply(200, `{"responses":[{"request":{"versionKey":{"system":"NPM","name":"demo","version":"1.0.0"}},"version":{"isDeprecated":true,"deprecatedReason":"public notice"}}]}`)
+	})
+	run := &Run{selected: []*cachedProvider{newCachedProvider(depsDevName, p)}}
+	c := Component{ID: "first", Type: Library, Ecosystem: "npm", Name: "demo", Version: "1.0.0"}
+	first := run.Lookup(t.Context(), Batch{Components: []Component{c}})
+	require.Equal(t, Deprecated, first.Findings[0].Status)
+	run.RememberPrivate(c.PrivacyKey())
+	c.ID = "next"
+	next := run.Lookup(t.Context(), Batch{Components: []Component{c}})
+	require.Equal(t, []Finding{{ID: c.ID, Scope: Upstream, Source: depsDevName, Status: Unknown}}, next.Findings)
+	require.Equal(t, 1, calls)
+}
+
 func TestDepsDevPrivateCopySuppressesCoordinate(t *testing.T) {
 	calls := 0
 	p := depsFixture(t, func(*http.Request) *http.Response { calls++; return providerReply(200, `{}`) })
@@ -387,13 +436,13 @@ func TestDepsDevBatchesAndDuplicateAnswers(t *testing.T) {
 	out, err := p.Lookup(t.Context(), Batch{Components: components})
 	require.NoError(t, err)
 	require.Equal(t, []int{500, 500, 1}, sizes)
-	require.Len(t, out.Errors, 500)
-	require.Equal(t, "invalid deps.dev pagination", out.Errors[0].Reason)
-	require.Equal(t, "lib500", out.Errors[499].ID)
-	require.Len(t, out.Findings, 2)
+	require.Empty(t, out.Findings)
+	require.Len(t, out.Errors, 502)
 	for i, id := range []string{"lib0", "copy"} {
-		require.Equal(t, Finding{ID: id, Source: depsDevName, Scope: Upstream, Status: Unknown}, out.Findings[i])
+		require.Equal(t, ComponentError{ID: id, Source: depsDevName, Reason: "duplicate deps.dev response"}, out.Errors[i])
 	}
+	require.Equal(t, "invalid deps.dev pagination", out.Errors[2].Reason)
+	require.Equal(t, "lib500", out.Errors[501].ID)
 }
 
 func TestDepsDevBoundsPublisherNoticeBeforeCaching(t *testing.T) {

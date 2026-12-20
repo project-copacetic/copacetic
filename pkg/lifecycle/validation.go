@@ -40,9 +40,16 @@ func (a answer) add(f *Finding) {
 	case dateErr != nil:
 		a[f.Scope] = rejected("invalid lifecycle EOL date")
 	case a[f.Scope] != nil:
-		// A different explanation is not a different support decision.
-		if prior, ok := a[f.Scope].(Finding); ok && (prior.Status != f.Status || prior.EOLDate != f.EOLDate) {
+		// Missing optional data does not contradict an otherwise matching decision.
+		prior, ok := a[f.Scope].(Finding)
+		if !ok {
+			return
+		}
+		if prior.Status != f.Status || (prior.EOLDate != "" && f.EOLDate != "" && prior.EOLDate != f.EOLDate) {
 			a[f.Scope] = rejected("contradictory lifecycle findings")
+		} else if prior.EOLDate == "" && f.EOLDate != "" {
+			prior.EOLDate = f.EOLDate
+			a[f.Scope] = prior
 		}
 	default:
 		a[f.Scope] = *f

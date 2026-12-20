@@ -66,7 +66,9 @@ func (p plugin) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
 		return LookupResult{}, errors.New("lifecycle plugin output exceeds size limit")
 	case ctx.Err() != nil:
 		return LookupResult{}, ctx.Err()
-	case err != nil:
+	// WaitDelay can close a helper's inherited pipes after the plugin
+	// has exited successfully. Still require one complete, valid response.
+	case err != nil && !errors.Is(err, exec.ErrWaitDelay):
 		return LookupResult{}, fmt.Errorf("run lifecycle plugin: %w", err)
 	}
 	result, err := decodePluginOutput(stdout.data)

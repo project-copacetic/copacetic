@@ -61,6 +61,11 @@ func (p *depsDevProvider) rememberPrivate(ctx context.Context, components []Comp
 	}
 }
 
+func (p *depsDevProvider) isPrivate(c *Component) bool {
+	_, private := p.private.Load(c.PrivacyKey())
+	return private
+}
+
 func (p *depsDevProvider) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
 	out := LookupResult{APIVersion: APIVersion}
 	p.rememberPrivate(ctx, batch.Components)
@@ -84,14 +89,17 @@ func (p *depsDevProvider) Lookup(ctx context.Context, batch Batch) (LookupResult
 	for chunk := range slices.Chunk(requests, 500) {
 		answers, err := p.getVersions(ctx, chunk)
 		for _, r := range chunk {
-			f := answers[r]
+			f, present := answers[r]
 			// Leave omitted rows for the shared validator to report as
 			// missing. Only a matching response can supply a cacheable finding.
 			for _, id := range ids[r] {
-				if f.Status != "" {
+				switch {
+				case !present:
+					out.Errors = append(out.Errors, ComponentError{ID: id, Source: depsDevName, Reason: "duplicate deps.dev response"})
+				case f.Status != "":
 					f.ID = id
 					out.Findings = append(out.Findings, f)
-				} else if err != nil {
+				case err != nil:
 					out.Errors = append(out.Errors, ComponentError{ID: id, Source: depsDevName, Reason: err.Error()})
 				}
 			}
@@ -131,10 +139,15 @@ func (p *depsDevProvider) getVersions(ctx context.Context, requests []depsReques
 		// Match only echoed requests, never canonicalized version keys or response positions.
 		for _, row := range reply.Responses {
 			if f, ok := answers[row.Request]; ok {
-				if f.Status == "" && row.Version.IsDeprecated {
+				if f.Status != "" {
+					// A duplicate invalidates this key for all remaining pages.
+					delete(answers, row.Request)
+					continue
+				}
+				if row.Version.IsDeprecated {
 					f.Status, f.Reason = Deprecated, providerReason(row.Version.DeprecatedReason)
 				} else {
-					f.Status, f.Reason = Unknown, "" // Including duplicate answers.
+					f.Status = Unknown
 				}
 				answers[row.Request] = f
 			}
@@ -181,8 +194,7 @@ var depsRules = map[string]struct {
 func (p *depsDevProvider) depsKey(c *Component) (depsKey, bool) {
 	name, version := c.Name, c.Version
 	e := c.depsEcosystem()
-	_, private := p.private.Load(c.PrivacyKey())
-	if private || c.Type != Library || len(name) > 512 || len(version) > 512 ||
+	if p.isPrivate(c) || c.Type != Library || len(name) > 512 || len(version) > 512 ||
 		depsPrivate.MatchString(name) || depsPrivate.MatchString(version) || (c.PURL != "" && !depsMatchesPURL(c, e)) {
 		return depsKey{}, false
 	}

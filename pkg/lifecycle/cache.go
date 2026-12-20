@@ -77,7 +77,14 @@ func (p *cachedProvider) lookup(ctx context.Context, b Batch) LookupResult {
 		}
 	}
 	var out LookupResult
+	deps, _ := p.impl.(*depsDevProvider)
 	for i, c := range b.Components {
+		// A later observation can mark a project private after a public
+		// answer was cached or while this lookup waited for another batch.
+		if deps != nil && deps.isPrivate(&c) {
+			out.Findings = append(out.Findings, Finding{ID: c.ID, Source: p.name, Scope: Upstream, Status: Unknown})
+			continue
+		}
 		a := answers[keys[i]]
 		if a == nil {
 			a = answer{Upstream: rejected(ctx.Err().Error())}

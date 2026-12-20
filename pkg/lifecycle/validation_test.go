@@ -75,3 +75,13 @@ func TestMatchingEOLFindingsMayExplainTheDecisionDifferently(t *testing.T) {
 	a.add(&Finding{Status: EOL, Scope: Vendor, EOLDate: "2024-01-01"})
 	require.IsType(t, rejected(""), a[Vendor])
 }
+
+func TestMatchingEOLFindingsMayOmitOptionalDate(t *testing.T) {
+	for _, dates := range [][]string{{"", "2020-01-01"}, {"2020-01-01", ""}} {
+		a := answer{}
+		for _, date := range dates {
+			a.add(&Finding{Status: EOL, Scope: Vendor, EOLDate: date})
+		}
+		require.Equal(t, Finding{Status: EOL, Scope: Vendor, EOLDate: "2020-01-01"}, a[Vendor])
+	}
+}
