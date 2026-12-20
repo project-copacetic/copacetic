@@ -102,34 +102,34 @@ func captureSourceAnnotationsWith(
 		}
 		return buildkit.MergeImageSourceAnnotations(annotations, manifestAnnotations)
 	}
-	manifest, err := readCapturedManifest(ctx, child, descriptor)
+	manifest, _, err := readCapturedManifest(ctx, child, descriptor)
 	if err != nil {
 		return nil, err
 	}
 	return buildkit.MergeImageSourceAnnotations(annotations, manifest.Annotations)
 }
 
-func readCapturedManifest(ctx context.Context, child string, descriptor *specs.Descriptor) (*specs.Manifest, error) {
+func readCapturedManifest(ctx context.Context, child string, descriptor *specs.Descriptor) (*specs.Manifest, *remote.Descriptor, error) {
 	ref, err := name.NewDigest(child)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fetched, err := remote.Get(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("read captured source manifest: %w", err)
+		return nil, nil, fmt.Errorf("read captured source manifest: %w", err)
 	}
 	expected := descriptor.Digest
 	if expected.Validate() != nil || !expected.Algorithm().Available() || !v1types.MediaType(descriptor.MediaType).IsImage() ||
 		fetched == nil || fetched.Digest.String() != expected.String() || fetched.Size != descriptor.Size ||
 		int64(len(fetched.Manifest)) != descriptor.Size || expected.Algorithm().FromBytes(fetched.Manifest) != expected {
-		return nil, fmt.Errorf("source manifest does not match captured descriptor")
+		return nil, nil, fmt.Errorf("source manifest does not match captured descriptor")
 	}
 	var manifest specs.Manifest
 	if err := json.Unmarshal(fetched.Manifest, &manifest); err != nil || manifest.SchemaVersion != 2 ||
 		(manifest.MediaType != "" && manifest.MediaType != descriptor.MediaType) {
-		return nil, fmt.Errorf("source manifest media type does not match captured descriptor")
+		return nil, nil, fmt.Errorf("source manifest media type does not match captured descriptor")
 	}
-	return &manifest, nil
+	return &manifest, fetched, nil
 }
 
 // Existing origin metadata is a recovery claim, including partial tuples.

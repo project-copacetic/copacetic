@@ -3,6 +3,7 @@ package patch
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/containerd/platforms"
+	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/client/llb"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
@@ -32,7 +34,7 @@ type lifecycleTarget struct {
 	updates          *unversioned.UpdateManifest
 	policy           error
 	checked          bool
-	configDigest     digest.Digest
+	verifiedReport   bool
 	config           *buildkit.Config
 	nativeChisel     bool
 }
@@ -54,10 +56,6 @@ func lifecycleEndpoint(opts *types.Options) string {
 }
 
 func lifecycleTimeout(timeout time.Duration) time.Duration { return min(timeout/10, 30*time.Second) }
-
-func (t *lifecycleTarget) hasReportOS() bool {
-	return t.canVerifyReport() && t.matchesReport()
-}
 
 // CheckReusedImageOS applies the OS gate to an existing bulk target. Never
 // run a patch or reparse a report that could have changed since skip selection.
@@ -228,7 +226,11 @@ func (ts lifecycleTargets) inspect(ctx context.Context, bk buildkitBuildClient, 
 }
 
 func (t *lifecycleTarget) canVerifyReport() bool {
-	return t.updates != nil && t.updates.ImageID != "" && t.updates.Metadata.OS.Type != "" && t.updates.Metadata.OS.Version != ""
+	if t.updates == nil || t.updates.ImageID == "" || t.updates.Metadata.OS.Type == "" || t.updates.Metadata.OS.Version == "" {
+		return false
+	}
+	cfg := t.updates.Metadata.Config
+	return t.matchesPlatform(&ispec.Platform{OS: strings.TrimSpace(cfg.OS), Architecture: strings.TrimSpace(cfg.Arch), Variant: strings.TrimSpace(cfg.Variant)})
 }
 
 // A required pull or connection can use the patch deadline, except for
@@ -242,9 +244,11 @@ func (t *lifecycleTarget) reserveReportTime(ctx context.Context, opts *types.Opt
 }
 
 func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
-	if t.configDigest == "" && t.canVerifyReport() {
+	if !t.verifiedReport && t.canVerifyReport() {
 		if opts.OCISource != nil {
-			t.configDigest, _ = opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
+			// Layout selection already verified the config against its platform.
+			id, err := opts.OCISource.PlatformConfigDigest(ctx, &t.platform.Platform)
+			t.verifiedReport = err == nil && id.String() == t.updates.ImageID
 		} else if t.localRoot == "" {
 			t.verifyRegistryReport(ctx, opts.Image)
 		}
@@ -273,20 +277,44 @@ func (t *lifecycleTarget) verifyRegistryReport(ctx context.Context, image string
 	if err != nil {
 		return
 	}
-	manifest, err := readCapturedManifest(ctx, child, desc)
-	if err == nil && manifest.Config.Digest.Validate() == nil {
-		t.configDigest = manifest.Config.Digest
+	manifest, fetched, err := readCapturedManifest(ctx, child, desc)
+	if err != nil || !fetched.MediaType.IsImage() {
+		return
 	}
+	// Only read the config blob of the verified child. A single-manifest
+	// descriptor can carry the requested platform rather than the actual one.
+	const maxConfigSize = 4 << 20
+	cfg := manifest.Config
+	if !v1types.MediaType(cfg.MediaType).IsConfig() || cfg.Size <= 0 || cfg.Size > maxConfigSize ||
+		cfg.Digest.Validate() != nil || cfg.Digest.String() != t.updates.ImageID {
+		return
+	}
+	img, err := fetched.Image()
+	if err != nil {
+		return
+	}
+	data, err := img.RawConfigFile()
+	t.verifiedReport = err == nil && int64(len(data)) == cfg.Size && t.matchesReport(data)
 }
 
-// A tag or architecture alone cannot bind observations to the input.
-func (t *lifecycleTarget) matchesReport() bool {
-	if t.updates == nil || t.configDigest == "" || t.updates.ImageID != t.configDigest.String() {
+func (t *lifecycleTarget) matchesPlatform(p *ispec.Platform) bool {
+	// Normalize defaults an empty OS to the host's OS. Missing metadata
+	// must never be treated as independent evidence for a report.
+	if p.OS == "" || p.Architecture == "" {
 		return false
 	}
-	cfg := t.updates.Metadata.Config
-	reported := ispec.Platform{OS: cfg.OS, Architecture: cfg.Arch, Variant: cfg.Variant}
-	return cfg.OS != "" && cfg.Arch != "" && platforms.Format(platforms.Normalize(reported)) == platforms.Format(platforms.Normalize(t.platform.Platform))
+	got, want := platforms.Normalize(*p), platforms.Normalize(t.platform.Platform)
+	return got.OS == want.OS && got.Architecture == want.Architecture && got.Variant == want.Variant
+}
+
+// The requested platform can come from the report itself. Require the
+// original config bytes to independently corroborate both identity and platform.
+func (t *lifecycleTarget) matchesReport(data []byte) bool {
+	if !t.canVerifyReport() || digest.FromBytes(data).String() != t.updates.ImageID {
+		return false
+	}
+	var actual ispec.Platform
+	return json.Unmarshal(data, &actual) == nil && t.matchesPlatform(&actual)
 }
 
 func suppliedConfig(ctx context.Context, c gw.Client, t *lifecycleTarget, opts *types.Options) (*buildkit.Config, error) {
@@ -326,7 +354,8 @@ func (t *lifecycleTarget) resolve(ctx context.Context, c gw.Client, opts *types.
 			return
 		}
 	}
-	t.config, t.configDigest = cfg, digest.FromBytes(cfg.ConfigData)
+	t.config = cfg
+	t.verifiedReport = t.matchesReport(cfg.ConfigData)
 	if t.needsInput() {
 		// This pull is necessary for the patch itself. Do not charge it to the OS check.
 		if def, err := cfg.ImageState.Marshal(ctx, llb.Platform(*p)); err == nil {
@@ -372,7 +401,7 @@ func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os 
 	t.checked = true
 	platform := buildkit.FormatPlatform(t.platform.Platform)
 	if os == nil || os.Version == "" {
-		if !t.hasReportOS() {
+		if !t.verifiedReport {
 			log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
 			return
 		}

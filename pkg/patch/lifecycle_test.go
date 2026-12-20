@@ -90,6 +90,9 @@ func TestLifecycleBudget(t *testing.T) {
 
 func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
 	offlineLifecycleClient(t)
+	root, _, _ := writeTwoPlatformLayout(t)
+	source, err := ocilayout.Open(t.Context(), root, "", "")
+	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/debian/releases/9" {
 			fmt.Fprint(w, `{"result":{"isEol":true}}`)
@@ -100,13 +103,15 @@ func TestLifecycleDeadlineRetainsCompletedOSCheck(t *testing.T) {
 	defer server.Close()
 	for _, parentDeadline := range []bool{false, true} {
 		t.Run(fmt.Sprintf("parentDeadline=%t", parentDeadline), func(t *testing.T) {
-			opts := &types.Options{Timeout: 3 * time.Second, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
+			opts := &types.Options{OCISource: source, Timeout: 3 * time.Second, ExitOnEOL: true, EOLAPIBaseURL: server.URL}
 			var targets []*lifecycleTarget
 			for _, v := range []struct{ arch, version string }{{"amd64", "12"}, {"arm64", "9"}} {
+				platform := &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: v.arch}}
+				id, err := source.PlatformConfigDigest(t.Context(), &platform.Platform)
+				require.NoError(t, err)
 				targets = append(targets, &lifecycleTarget{
-					platform:     &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: v.arch}},
-					configDigest: digest.FromString(v.arch),
-					updates: &unversioned.UpdateManifest{ImageID: digest.FromString(v.arch).String(), Metadata: unversioned.Metadata{
+					platform: platform,
+					updates: &unversioned.UpdateManifest{ImageID: id.String(), Metadata: unversioned.Metadata{
 						Config: unversioned.Config{OS: "linux", Arch: v.arch}, OS: unversioned.OS{Type: "debian", Version: v.version},
 					}},
 				})
@@ -474,4 +479,47 @@ func TestLifecycleWorkerValidationRetainsReportFallback(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 2, requests.Load())
+}
+
+// The report can supply both the requested platform and the correct image
+// ID. Neither establishes what platform the image configuration declares.
+func TestLifecycleGatewayReportPlatform(t *testing.T) {
+	var calls lifecycleTestMirror
+	previous := http.DefaultTransport
+	http.DefaultTransport = &calls
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	for _, tc := range []struct {
+		name, os, arch, variant string
+		reported                unversioned.Config
+		block                   bool
+	}{
+		{"normalized", "linux", "arm64", "v8", unversioned.Config{OS: "  Linux ", Arch: " aarch64 ", Variant: " V8 "}, true},
+		{"wrong architecture", "linux", "arm64", "", unversioned.Config{OS: "linux", Arch: "amd64"}, false},
+		{"wrong OS", "windows", "amd64", "", unversioned.Config{OS: "linux", Arch: "amd64"}, false},
+		{"wrong variant", "linux", "arm", "v6", unversioned.Config{OS: "linux", Arch: "arm", Variant: "v7"}, false},
+		{"missing OS", "", "amd64", "", unversioned.Config{OS: "linux", Arch: "amd64"}, false},
+		{"blank report OS", "linux", "amd64", "", unversioned.Config{OS: " ", Arch: "amd64"}, false},
+		{"blank report architecture", "linux", "amd64", "", unversioned.Config{OS: "linux", Arch: " "}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			data := []byte(fmt.Sprintf(`{"os":%q,"architecture":%q,"variant":%q,"rootfs":{"type":"layers","diff_ids":[]}}`, tc.os, tc.arch, tc.variant))
+			updates := &unversioned.UpdateManifest{ImageID: digest.FromBytes(data).String(), Metadata: unversioned.Metadata{Config: tc.reported, OS: unversioned.OS{Type: "ubuntu", Version: "20.04"}}}
+			p, err := resolveSingleReportPlatformWithUpdates(nil, updates)
+			require.NoError(t, err)
+			opts := &types.Options{Image: "example.invalid/app:1", ExitOnEOL: true, Timeout: time.Minute, EOLAPIBaseURL: "https://mirror.invalid/products"}
+			gateway := new(mocks.MockGWClient)
+			gateway.On("ResolveImageConfig", mock.Anything, mock.Anything, mock.Anything).Return(opts.Image, digest.FromString("manifest"), data, nil)
+			gateway.On("Solve", mock.Anything, mock.Anything).Return((*gw.Result)(nil), errors.New("no filesystem")).Maybe()
+			target := &lifecycleTarget{platform: &p, image: opts.Image, updates: updates}
+			err = lifecyclePreflight(t.Context(), opts, lifecycleBuild{gateway}, lifecycleTargets{target})
+			if tc.block {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.EqualValues(t, 1, calls.Load())
+			} else {
+				require.NoError(t, err)
+				require.Zero(t, calls.Load())
+			}
+		})
+	}
 }

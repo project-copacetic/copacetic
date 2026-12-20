@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,4 +281,50 @@ func TestLifecycleOfflineBuilderRegistryReport(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, remote.Write(ref, other))
 	require.ErrorIs(t, patchWithContext(t.Context(), opts), types.ErrNoUpdatesFound)
+}
+
+func TestLifecycleOfflineBuilderUsesRegistryConfigPlatform(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///copa-platform-fixture-no-daemon.sock")
+	offlineLifecycleClient(t)
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	defer server.Close()
+	ref, err := name.NewTag(server.Listener.Addr().String()+"/fixture/identity:test", name.Insecure)
+	require.NoError(t, err)
+	var calls atomic.Int32
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"result":{"isEol":true}}`)
+	}))
+	defer mirror.Close()
+	opts := &types.Options{Image: ref.Name(), Timeout: time.Minute, ExitOnEOL: true, EOLAPIBaseURL: mirror.URL, Report: filepath.Join(t.TempDir(), "report.json"), Scanner: "trivy", PkgTypes: "os"}
+	for _, tc := range []struct {
+		name   string
+		config v1.ConfigFile
+		report string
+		block  bool
+	}{
+		{"trim and normalize", v1.ConfigFile{OS: "linux", Architecture: "arm64"}, `{"os":" Linux ","architecture":" aarch64 ","variant":" v8 "}`, true},
+		{"wrong OS", v1.ConfigFile{OS: "windows", Architecture: "amd64"}, `{"os":"linux","architecture":"amd64"}`, false},
+		{"wrong architecture", v1.ConfigFile{OS: "linux", Architecture: "arm64"}, `{"os":"linux","architecture":"amd64"}`, false},
+		{"wrong variant", v1.ConfigFile{OS: "linux", Architecture: "arm", Variant: "v6"}, `{"os":"linux","architecture":"arm","variant":"v7"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			img, err := mutate.ConfigFile(empty.Image, &tc.config)
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(ref, img, remote.WithContext(t.Context())))
+			id, err := img.ConfigName()
+			require.NoError(t, err)
+			data := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"ImageID":%q,"OS":{"Family":"ubuntu","Name":"20.04"},"ImageConfig":%s},"Results":[]}`, id.String(), tc.report)
+			require.NoError(t, os.WriteFile(opts.Report, []byte(data), 0o600))
+			err = patchWithContext(t.Context(), opts)
+			if tc.block {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.EqualValues(t, 1, calls.Load())
+			} else {
+				require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+				require.Zero(t, calls.Load())
+			}
+		})
+	}
 }
