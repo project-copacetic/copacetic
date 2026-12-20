@@ -20,6 +20,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/moby/buildkit/solver/pb"
+	"github.com/moby/buildkit/sourcepolicy"
 	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/helm"
@@ -362,16 +364,33 @@ images:
 	// independently of whether its OS metadata can be verified.
 	clean := fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":%q,"Results":[]}`, tag.Name())
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "report.json"), []byte(clean), 0o600))
-	for _, tc := range []struct{ name, ref string }{
-		{"tag conversion", tag.Name()},
-		{"digest conversion", tag.Context().Digest(manifest.String()).Name()},
+	t.Run("unreadable policy", func(t *testing.T) {
+		t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", filepath.Join(dir, "missing-policy.json"))
+		opts.ExitOnEOL, opts.IgnoreError = true, true
+		err := PatchFromConfig(t.Context(), config, opts)
+		require.ErrorIs(t, err, buildkit.ErrOriginIntegrity)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+	child := tag.Context().Digest(manifest.String()).Name()
+	for _, tc := range []struct {
+		name, ref string
+		want      error
+	}{
+		{"tag conversion", tag.Name(), types.ErrImageReuseConversion},
+		{"digest conversion", child, types.ErrImageReuseConversion},
+		{"tag pull denied", tag.Name(), sourcepolicy.ErrSourceDenied},
+		{"digest pull denied", child, sourcepolicy.ErrSourceDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{{
-				Action:   policytypes.PolicyAction_CONVERT,
-				Selector: &policytypes.Selector{Identifier: "docker-image://" + tc.ref},
-				Updates:  &policytypes.Update{Identifier: "docker-image://" + repo + "/app:other"},
-			}}})
+			rule := &policytypes.Rule{Selector: &policytypes.Selector{Identifier: "docker-image://" + tc.ref}}
+			if tc.want == sourcepolicy.ErrSourceDenied {
+				rule.Action = policytypes.PolicyAction_DENY
+				rule.Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}}
+			} else {
+				rule.Action = policytypes.PolicyAction_CONVERT
+				rule.Updates = &policytypes.Update{Identifier: "docker-image://" + repo + "/app:other"}
+			}
+			policy, err := json.Marshal(&policytypes.Policy{Rules: []*policytypes.Rule{rule}})
 			require.NoError(t, err)
 			file := filepath.Join(t.TempDir(), "source-policy.json")
 			require.NoError(t, os.WriteFile(file, policy, 0o600))
@@ -383,7 +402,7 @@ images:
 			for _, ignore := range []bool{false, true} {
 				opts.IgnoreError = ignore
 				err := PatchFromConfig(t.Context(), config, opts)
-				require.ErrorIs(t, err, types.ErrImageReuseConversion)
+				require.ErrorIs(t, err, tc.want)
 				require.ErrorContains(t, err, tag.Name())
 				require.NotErrorIs(t, err, types.ErrLifecyclePolicy)
 			}

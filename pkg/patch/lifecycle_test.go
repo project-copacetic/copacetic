@@ -890,14 +890,16 @@ func TestLifecycleCleanReportAllowsSelectedTag(t *testing.T) {
 		{"action":"DENY","selector":{"identifier":"docker-image://example.invalid/app*","match_type":"WILDCARD"}},
 		{"action":"ALLOW","selector":{"identifier":"docker-image://example.invalid/app:old"}}
 	]}`), 0o600))
-	solve, err := preflightSolve(t.Context(), &types.Options{Image: image}, []string{image})
+	policy, err := readImagePolicy(llb.ResolveModePreferLocal)
+	require.NoError(t, err)
+	solve, err := policy.preflightSolve(t.Context(), &types.Options{Image: image}, []string{image})
 	require.NoError(t, err)
 	gateway := new(mocks.MockGWClient)
 	gateway.On("ResolveImageConfig", mock.Anything, image, mock.Anything).Return(image, id, []byte(`{"os":"linux","architecture":"amd64"}`), nil).Once()
 	target := &lifecycleTarget{image: image, platform: &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}, updates: &unversioned.UpdateManifest{}}
 	require.NoError(t, target.pinPolicyInput(t.Context(), lifecycleBuild{gateway}, &solve))
 	require.Equal(t, pinned, target.image)
-	allowed, err := policyAllowsUnchanged(t.Context(), solve.SourcePolicy, imageSourceScheme+pinned)
+	allowed, err := (imagePolicy{solve.SourcePolicy, llb.ResolveModePreferLocal}).allowsUnchanged(t.Context(), imageSourceScheme+pinned)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	gateway.AssertExpectations(t)
