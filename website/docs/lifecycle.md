@@ -27,7 +27,7 @@ copa patch -i myapp:1 -r trivy.json --lifecycle-providers endoflife,depsdev
 Repeat `--lifecycle-providers` or separate names with commas. An explicit list opts into inventory and replaces the default provider; duplicate names run once. `none` must appear alone. It disables discovery and lifecycle traffic, including the usual reportless OS lookup. `--exit-on-eol` requires `endoflife` or a custom provider. Missing evidence, an unavailable provider or an inconclusive OS check produces a warning, not a policy failure. If one provider confirms OS EOL and another disagrees, Copa blocks that image when the flag is set, before patching, loading or exporting any selected platform.
 
 - **`endoflife` (default)** sends known product and release cycles, not package names, image names or local paths. The products base defaults to `https://endoflife.date/api/v1/products`. `--eol-api-url` changes only this provider. A mirror should support `PRODUCT/releases/CYCLE` under the base. Copa tries legacy OS routes first on mirrors and only tries a canonical alias on HTTP 404. Redirects must preserve the origin and exact request path. Copa matches package URLs (PURLs) locally against `full` under that same base. If the mirror lacks `full`, package coverage is unknown; OS checks still work. There is no fallback to the public service.
-- **`depsdev` (opt-in)** sends eligible package names and versions to Google's [deps.dev batch API](https://docs.deps.dev/api/v3alpha/#getversionbatch). It skips known local or private references, but cannot identify every private module or scoped package. Use an internal provider if inventory must stay local. An absence of deprecation does not establish support.
+- **`depsdev` (opt-in)** sends eligible package names and versions to Google's [deps.dev batch API](https://docs.deps.dev/api/v3alpha/#getversionbatch). It skips known local or private references, including Go modules under `home.arpa`, but cannot identify every private module or scoped package. Use an internal provider if inventory must stay local. An absence of deprecation does not establish support.
 - **Custom names** select trusted executables on your `PATH`. Copa rejects a missing executable before starting an image job. It never runs a lifecycle plugin merely because it is installed. See the contract below.
 
 ## Coverage and limitations
@@ -50,7 +50,7 @@ Each entry describes `state: input` and includes `image`, `platform`, an optiona
 
 ## Lifecycle plugin contract
 
-For `--lifecycle-providers contoso`, install an executable named `copa-lifecycle-contoso`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`; `endoflife`, `depsdev` and `none` are reserved. Plugins manage their own credentials and configuration. Copa invokes the executable once per uncached batch, with OS checks first. Read one JSON object on stdin, write only JSON to stdout and send diagnostics to stderr. Requests contain one OCI platform, an optional distribution and components without local paths:
+For `--lifecycle-providers contoso`, install an executable named `copa-lifecycle-contoso`. Names must match `^[a-zA-Z0-9][a-zA-Z0-9_-]*$`; `endoflife`, `depsdev` and `none` are reserved. Plugins manage their own credentials and configuration. Copa invokes the executable once per uncached batch, with OS checks first. A lookup has at most 15 seconds, subject to the remaining lifecycle budget. On Unix, helpers in the plugin’s process group are stopped when the plugin exits, even on success. Read one JSON object on stdin, write only JSON to stdout and send diagnostics to stderr. Requests contain one OCI platform, an optional distribution and components without local paths:
 
 ```json
 {
@@ -74,4 +74,4 @@ OS batches use `os` (distribution ID and release). Native packages use `os-packa
 }
 ```
 
-Copa assigns the provider name as the source. Missing answers and component errors mean unknown for that provider. Invalid or contradictory findings do not invalidate unrelated IDs or scopes. A nonzero exit, timeout, malformed JSON or incompatible API version fails that batch only.
+Copa assigns the provider name as the source. Missing answers and component errors mean unknown for that provider. Invalid or contradictory findings do not invalidate unrelated IDs or scopes. A nonzero exit, timeout, malformed JSON or incompatible API version fails that batch only. Copa reuses completed answers within the same invocation and retries missing or rejected answers on later lookups.

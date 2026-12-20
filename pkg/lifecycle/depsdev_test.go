@@ -70,17 +70,19 @@ func TestDepsDevBatch(t *testing.T) {
 		{ID: "ruby", Type: Library, Ecosystem: "gem", Name: "rack", Version: "3.0.0", PURL: "pkg:gem/rack@3.0.0"},
 		{ID: "rust", Type: Library, Ecosystem: "cargo", Name: "lib-core", Version: "1.2.3", PURL: "pkg:cargo/lib-core@1.2.3"},
 		{ID: "hidden", Type: Library, Ecosystem: "npm", Name: "secret", Version: "1.0.0", Private: true},
+		{ID: "home", Type: Library, Ecosystem: "golang", Name: "home.arpa/team/service", Version: "v1.2.3"},
+		{ID: "forge", Type: Library, Ecosystem: "golang", Name: "forge.home.arpa/team/service", Version: "v1.2.3"},
 	}})
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
 	require.Equal(t, APIVersion, out.APIVersion)
 	require.Empty(t, out.Errors)
-	require.Len(t, out.Findings, 8)
+	require.Len(t, out.Findings, 10)
 	got := make(map[string]Finding)
 	for _, f := range out.Findings {
 		got[f.ID] = f
 	}
-	for _, id := range []string{"py", "go", "nuget", "ruby", "rust", "hidden"} {
+	for _, id := range []string{"py", "go", "nuget", "ruby", "rust", "hidden", "home", "forge"} {
 		require.Equal(t, Finding{ID: id, Scope: Upstream, Source: "depsdev", Status: Unknown}, got[id])
 	}
 	require.Equal(t, Finding{ID: "npm", Scope: Upstream, Source: "depsdev", Status: Deprecated, Reason: "use v2"}, got["npm"])
@@ -182,6 +184,40 @@ func TestDepsDevNoRedirectOrLostPage(t *testing.T) {
 		require.Len(t, out.Errors, 1)
 		require.Equal(t, "b", out.Errors[0].ID)
 	}
+}
+
+func TestDepsDevCachesCompletedPageAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var requests [][]depsRequest
+	provider := depsFixture(t, func(r *http.Request) *http.Response {
+		var body struct{ Requests []depsRequest }
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		requests = append(requests, body.Requests)
+		switch len(requests) {
+		case 1:
+			return providerReply(200, `{"responses":[{"request":{"versionKey":{"system":"NPM","name":"a","version":"1.0.0"}},"version":{"isDeprecated":true}}],"nextPageToken":"two"}`)
+		case 2:
+			cancel()
+			return providerReply(429, "")
+		default:
+			return providerReply(200, `{}`)
+		}
+	})
+	p := newCachedProvider(depsDevName, provider)
+	batch := Batch{Components: []Component{
+		{ID: "first", Type: Library, Ecosystem: "npm", Name: "a", Version: "1.0.0"},
+		{ID: "second", Type: Library, Ecosystem: "npm", Name: "b", Version: "1.0.0"},
+	}}
+	partial := p.lookup(ctx, batch)
+	require.Len(t, partial.Errors, 1)
+	require.Equal(t, "second", partial.Errors[0].ID)
+	batch.Components[0].ID = "next-image"
+	out := p.lookup(t.Context(), batch)
+	require.Len(t, requests, 3)
+	require.Equal(t, requests[0][1:], requests[2], "only the unfinished component should be retried")
+	require.Empty(t, out.Errors)
+	require.Equal(t, Finding{ID: "next-image", Source: depsDevName, Scope: Upstream, Status: Deprecated}, out.Findings[0])
 }
 
 func TestDepsDevPrivateCopySuppressesCoordinate(t *testing.T) {

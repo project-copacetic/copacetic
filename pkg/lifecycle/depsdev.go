@@ -202,7 +202,8 @@ func publicGoModule(name, version string) bool {
 	host, _, _ := strings.Cut(name, "/")
 	return module.Check(name, version) == nil && module.CanonicalVersion(version) == version &&
 		!module.IsPseudoVersion(version) && version != "v0.0.0" && !depsGoBuild.MatchString(version) &&
-		net.ParseIP(host) == nil && !strings.HasSuffix(host, ".test") && !strings.HasSuffix(host, ".invalid")
+		net.ParseIP(host) == nil && !strings.HasSuffix(host, ".test") && !strings.HasSuffix(host, ".invalid") &&
+		host != "home.arpa" && !strings.HasSuffix(host, ".home.arpa")
 }
 
 func depsMatchesPURL(c *Component, ecosystem string) bool {

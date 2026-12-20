@@ -55,15 +55,9 @@ func (p plugin) Lookup(ctx context.Context, batch Batch) (LookupResult, error) {
 	stdout := &pluginBuffer{limit: 4<<20 + 1, cancel: cancel}
 	stderr := &pluginBuffer{limit: 8 << 10}
 	cmd := exec.CommandContext(ctx, "copa-lifecycle-"+string(p)) // #nosec G204 -- validated name with a fixed prefix; no shell.
-	configurePluginProcess(cmd)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = &input, stdout, stderr
 	cmd.WaitDelay = 100 * time.Millisecond // descendants may inherit the pipes
-	err := cmd.Run()
-	// WaitDelay closes inherited pipes but does not stop the helpers that
-	// hold them. A nonzero exit can mask ErrWaitDelay, so handle both.
-	if err != nil && cmd.ProcessState != nil {
-		_ = cmd.Cancel()
-	}
+	err := runPlugin(cmd)
 	if diagnostic := strings.TrimSpace(string(stderr.data)); diagnostic != "" {
 		log.Warnf("Lifecycle plugin %s stderr: %q", p, diagnostic)
 	}

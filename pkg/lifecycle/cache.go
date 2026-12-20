@@ -56,7 +56,8 @@ func (p *cachedProvider) lookup(ctx context.Context, b Batch) LookupResult {
 			for _, i := range misses {
 				key := keys[i]
 				answers[key] = validated[b.Components[i].ID]
-				if ctx.Err() == nil && err == nil && answers[key].cacheable() {
+				// A later page may time out after this component completed.
+				if answers[key].cacheable() {
 					p.cache[key] = answers[key]
 				}
 				delete(p.pending, key)

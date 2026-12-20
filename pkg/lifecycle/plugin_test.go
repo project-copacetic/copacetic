@@ -118,9 +118,16 @@ func TestPluginBatchFailureIsolation(t *testing.T) {
 	}
 }
 
-func TestPluginStopsHelpersHoldingPipes(t *testing.T) {
+func TestPluginStopsHelpers(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "leaked")
 	t.Setenv("HELPER_MARKER", marker)
+	// A child with redirected streams does not delay the parent's successful exit.
+	lifecyclePlugin(t, "redirected", `cat >/dev/null
+(sleep 1; echo running >> "$HELPER_MARKER") </dev/null >/dev/null 2>&1 &
+echo '{"apiVersion":"v1alpha1"}'`)
+	out, err := plugin("redirected").Lookup(t.Context(), Batch{})
+	require.NoError(t, err)
+	require.Equal(t, APIVersion, out.APIVersion)
 	for _, status := range []string{"0", "1"} {
 		lifecyclePlugin(t, "orphan", `cat >/dev/null
 (sleep 1; echo running >> "$HELPER_MARKER") &
