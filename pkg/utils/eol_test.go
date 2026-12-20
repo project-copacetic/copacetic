@@ -298,6 +298,7 @@ func TestCheckEOSLUsesCanonicalPublicRoutes(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = old })
 	for _, tc := range []struct{ distro, version, route string }{
 		{"alpine", "3.18.4", "alpine-linux/releases/3.18"},
+		{"centos-stream", "9.1", "centos-stream/releases/9"},
 		{"redhat", "8.9", "rhel/releases/8"},
 		{"rocky", "8.9", "rocky-linux/releases/8"},
 		{"alma", "8.9", "almalinux/releases/8"},

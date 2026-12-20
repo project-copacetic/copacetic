@@ -42,6 +42,8 @@ func TestEndOfLifeReleaseRoutes(t *testing.T) {
 		{OS, "debian", "bookworm", "", "debian/releases/12"},
 		{OS, "ubuntu", "22.04.3 LTS", "", "ubuntu/releases/22.04"},
 		{OS, "alpine", "3.18.4", "alpine/releases/3.18", "alpine-linux/releases/3.18"},
+		{OS, "centos", "8.4", "", "centos/releases/8"},
+		{OS, "centos-stream", "9.1", "", "centos-stream/releases/9"},
 		{OS, "rocky", "8.5", "rocky/releases/8", "rocky-linux/releases/8"},
 		{OS, "almalinux", "9.4", "almalinux/releases/9.4", "almalinux/releases/9"},
 		{OS, "alma", "9.4", "alma/releases/9", "almalinux/releases/9"},

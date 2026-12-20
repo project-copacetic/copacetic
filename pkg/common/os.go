@@ -50,7 +50,7 @@ func GetOSInfo(ctx context.Context, osreleaseBytes []byte) (*OSInfo, error) {
 	if osType == "" {
 		osType = strings.ToLower(release.ID)
 	}
-	normalizedType := utils.CanonicalOSType(osType)
+	normalizedType := utils.DistributionID(osType)
 	if normalizedType == "" {
 		log.Error("unsupported osType ", osType)
 		return nil, errors.ErrUnsupported

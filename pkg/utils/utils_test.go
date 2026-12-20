@@ -271,6 +271,7 @@ func TestCanonicalPkgManagerType(t *testing.T) {
 		"ubuntu":              "deb",
 		"rpm":                 "rpm",
 		"centos":              "rpm",
+		"centos-stream":       "rpm",
 		"rocky":               "rpm",
 		"fedora":              "rpm",
 		"alma":                "rpm",
