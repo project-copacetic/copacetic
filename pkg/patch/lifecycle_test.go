@@ -592,7 +592,7 @@ func TestLifecycleReuseSharesDiscoveryDeadline(t *testing.T) {
 	})
 }
 
-func TestLifecycleMissingVersionUsesOnlyMatchingReportFamily(t *testing.T) {
+func TestLifecycleOSReleaseEvidence(t *testing.T) {
 	const image = "example.invalid/app:1"
 	config := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`)
 	for _, tc := range []struct {
@@ -600,13 +600,24 @@ func TestLifecycleMissingVersionUsesOnlyMatchingReportFamily(t *testing.T) {
 		block                                bool
 	}{
 		{"matching family", "ID=ubuntu\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
+		{"no distribution fields", "PRETTY_NAME=Linux\n", "ubuntu", "20.04", "/ubuntu/releases/20.04", true},
+		{"only image version", "VERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},
+		{"display name does not hide ID", "NAME=Custom\nID=ubuntu\nVERSION_ID=20.04\n", "ubuntu", "24.04", "/ubuntu/releases/20.04", true},
+		{"RHEL ID only", "ID=rhel\nVERSION_ID=7.9\n", "redhat", "8.9", "/rhel/releases/7", true},
+		{"Amazon ID only", "ID=amzn\n", "amazon", "2", "/amazon-linux/releases/2", true},
+		{"Oracle ID only", "ID=ol\nVERSION_ID=7.9\n", "oracle", "8", "/oracle/releases/7.9", true},
 		{"equivalent IDs use the installed family", "NAME=\"Red Hat Enterprise Linux\"\nID=rhel\n", "rhel", "7.1", "/redhat/releases/7.1", true},
 		{"openSUSE dot alias", "ID=opensuse-leap\n", "opensuse.leap", "15.4", "/opensuse-leap/releases/15.4", true},
 		{"openSUSE space alias", "ID=opensuse-leap\n", "openSUSE Leap", "15.4", "/opensuse-leap/releases/15.4", true},
 		{"legacy SLES", "ID=sles\n", "SUSE Linux Enterprise Server", "15.4", "/sles/releases/15.4", true},
 		{"SLES is not Leap", "ID=sles\n", "opensuse.leap", "15.4", "", false},
 		{"different family", "ID=debian\n", "ubuntu", "20.04", "", false},
+		{"unknown display name only", "NAME=Custom\n", "ubuntu", "20.04", "", false},
+		{"recognized ID without report evidence", "NAME=Custom\nID=alpine\nVERSION_ID=3.18.4\n", "", "", "/alpine/releases/3.18", true},
+		{"machine ID overrides conflicting name", "NAME=Debian\nID=ubuntu\nVERSION_ID=20.04\n", "debian", "9", "/ubuntu/releases/20.04", true},
 		{"unknown distribution", "ID=wolfi\n", "ubuntu", "20.04", "", false},
+		{"unsupported ID overrides display name", "ID=wolfi\nNAME=Ubuntu\n", "ubuntu", "20.04", "", false},
+		{"do not match a substring of an ID", "ID=notubuntu\nVERSION_ID=20.04\n", "ubuntu", "20.04", "", false},
 		{"complete image wins", "ID=ubuntu\nVERSION_ID=24.04\n", "debian", "9", "/ubuntu/releases/24.04", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

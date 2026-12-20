@@ -24,16 +24,31 @@ type OSInfo struct {
 	Version string
 }
 
+// OSRelease retains the machine ID separately from the display name.
+// Empty fields indicate missing evidence, not an unsupported distribution.
+type OSRelease struct {
+	ID, Name, VersionID string
+}
+
+// ReadOSRelease parses the identity fields without selecting a package manager.
+func ReadOSRelease(ctx context.Context, data []byte) (OSRelease, error) {
+	fields, err := parseOSRelease(ctx, data)
+	if err != nil {
+		return OSRelease{}, fmt.Errorf("unable to parse os-release data: %w", err)
+	}
+	return OSRelease{ID: fields["ID"], Name: fields["NAME"], VersionID: fields["VERSION_ID"]}, nil
+}
+
 // GetOSInfo extracts OS type and version from os-release data.
 func GetOSInfo(ctx context.Context, osreleaseBytes []byte) (*OSInfo, error) {
-	osData, err := parseOSRelease(ctx, osreleaseBytes)
+	release, err := ReadOSRelease(ctx, osreleaseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse os-release data: %w", err)
+		return nil, err
 	}
 
-	osType := strings.ToLower(osData["NAME"])
+	osType := strings.ToLower(release.Name)
 	if osType == "" {
-		osType = strings.ToLower(osData["ID"])
+		osType = strings.ToLower(release.ID)
 	}
 	normalizedType := utils.CanonicalOSType(osType)
 	if normalizedType == "" {
@@ -43,7 +58,7 @@ func GetOSInfo(ctx context.Context, osreleaseBytes []byte) (*OSInfo, error) {
 
 	return &OSInfo{
 		Type:    normalizedType,
-		Version: osData["VERSION_ID"],
+		Version: release.VersionID,
 	}, nil
 }
 

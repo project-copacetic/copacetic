@@ -279,7 +279,7 @@ Use `--exit-on-eol` with or without a report to stop before patching, loading, e
 copa patch -i example.org/app:1 -r trivy.json --exit-on-eol
 ```
 
-Copa checks the supplied image, not a previous base image or a Chisel release override. If the OS version is unavailable, Copa can use Trivy metadata only when the image configuration digest and platform match. A report can supply a missing version, but it cannot override a different distribution identified in the image.
+Copa checks the supplied image, not a previous base image or a Chisel release override. The OS check uses `ID` from `os-release` when present and falls back to the display `NAME` when `ID` is missing. If the distribution or version is missing, Copa can fill it in from Trivy only when the image configuration digest and platform match. A report cannot replace an explicitly unknown distribution or supply a version for a different distribution.
 
 Use reports from a trusted scanner. The configuration digest identifies the image, but it does not authenticate the distribution or version stated in the report. If Copa cannot read `os-release`, an altered report could hide an EOL release or cause a false rejection.
 

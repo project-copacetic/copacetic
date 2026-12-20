@@ -297,7 +297,7 @@ func (t *lifecycleTarget) reportOnly(ctx context.Context, opts *types.Options) {
 			t.verifyRegistryReport(ctx, opts.Image)
 		}
 	}
-	t.assessOS(ctx, opts, nil)
+	t.assessOS(ctx, opts, common.OSRelease{})
 }
 
 // A builder outage need not hide an EOL decision for a registry
@@ -432,50 +432,71 @@ func (t *lifecycleTarget) resolveOS(ctx context.Context, c gw.Client, opts *type
 	}
 	// --chisel-release selects patch inputs, not the installed OS.
 	data, exists, err := common.TryExtractOSReleaseFromState(read, c, &t.config.ImageState)
-	var os *common.OSInfo
+	var release common.OSRelease
 	if err == nil && exists {
-		os, err = common.GetOSInfo(read, data)
-		// An unrecognized distribution is not evidence that the scanner's
-		// distribution is installed. A missing file can still use the report.
-		if errors.Is(err, errors.ErrUnsupported) {
-			t.verifiedReport = false
-		}
+		release, err = common.ReadOSRelease(read, data)
 	}
 	if err != nil {
 		log.Debugf("Could not read os-release: %v", err)
 	}
-	t.assessOS(ctx, opts, os)
+	t.assessOS(ctx, opts, release)
 }
 
-func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, os *common.OSInfo) {
+func (t *lifecycleTarget) assessOS(ctx context.Context, opts *types.Options, release common.OSRelease) {
 	t.checked = true
 	platform := buildkit.FormatPlatform(t.platform.Platform)
-	if os == nil || os.Version == "" {
-		if !t.verifiedReport {
-			log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
-			return
-		}
-		report := t.updates.Metadata.OS
-		if os == nil {
-			os = &common.OSInfo{Type: report.Type}
-		} else if !lifecycle.SameOSFamily(os.Type, lifecycleOSType(report.Type)) {
-			log.Warnf("OS EOL status unknown for %s: image and report distributions disagree", platform)
-			return
-		}
-		os.Version = report.Version
+	// An explicit ID takes precedence. Preserve the display name's mirror
+	// route only when it identifies the same distribution.
+	id := lifecycleOSID(release.ID)
+	name := lifecycleOSType(release.Name)
+	if id != "" && !lifecycle.SameOSFamily(id, name) {
+		name = id
 	}
-	name := lifecycleOSType(os.Type)
-	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, os.Version)
+	version := strings.TrimSpace(release.VersionID)
+	if t.verifiedReport {
+		report := t.updates.Metadata.OS
+		reported := lifecycleOSType(report.Type)
+		// A report may fill missing fields, but not replace an explicitly
+		// unknown distribution or supply a version for a different family.
+		if id == "" && strings.TrimSpace(release.Name) == "" {
+			name = reported
+		}
+		if version == "" && name != "" {
+			if !lifecycle.SameOSFamily(name, reported) {
+				log.Warnf("OS EOL status unknown for %s: image and report distributions disagree", platform)
+				return
+			}
+			version = report.Version
+		}
+	}
+	if name == "" || version == "" {
+		log.Warnf("OS EOL status unknown for %s: no verified OS metadata", platform)
+		return
+	}
+	eol, err := lifecycle.CheckOS(ctx, lifecycleEndpoint(opts), name, version)
 	if err != nil {
-		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, os.Version, platform, err)
+		log.Warnf("OS EOL status unknown for %s %s (%s): %v", name, version, platform, err)
 	} else if eol {
-		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, os.Version, platform)
+		t.policy = fmt.Errorf("%w: %s %s (%s)", types.ErrLifecyclePolicy, name, version, platform)
 	}
 }
 
-// Compare the same canonical scanner spellings we use for release lookups.
+// IDs are machine-readable: do not use display-name substring matching on
+// them. CheckOS only sends recognized products to the provider.
+func lifecycleOSID(raw string) string {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	switch id {
+	case "amzn":
+		return utils.OSTypeAmazon
+	case "ol":
+		return utils.OSTypeOracle
+	default:
+		return id
+	}
+}
+
 func lifecycleOSType(raw string) string {
-	name := strings.ToLower(strings.TrimSpace(raw))
+	name := lifecycleOSID(raw)
 	if name == "rhel" {
 		return name
 	}
