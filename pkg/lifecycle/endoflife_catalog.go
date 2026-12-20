@@ -59,7 +59,7 @@ func eolPackageKey(raw, version string) (packageKey, bool) {
 
 func (p *endOfLifeProvider) loadCatalog(ctx context.Context) (eolCatalog, error) {
 	var response struct{ Result []eolProduct }
-	if err := providerJSON(ctx, &p.client, p.base+"/full", nil, 16<<20, &response); err != nil {
+	if err := providerJSON(ctx, &p.client, p.base+"/full", 16<<20, &response); err != nil {
 		return nil, err
 	}
 	index := make(eolCatalog)

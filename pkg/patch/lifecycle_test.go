@@ -429,6 +429,35 @@ func TestLifecycleSkipsUnsupportedTargetsBeforeBuildKit(t *testing.T) {
 	require.Empty(t, bk.solveOpts, "unsupported inputs must not even start a BuildKit session")
 }
 
+func TestLifecyclePreservedUnsupportedPlatforms(t *testing.T) {
+	old := bkNewClient
+	t.Cleanup(func() { bkNewClient = old })
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) {
+		t.Fatal("preserved platforms must not connect to BuildKit")
+		return nil, errors.New("unexpected client")
+	}
+	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	require.NoError(t, err)
+	opts := &types.Options{Image: "example.invalid/app:1", Lifecycle: run, ExitOnEOL: true, Timeout: time.Minute}
+	platforms := []types.PatchPlatform{
+		{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}, ShouldPreserve: true},
+		{Platform: ispec.Platform{OS: "unknown", Architecture: "unknown"}, ShouldPreserve: true},
+		{Platform: ispec.Platform{OS: "linux", Architecture: "loong64"}, ShouldPreserve: true},
+		{Platform: ispec.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.6019"}, ShouldPreserve: true},
+	}
+	require.NoError(t, preflightPlatformLifecycle(t.Context(), opts, platforms, nil))
+	results := readLifecycleResults(t, run)
+	require.Len(t, results, 2, "omit unselected supported platforms and non-image entries")
+	for i, want := range []string{"linux/loong64", "windows/amd64@10.0.20348.6019"} {
+		r := results[i]
+		require.Equal(t, want, r.Platform)
+		require.Equal(t, lifecycle.NotInspected, r.Inspection)
+		require.Equal(t, []string{"unsupported patch platform " + want}, r.Gaps)
+		require.Empty(t, r.Components)
+		require.Empty(t, r.Findings)
+	}
+}
+
 func TestReportsDoNotEnablePreflight(t *testing.T) {
 	bk := new(recordingBuildClient)
 	for _, updates := range []*unversioned.UpdateManifest{nil, {}, {OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "2"}}}} {

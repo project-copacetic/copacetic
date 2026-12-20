@@ -1,7 +1,6 @@
 package lifecycle
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -179,7 +178,7 @@ func (p *endOfLifeProvider) lookupRelease(ctx context.Context, c *Component) (eo
 func (p *endOfLifeProvider) release(ctx context.Context, route eolRoute) (eolRelease, error) {
 	var response struct{ Result eolRelease }
 	endpoint := p.base + "/" + route.product + "/releases/" + route.cycle
-	err := providerJSON(ctx, &p.client, endpoint, nil, 1<<20, &response)
+	err := providerJSON(ctx, &p.client, endpoint, 1<<20, &response)
 	return response.Result, err
 }
 
@@ -232,22 +231,18 @@ const (
 	errProviderRateLimited providerStatus = http.StatusTooManyRequests
 )
 
-// Both providers use the caller's budget, including retries. Never include
+// Use the caller's budget, including retries. Never include
 // response bodies, redirect targets or request data in reported errors.
-func providerJSON[T any](ctx context.Context, client *http.Client, endpoint string, body []byte, limit int64, dst *T) error {
+func providerJSON[T any](ctx context.Context, client *http.Client, endpoint string, limit int64, dst *T) error {
 	for delay := time.Second; ; delay *= 2 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return errors.New("invalid provider request")
 		}
 		req.Header.Set("User-Agent", "copacetic")
-		if body != nil {
-			req.Method = http.MethodPost
-			req.Header.Set("Content-Type", "application/json")
-		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return providerIOError(ctx, err)

@@ -17,7 +17,7 @@ func TestLifecycleReportPreservesSourcesAndCountsInstallations(t *testing.T) {
 	prev := log.StandardLogger().Out
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(prev) })
-	r := NewResult("sample", "linux/amd64")
+	r := NewResult("sample\nimage", "linux/amd64\x1b[0m")
 	r.Inspection = "complete"
 	r.Components = []Component{
 		{ID: "c1", Type: OS, Name: "ubuntu", Version: "22.04"},
@@ -36,6 +36,9 @@ func TestLifecycleReportPreservesSourcesAndCountsInstallations(t *testing.T) {
 	}
 	run := new(Run)
 	run.Record(r)
+	require.Contains(t, output.String(), "Lifecycle for sample image (linux/amd64 [0m, input image)")
+	require.Equal(t, "sample\nimage", r.Image)
+	require.Equal(t, "linux/amd64\x1b[0m", r.Platform)
 	require.Contains(t, output.String(), "1 EOL, 1 deprecated")
 	require.Contains(t, output.String(), "informational: distribution-owned")
 	require.Contains(t, output.String(), "another, mirror")
