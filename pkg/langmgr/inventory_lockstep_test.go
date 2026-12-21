@@ -246,6 +246,32 @@ func TestIdentityModelMajorUpgrade(t *testing.T) {
 	}
 }
 
+func TestIdentityModelDestinationMajor(t *testing.T) {
+	const jwt = "System.IdentityModel.Tokens.Jwt"
+	const tokens = "Microsoft.IdentityModel.Tokens"
+	cmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	rows := unversioned.LangUpdatePackages{{Name: jwt, InstalledVersion: "7.7.1", FixedVersion: "8.0.2"}}
+	installed := map[string]string{jwt: "7.7.1", tokens: "8.0.3"}
+	_, err := ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, utils.PatchTypeMajor)
+	require.ErrorContains(t, err, "refusing to downgrade sibling")
+
+	installed[tokens] = "8.0.1"
+	plan, err := ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Equal(t, []string{tokens}, plan.AddedSiblings)
+	plan, err = ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, map[string]bool{tokens: true}, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Empty(t, plan.AddedSiblings)
+
+	// A sibling aligned at planning time may fall behind during restore.
+	installed[tokens] = "8.0.2"
+	plan, err = ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Empty(t, plan.AddedSiblings)
+	observed := map[string]string{"system.identitymodel.tokens.jwt": "8.0.3"}
+	require.ErrorContains(t, validateResolvedDotnetVersions(plan, installed, observed, utils.PatchTypeMajor), "unaligned siblings")
+}
+
 func TestLockstepHonorsSiblingPatchLevel(t *testing.T) {
 	updates := unversioned.LangUpdatePackages{{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.4.0", FixedVersion: "7.4.1"}}
 	inventory := map[string]string{"Microsoft.IdentityModel.Tokens": "7.1.0"}

@@ -91,7 +91,7 @@ func versionMajorLine(v string) string {
 //   - Only curated loose-metadata families (such as Microsoft.IdentityModel.*)
 //     trigger expansion—never blind prefix matching.
 //   - Updates starting or ending on the same major line must agree on a target.
-//   - Align siblings on the triggering package's installed major, respecting
+//   - Align siblings on both the installed and destination majors, respecting
 //     explicit exclusions and the patch-level limit on each sibling.
 //   - If a sibling is already at a higher version than the planned target,
 //     refuse with a clear error instead of downgrading it.
@@ -172,7 +172,13 @@ func ExpandLockstepFamilies(
 		sort.Strings(siblings)
 		for _, sibName := range siblings {
 			key := strings.ToLower(sibName)
-			source := byInstalled[installedMajors[key]]
+			major := installedMajors[key]
+			source := byInstalled[major]
+			if source == nil {
+				// Siblings already on the destination line must match the arriving
+				// packages too, unless their own line is explicitly moving away.
+				source = byTarget[major]
+			}
 			if source == nil || plannedByName[key] || skippedNames[key] {
 				continue
 			}
