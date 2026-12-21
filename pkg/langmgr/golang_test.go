@@ -2418,12 +2418,18 @@ func TestGoBinaryProofIsScopedToExecutable(t *testing.T) {
 // Serve build information before and after each per-path BuildKit solve.
 type binaryProofGateway struct {
 	gwclient.Client
+	imageFiles  map[string][]byte
 	outputs     []string
 	definitions []*pb.Definition
 }
 
 func (g *binaryProofGateway) Solve(_ context.Context, req gwclient.SolveRequest) (*gwclient.Result, error) { //nolint:gocritic // BuildKit interface passes the request by value.
 	g.definitions = append(g.definitions, req.Definition)
+	if req.Evaluate { // Stat the original image instead of reading detector output.
+		r := gwclient.NewResult()
+		r.SetRef(&fakeGatewayReference{files: g.imageFiles, reads: new(int)})
+		return r, nil
+	}
 	if len(g.outputs) == 0 {
 		return nil, fmt.Errorf("unexpected solve")
 	}
@@ -2491,8 +2497,40 @@ func TestGoBinaryInspectionResolvesLinksInTarget(t *testing.T) {
 	t.Fatal("reported symlink must be resolved in the image before mounting it in the tooling container")
 }
 
+func TestGoSyntheticFallbackRejectsMissingBinary(t *testing.T) {
+	// Even a successful build and readback must not create a stale report target.
+	const candidate = `=== BINARY: /bin/missing ===
+/target/bin/missing: go1.25.1
+ path github.com/example/app
+ dep example.org/module v1.2.1
+ build GOOS=linux
+ build GOARCH=amd64
+`
+	for _, ignore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignoreErrors=%t", ignore), func(t *testing.T) {
+			gateway := &binaryProofGateway{outputs: []string{"", candidate}}
+			gm := golangManager{config: &buildkit.Config{Client: gateway}, goVCSURL: "https://github.com/example/app@v1.0.0"}
+			in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+				{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/missing", InstalledVersion: "1.25.1"},
+				{Name: "example.org/module", Type: utils.GoBinary, PkgPath: "bin/missing", InstalledVersion: "v1.2.0", FixedVersion: "v1.2.1"},
+			}}
+			state := llb.Scratch()
+			result, failed, err := gm.InstallUpdates(t.Context(), &state, in, ignore)
+			if ignore {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "reported Go binary /bin/missing not found")
+			}
+			require.Same(t, &state, result)
+			require.Equal(t, []string{"example.org/module"}, failed)
+			require.Empty(t, gm.LastTargetOutcomes())
+			require.Equal(t, []string{candidate}, gateway.outputs, "must not solve a rebuild")
+		})
+	}
+}
+
 func TestGoDependencyOnlySyntheticFallback(t *testing.T) {
-	gateway := &binaryProofGateway{outputs: []string{"", `=== BINARY: /bin/app ===
+	gateway := &binaryProofGateway{imageFiles: map[string][]byte{"/bin/app": []byte("stripped")}, outputs: []string{"", `=== BINARY: /bin/app ===
 /target/bin/app: go1.25.1
  path github.com/example/app
  dep example.org/module v1.2.1

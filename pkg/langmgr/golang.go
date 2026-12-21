@@ -1158,8 +1158,17 @@ func (gm *golangManager) rebuildTarget(ctx context.Context, state *llb.State, bi
 	detector := provenance.NewDetector()
 	binaryInfo, err := detector.DetectGoBinary(ctx, gm.config.Client, state, gm.config.Platform, binaryPath)
 	if err != nil {
-		if gm.goVCSURL == "" {
+		if gm.goVCSURL == "" || gm.config.Client == nil || state == nil {
 			return nil, nil, err
+		}
+		// A source override can supply missing build metadata, not a missing
+		// executable. Check the input state before a copy could create the path.
+		exists, statErr := common.StateFileExists(ctx, gm.config.Client, state, gm.config.Platform, binaryPath)
+		if statErr != nil {
+			return nil, nil, fmt.Errorf("checking reported Go binary %s: %w", binaryPath, statErr)
+		}
+		if !exists {
+			return nil, nil, fmt.Errorf("reported Go binary %s not found in the image", binaryPath)
 		}
 		goVersion := gm.reportedGoVersions[binaryPath]
 		binaryInfo = buildSyntheticBinaryInfo([]string{binaryPath}, gm.goVCSURL, goVersion)[0]
