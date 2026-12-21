@@ -38,6 +38,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
 
@@ -628,17 +629,17 @@ func extractLabelsFromConfig(configData []byte) map[string]string {
 }
 
 func DiscoverPlatformsFromReport(reportDir, scanner string) ([]types.PatchPlatform, error) {
-	return DiscoverReportPlatforms(reportDir, scanner, false, false)
+	return DiscoverReportPlatforms(reportDir, scanner, false, nil)
 }
 
 // DiscoverPlatformsFromReportStrict rejects reports that ordinary named-image
 // discovery skips. OCI input must not silently preserve a requested target.
 func DiscoverPlatformsFromReportStrict(reportDir, scanner string) ([]types.PatchPlatform, error) {
-	return DiscoverReportPlatforms(reportDir, scanner, true, false)
+	return DiscoverReportPlatforms(reportDir, scanner, true, nil)
 }
 
-// DiscoverReportPlatforms allows OS-less reports only for library-only runs.
-func DiscoverReportPlatforms(reportDir, scanner string, strict, libraryOnly bool) ([]types.PatchPlatform, error) {
+// DiscoverReportPlatforms matches reports to the selected package types. A nil selection means OS only.
+func DiscoverReportPlatforms(reportDir, scanner string, strict bool, pkgTypes []string) ([]types.PatchPlatform, error) {
 	var platforms []types.PatchPlatform
 
 	reportNames, err := os.ReadDir(reportDir)
@@ -656,8 +657,7 @@ func DiscoverReportPlatforms(reportDir, scanner string, strict, libraryOnly bool
 			return nil, fmt.Errorf("error parsing report %w", err)
 		}
 
-		supported := ReportOSSupported(report.Metadata.OS.Type, strict, libraryOnly)
-		if !supported {
+		if !ReportOSSupported(report, strict, pkgTypes) {
 			if strict {
 				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", report.Metadata.OS.Type, filePath)
 			}
@@ -686,9 +686,13 @@ func DiscoverReportPlatforms(reportDir, scanner string, strict, libraryOnly bool
 }
 
 // ReportOSSupported applies the same OS eligibility rules to execution and previews.
-func ReportOSSupported(osType string, strict, libraryOnly bool) bool {
-	if libraryOnly && strings.TrimSpace(osType) == "" {
-		return true
+func ReportOSSupported(manifest *unversioned.UpdateManifest, strict bool, pkgTypes []string) bool {
+	osType := manifest.Metadata.OS.Type
+	if strings.TrimSpace(osType) == "" && slices.Contains(pkgTypes, utils.PkgTypeLibrary) {
+		// Discovery reads only OS rows. Ignore them for a library-only run;
+		// a mixed run needs a distro only if an OS fix would be installed.
+		osName := strings.TrimSpace(manifest.Metadata.Config.OS)
+		return (osName == "" || osName == linux) && (!slices.Contains(pkgTypes, utils.PkgTypeOS) || !manifest.HasInstallableOSUpdates())
 	}
 	if strict {
 		return IsSupportedOSType(osType)
@@ -1065,11 +1069,11 @@ func DiscoverPlatforms(manifestRef, reportDir, scanner string) ([]types.PatchPla
 
 // DiscoverPlatformsWithContext discovers source platforms with cancellation and associates scanner reports.
 func DiscoverPlatformsWithContext(ctx context.Context, manifestRef, reportDir, scanner string) ([]types.PatchPlatform, error) {
-	return DiscoverPlatformsForPatch(ctx, manifestRef, reportDir, scanner, false)
+	return DiscoverPlatformsForPatch(ctx, manifestRef, reportDir, scanner, nil)
 }
 
 // DiscoverPlatformsForPatch associates reports with named-image platforms.
-func DiscoverPlatformsForPatch(ctx context.Context, manifestRef, reportDir, scanner string, libraryOnly bool) ([]types.PatchPlatform, error) {
+func DiscoverPlatformsForPatch(ctx context.Context, manifestRef, reportDir, scanner string, pkgTypes []string) ([]types.PatchPlatform, error) {
 	var platforms []types.PatchPlatform
 
 	p, err := DiscoverPlatformsFromReferenceWithContext(ctx, manifestRef)
@@ -1082,7 +1086,7 @@ func DiscoverPlatformsForPatch(ctx context.Context, manifestRef, reportDir, scan
 	log.WithField("platforms", p).Debug("Discovered platforms from manifest")
 
 	if reportDir != "" {
-		p2, err := DiscoverReportPlatforms(reportDir, scanner, false, libraryOnly)
+		p2, err := DiscoverReportPlatforms(reportDir, scanner, false, pkgTypes)
 		if err != nil {
 			return nil, err
 		}

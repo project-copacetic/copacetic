@@ -245,6 +245,9 @@ func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
 		{"directory missing version", `{"type":"debian"}`, "1.0.1", "os", true, "metadata is incomplete"},
 		{"library only", `{}`, "1.0.1", "library", false, ""},
 		{"unfixed OS", `{}`, "", "os,library", false, ""},
+		{"directory with unfixed OS", `{}`, "", "os,library", true, ""},
+		{"directory excludes OS", `{}`, "1.0.1", "library", true, ""},
+		{"directory needs OS", `{}`, "1.0.1", "os,library", true, "no vulnerability reports found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -268,7 +271,14 @@ func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
 			}
 			require.NoError(t, err)
 			var plan patch.PatchPlan
-			require.NoError(t, json.Unmarshal([]byte(out), &plan))
+			if tc.directory {
+				var plans []patch.PatchPlan
+				require.NoError(t, json.Unmarshal([]byte(out), &plans))
+				require.Len(t, plans, 1)
+				plan = plans[0]
+			} else {
+				require.NoError(t, json.Unmarshal([]byte(out), &plan))
+			}
 			require.NotEmpty(t, plan.Entries)
 			require.Equal(t, "example", plan.Entries[0].Name)
 			require.Equal(t, "planned", plan.Entries[0].Status)

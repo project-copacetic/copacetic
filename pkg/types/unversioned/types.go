@@ -16,6 +16,17 @@ type UpdateManifest struct {
 	LibrarySummary    *PatchSummary      `json:"-"` // internal, not serialized
 }
 
+// HasInstallableOSUpdates reports whether any OS row has a fix to install.
+// Scanner plugins may retain unfixed rows for reporting.
+func (m *UpdateManifest) HasInstallableOSUpdates() bool {
+	for i := range m.OSUpdates {
+		if m.OSUpdates[i].FixedVersion != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // CombinedSummary merges OS and library summaries into a single PatchSummary.
 // Returns nil if neither summary is available.
 func (m *UpdateManifest) CombinedSummary() *PatchSummary {

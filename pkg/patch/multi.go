@@ -56,12 +56,11 @@ func patchMultiPlatformImage(
 		if err != nil {
 			return err
 		}
-		libraryOnly := !shouldIncludeOSUpdates(pkgTypes)
 		// Using report directory - discover platforms from the selected image
 		// source, then mark only platforms with reports for patching.
 		if opts.OCISource == nil {
 			var err error
-			platforms, err = buildkit.DiscoverPlatformsForPatch(ctx, image, reportDir, opts.Scanner, libraryOnly)
+			platforms, err = buildkit.DiscoverPlatformsForPatch(ctx, image, reportDir, opts.Scanner, pkgTypes)
 			if err != nil {
 				return err
 			}
@@ -71,7 +70,7 @@ func patchMultiPlatformImage(
 			if err != nil {
 				return err
 			}
-			reportPlatforms, err := buildkit.DiscoverReportPlatforms(reportDir, opts.Scanner, true, libraryOnly)
+			reportPlatforms, err := buildkit.DiscoverReportPlatforms(reportDir, opts.Scanner, true, pkgTypes)
 			if err != nil {
 				return err
 			}

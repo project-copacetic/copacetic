@@ -415,7 +415,6 @@ func dryRunReportDir(ctx context.Context, opts *types.Options, reportDir string)
 	if err != nil {
 		return fmt.Errorf("invalid package types: %w", err)
 	}
-	libraryOnly := !shouldIncludeOSUpdates(pkgTypesList)
 	var available []types.PatchPlatform
 	if opts.OCISource != nil {
 		available, err = discoverPlatformsForOptions(ctx, opts)
@@ -443,10 +442,9 @@ func dryRunReportDir(ctx context.Context, opts *types.Options, reportDir string)
 		if parsedUpdates == nil {
 			return fmt.Errorf("empty scan report %s", filePath)
 		}
-		osType := parsedUpdates.Metadata.OS.Type
-		if !buildkit.ReportOSSupported(osType, opts.OCISource != nil, libraryOnly) {
+		if !buildkit.ReportOSSupported(parsedUpdates, opts.OCISource != nil, pkgTypesList) {
 			if opts.OCISource != nil {
-				return fmt.Errorf("unsupported scan report OS %q in report %s", osType, filePath)
+				return fmt.Errorf("unsupported scan report OS %q in report %s", parsedUpdates.Metadata.OS.Type, filePath)
 			}
 			continue
 		}

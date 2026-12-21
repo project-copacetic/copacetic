@@ -518,7 +518,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 		}
 		// Dry runs stop before setupPackageManager. Match the core's bypass for
 		// library-only reports and OS rows without a fix.
-		if opts.DryRun && slices.ContainsFunc(updates.OSUpdates, func(u unversioned.UpdatePackage) bool { return u.FixedVersion != "" }) {
+		if opts.DryRun && updates.HasInstallableOSUpdates() {
 			if err := validateReportOS(updates.Metadata.OS); err != nil {
 				return nil, fmt.Errorf("report %s: %w", opts.Report, err)
 			}
