@@ -429,12 +429,40 @@ function main(planFile, decisionsFile, semverPath, noFallback) {
     return r;
   }
 
+  // Preserve the installed directory mode and require every package-owned
+  // native binding at the same relative path. Nested dependencies are separate.
+  function checkBindings(dir, stage) {
+    fs.readdirSync(dir, {withFileTypes:true}).forEach(function(entry) {
+      if (entry.name === 'node_modules') return;
+      var oldPath = p.join(dir, entry.name), next = p.join(stage, entry.name);
+      if (entry.isDirectory()) { checkBindings(oldPath, next); return; }
+      // Do not walk a link into a cycle or a different package's tree.
+      var native = /\.node$/.test(entry.name), target = entry;
+      if (entry.isSymbolicLink()) {
+        try { target = fs.statSync(oldPath); }
+        catch (err) {
+          if (!native && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return;
+          throw err;
+        }
+      }
+      if (target.isDirectory()) {
+        throw new Error('cannot verify native bindings through directory symlink: ' + oldPath);
+      }
+      if (native && target.isFile() &&
+          (!fs.existsSync(next) || !fs.lstatSync(next).isFile())) {
+        throw new Error('installed native addon would be removed: ' + oldPath);
+      }
+    });
+  }
+
   // Staged copies, by real path of the installed directory.
   var C = {}, order = [];
   fs.readFileSync(planFile, 'utf8').split('\n').forEach(function (l) {
     if (!l) { return; }
     var i = l.indexOf(' '), name = l.slice(0, i), dir = l.slice(i + 1);
     var rd = rp(p.resolve(dir)), stage = p.resolve(dir) + '.copa-new';
+    checkBindings(rd,stage);
+    fs.chmodSync(stage,fs.statSync(rd).mode & 0o777);
     C[rd] = {
       name: name, dir: dir, stage: stage,
       pkg: JSON.parse(fs.readFileSync(p.join(stage, 'package.json'), 'utf8')),
