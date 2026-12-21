@@ -798,7 +798,7 @@ func validateResolvedDotnetVersions(plan *LockstepPlanResult, installed, observe
 	}
 	// NuGet may resolve above the requested minimum. Recheck the actual
 	// versions, including siblings that needed no change at planning time.
-	check, err := ExpandLockstepFamilies(utils.DotNetPackages, resolved, installed, nil, VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}, patchLevel)
+	check, err := ExpandLockstepFamilies(utils.DotNetPackages, resolved, installed, plan.excludedNames, VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}, patchLevel)
 	if err != nil {
 		return fmt.Errorf("checking resolved .NET lockstep versions: %w", err)
 	}

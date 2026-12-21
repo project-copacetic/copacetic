@@ -272,6 +272,27 @@ func TestIdentityModelDestinationMajor(t *testing.T) {
 	require.ErrorContains(t, validateResolvedDotnetVersions(plan, installed, observed, utils.PatchTypeMajor), "unaligned siblings")
 }
 
+func TestDotnetReadbackPreservesManifestExclusions(t *testing.T) {
+	const jwt = "System.IdentityModel.Tokens.Jwt"
+	const protocols = "Microsoft.IdentityModel.Protocols"
+	cmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	excluded := collectExcludedDotnetNamesByDepsPath(unversioned.LangUpdatePackages{
+		{Type: utils.DotNetPackages, Name: protocols, PkgPath: "app/One.deps.json"},
+	})
+	installed := map[string]string{jwt: "8.0.1", protocols: "8.0.3"}
+	row := unversioned.UpdatePackage{Type: utils.DotNetPackages, Name: jwt, InstalledVersion: "8.0.1", FixedVersion: "8.0.2", PkgPath: "/app/One.deps.json"}
+	plan, err := ExpandLockstepFamilies(utils.DotNetPackages, unversioned.LangUpdatePackages{row}, installed, excluded[row.PkgPath], cmp, utils.PatchTypePatch)
+	require.NoError(t, err)
+	require.Empty(t, plan.AddedSiblings)
+	observed := map[string]string{"system.identitymodel.tokens.jwt": "8.0.2"}
+	require.NoError(t, validateResolvedDotnetVersions(plan, installed, observed, utils.PatchTypePatch))
+
+	// The exclusion applies only to One. Two must still reject the downgrade.
+	row.PkgPath = "/app/Two.deps.json"
+	_, err = ExpandLockstepFamilies(utils.DotNetPackages, unversioned.LangUpdatePackages{row}, installed, excluded[row.PkgPath], cmp, utils.PatchTypePatch)
+	require.ErrorContains(t, err, "refusing to downgrade sibling")
+}
+
 func TestLockstepHonorsSiblingPatchLevel(t *testing.T) {
 	updates := unversioned.LangUpdatePackages{{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.4.0", FixedVersion: "7.4.1"}}
 	inventory := map[string]string{"Microsoft.IdentityModel.Tokens": "7.1.0"}

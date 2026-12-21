@@ -72,6 +72,8 @@ type LockstepPlanResult struct {
 	ExpandedUpdates unversioned.LangUpdatePackages
 	// AddedSiblings lists the extra package names added for lockstep alignment.
 	AddedSiblings []string
+	// Reuse this manifest's exclusions when validating the actual restore.
+	excludedNames map[string]bool
 }
 
 // versionMajorLine returns the normalized NuGet major, including for prereleases.
@@ -212,5 +214,6 @@ func ExpandLockstepFamilies(
 	return &LockstepPlanResult{
 		ExpandedUpdates: expanded,
 		AddedSiblings:   addedSiblings,
+		excludedNames:   skippedNames,
 	}, nil
 }
