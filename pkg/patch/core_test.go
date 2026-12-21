@@ -1170,3 +1170,86 @@ func TestImageConfigWithAnnotationsRecordsOriginalChainID(t *testing.T) {
 	assert.Equal(t, identity.ChainID([]digest.Digest{digest.FromString("os"), digest.FromString("old patch")}).String(), image.Config.Labels[types.LabelPatchOriginalChainID])
 	assert.Equal(t, "yes", image.Config.Labels["keep"])
 }
+
+// Use a real APK manager and the existing two-layer image fixture. Only the
+// gateway's filesystem responses are simulated, not selection or installation.
+type reportPatchGateway struct {
+	recordedBaseNativePatchedGateway
+	ref *mocks.MockReference
+}
+
+func (c *reportPatchGateway) Solve(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
+	result := gwclient.NewResult()
+	result.SetRef(c.ref)
+	return result, nil
+}
+
+func TestExecutePatchCoreFiltersOSRowsOnRepatch(t *testing.T) {
+	fixed := unversioned.UpdatePackage{Name: "musl", FixedVersion: "1.2.5-r10"}
+	unfixed := unversioned.UpdatePackage{Name: "unfixed"}
+	for _, tc := range []struct {
+		name        string
+		mixed, lang bool
+	}{
+		{"mixed", true, false},
+		{"mixed with library", true, true},
+		{"no installable OS updates", false, false},
+		{"no installable OS updates with library", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform := &types.PatchPlatform{Platform: v1.Platform{OS: "linux", Architecture: "amd64"}}
+			ref := new(mocks.MockReference)
+			ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: pkgmgr.NativeChiselManifestPath}).Return((*fsutiltypes.Stat)(nil), fs.ErrNotExist).Once()
+			manifest := &unversioned.UpdateManifest{OSUpdates: unversioned.UpdatePackages{unfixed}}
+			if tc.mixed {
+				manifest.Metadata.OS = unversioned.OS{Type: utils.OSTypeAlpine, Version: "3.22"}
+				manifest.OSUpdates = append(manifest.OSUpdates, fixed)
+				ref.On("ReadFile", mock.Anything, gwclient.ReadRequest{Filename: "results.manifest"}).Return([]byte("musl-1.2.5-r10\n"), nil).Once()
+				// Only a changed filesystem needs the re-patch squash check.
+				ref.On("ReadDir", mock.Anything, gwclient.ReadDirRequest{Path: "/"}).Return([]*fsutiltypes.Stat{}, nil).Once()
+			}
+			if tc.lang {
+				// Without a compiler opt-in the Go manager reports stdlib as skipped.
+				manifest.LangUpdates = unversioned.LangUpdatePackages{{Type: utils.GoBinary, Name: "stdlib", PkgPath: "bin/app", InstalledVersion: "1.24.0", FixedVersion: "1.24.1"}}
+			}
+			ctx := &Context{Context: t.Context(), Client: &reportPatchGateway{ref: ref}}
+			result, err := ExecutePatchCore(ctx, &Options{ImageName: testNativeSuppliedImage, TargetPlatform: platform, Updates: manifest, ReturnState: true})
+			require.NoError(t, err)
+			ref.AssertExpectations(t)
+			require.Equal(t, unfixed, manifest.OSUpdates[0], "caller report must be preserved")
+			require.Empty(t, result.OSErroredPackages)
+			if tc.lang {
+				require.Contains(t, result.ErroredPackages, "stdlib")
+				require.Equal(t, []string{"stdlib"}, result.LangErroredPackages)
+			} else {
+				require.Empty(t, result.LangErroredPackages)
+			}
+			def, err := result.PatchedState.Marshal(t.Context(), llb.Platform(platform.Platform))
+			require.NoError(t, err)
+			req := &gwclient.SolveRequest{Definition: def.ToPB()}
+			require.True(t, solveRequestInspectsImageForPlatform(req, testNativeSuppliedDigestRef, &platform.Platform), "must retain the supplied image, not just its base")
+			var commands []string
+			for _, raw := range def.Def {
+				var op pb.Op
+				require.NoError(t, op.Unmarshal(raw))
+				if exec := op.GetExec(); exec != nil {
+					commands = append(commands, strings.Join(exec.Meta.Args, " "))
+				}
+			}
+			if tc.mixed {
+				assert.Equal(t, "apk", result.PackageType)
+				assert.Contains(t, commands, "apk add --no-cache musl")
+				assert.Contains(t, commands, "apk upgrade --no-cache musl")
+				assert.NotContains(t, strings.Join(commands, " "), unfixed.Name)
+				assert.Equal(t, []unversioned.UpdatePackage{fixed}, result.ValidatedUpdates)
+			} else {
+				assert.Equal(t, utils.PkgTypeLibrary, result.PackageType)
+				assert.Empty(t, commands)
+				assert.Empty(t, result.ValidatedUpdates)
+			}
+			validated := new(unversioned.UpdateManifest)
+			populateValidatedManifest(validated, manifest, result.ErroredPackages, result.LangTargetOutcomes, result.LangOutcomePackageTypes)
+			assert.Equal(t, unversioned.UpdatePackages(result.ValidatedUpdates), validated.OSUpdates)
+		})
+	}
+}

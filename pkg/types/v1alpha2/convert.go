@@ -25,6 +25,7 @@ func ConvertV1alpha2UpdateManifestToUnversionedUpdateManifest(data []byte) (*unv
 				Version: v1alpha2Manifest.Metadata.OS.Version,
 			},
 			Config: unversioned.Config{
+				OS:      v1alpha2Manifest.Metadata.Config.OS,
 				Arch:    v1alpha2Manifest.Metadata.Config.Arch,
 				Variant: v1alpha2Manifest.Metadata.Config.Variant,
 			},
@@ -42,16 +43,8 @@ func convertToUnversionedUpdatePackages(v1alpha2Updates UpdatePackages) unversio
 	}
 
 	result := make(unversioned.UpdatePackages, len(v1alpha2Updates))
-	for i, pkg := range v1alpha2Updates {
-		result[i] = unversioned.UpdatePackage{
-			Name:             pkg.Name,
-			InstalledVersion: pkg.InstalledVersion,
-			FixedVersion:     pkg.FixedVersion,
-			VulnerabilityID:  pkg.VulnerabilityID,
-			Type:             pkg.Type,
-			Class:            pkg.Class,
-			PkgPath:          pkg.PkgPath,
-		}
+	for i := range v1alpha2Updates {
+		result[i] = convertUpdatePackage(&v1alpha2Updates[i])
 	}
 	return result
 }
@@ -62,16 +55,27 @@ func convertLangToUnversionedUpdatePackages(v1alpha2LangUpdates LangUpdatePackag
 	}
 
 	result := make([]unversioned.UpdatePackage, len(v1alpha2LangUpdates))
-	for i, pkg := range v1alpha2LangUpdates {
-		result[i] = unversioned.UpdatePackage{
-			Name:             pkg.Name,
-			InstalledVersion: pkg.InstalledVersion,
-			FixedVersion:     pkg.FixedVersion,
-			VulnerabilityID:  pkg.VulnerabilityID,
-			Type:             pkg.Type,
-			Class:            pkg.Class,
-			PkgPath:          pkg.PkgPath,
-		}
+	for i := range v1alpha2LangUpdates {
+		result[i] = convertUpdatePackage(&v1alpha2LangUpdates[i])
 	}
 	return result
+}
+
+func convertUpdatePackage(pkg *UpdatePackage) unversioned.UpdatePackage {
+	var cweIDs []string
+	if len(pkg.CweIDs) > 0 {
+		cweIDs = append([]string(nil), pkg.CweIDs...)
+	}
+	return unversioned.UpdatePackage{
+		Name:             pkg.Name,
+		InstalledVersion: pkg.InstalledVersion,
+		FixedVersion:     pkg.FixedVersion,
+		VulnerabilityID:  pkg.VulnerabilityID,
+		Type:             pkg.Type,
+		Class:            pkg.Class,
+		PkgPath:          pkg.PkgPath,
+		AdvisoryTitle:    pkg.Title,
+		AdvisoryURL:      pkg.PrimaryURL,
+		CweIDs:           cweIDs,
+	}
 }

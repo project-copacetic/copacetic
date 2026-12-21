@@ -1,5 +1,7 @@
 package unversioned
 
+import "strings"
+
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
 	Total   int `json:"total"`   // vulns considered (after pkg-type filtering)
@@ -14,6 +16,17 @@ type UpdateManifest struct {
 	LangUpdates       LangUpdatePackages `json:"langupdates"`
 	OSSummary         *PatchSummary      `json:"-"` // internal, not serialized
 	LibrarySummary    *PatchSummary      `json:"-"` // internal, not serialized
+}
+
+// HasInstallableOSUpdates reports whether any OS row has a fix to install.
+// Scanner plugins may retain unfixed rows for reporting.
+func (m *UpdateManifest) HasInstallableOSUpdates() bool {
+	for i := range m.OSUpdates {
+		if m.OSUpdates[i].FixedVersion != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // CombinedSummary merges OS and library summaries into a single PatchSummary.
@@ -83,6 +96,15 @@ type Metadata struct {
 	YarnVersion string `json:"yarnVersion,omitempty"` // Detected Yarn version from image
 }
 
+// ImageOS returns the reported platform OS, not the Linux distribution.
+// A Windows family rules out Linux even if config.os is absent or contradictory.
+func (m *Metadata) ImageOS() string {
+	if strings.EqualFold(strings.TrimSpace(m.OS.Type), "windows") {
+		return "windows"
+	}
+	return strings.TrimSpace(m.Config.OS)
+}
+
 type OS struct {
 	Type    string `json:"type"`
 	Version string `json:"version"`
@@ -108,6 +130,12 @@ type UpdatePackage struct {
 	// specific advisory before target-version selection, so reporting and VEX attribution
 	// can prove whether an observed installed version actually satisfies this advisory.
 	AdvisoryFixedVersions string `json:"-"`
+	// CweIDs, AdvisoryTitle, and AdvisoryURL retain scanner advisory metadata
+	// (when provided) so dry-run plans and logs can surface behavioral change
+	// context for arbitrary packages without hardcoded package lists.
+	CweIDs        []string `json:"-"`
+	AdvisoryTitle string   `json:"-"`
+	AdvisoryURL   string   `json:"-"`
 }
 
 // TargetOutcomeStatus describes the observed outcome for a single language package target.

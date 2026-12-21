@@ -451,6 +451,9 @@ func validateFrontendReportPlatform(updates *unversioned.UpdateManifest, targetP
 	if updates == nil {
 		return nil
 	}
+	if osName := updates.Metadata.ImageOS(); osName != "" && osName != osLinux {
+		return fmt.Errorf("unsupported scan report OS %q; generate the report for the selected platform", osName)
+	}
 	reportArchitecture := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArchitecture == "" {
 		return nil
