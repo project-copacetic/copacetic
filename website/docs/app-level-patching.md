@@ -593,7 +593,7 @@ Copa generates correct metadata by using `dotnet publish` in an SDK container an
 
 **Validation**: Copa verifies that patched DLLs are successfully copied to the app directory. The updated `deps.json` is verified to contain the new package versions. However, runtime compatibility is not tested.
 
-**Package alignment**: Within each application manifest, Copa checks `System.IdentityModel.Tokens.Jwt` and `Microsoft.IdentityModel.*` siblings on both the installed and target major versions. For example, with `--library-patch-level major`, upgrading JWT from 7.7.1 to 8.0.2 also moves its 7.x siblings to 8.0.2. A sibling at 8.0.1 moves to 8.0.2 too, but one at 8.0.3 blocks the update to prevent a downgrade. Alignment never adds excluded packages or the independently versioned `Microsoft.IdentityModel.Clients.ActiveDirectory`.
+**Package alignment**: Within each application manifest, Copa checks `System.IdentityModel.Tokens.Jwt` and `Microsoft.IdentityModel.*` siblings on both the installed and target major versions. For example, with `--library-patch-level major`, upgrading JWT from 7.7.1 to 8.0.2 also moves its 7.x siblings to 8.0.2. A sibling at 8.0.1 moves to 8.0.2 too, but one at 8.0.3 blocks the update to prevent a downgrade. Copa respects each application’s exclusions during planning and after restore. It never adds the independently versioned `Microsoft.IdentityModel.Clients.ActiveDirectory` for alignment.
 
 Copa rejects the batch if alignment requires a downgrade, conflicting target versions, or a change beyond the allowed patch level. For example, `patch` cannot align a 7.1.0 sibling with a 7.4.1 target.
 
@@ -651,7 +651,7 @@ copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan
 - Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
 - Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
 - The preview uses the report, not the contents of a remote image. Vendored Python packages, Node application manifests and Go updates at or below the installed version appear as skipped without behavior warnings. Runtime validation can reject planned targets, and .NET alignment can add installed siblings.
-- When an OS package has a fix to install, the report must identify a supported OS family and supply its version. For both a single file and a report directory, `--pkg-types os,library` accepts a Linux library report without an OS family if no OS package has a fix to install.
+- When an OS package has a fix to install, the report must identify a supported OS family and supply its version. When only libraries need patching, a report that identifies the image OS as `linux` can name a distribution without a supported OS package manager, such as Wolfi. This works for single files and report directories, including `--pkg-types os,library` when no OS package has a fix to install. Scratch reports may omit the OS family.
 - For a report directory, supply the architecture in each report and only one report per platform.
 
 **Example JSON output:**

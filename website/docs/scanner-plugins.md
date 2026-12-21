@@ -138,6 +138,8 @@ type UpdatePackage struct {
 }
 
 type Config struct {
+    // Optional image OS (e.g. linux), distinct from the distribution in metadata.os.type
+    OS      string `json:"os,omitempty"`
     // OS Architecture (e.g. amd64, arm64)
     Arch    string `json:"arch"`
     // Architecture variant (e.g. v8)
