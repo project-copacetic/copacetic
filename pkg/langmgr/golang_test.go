@@ -1145,6 +1145,19 @@ func TestBuildBinaryUpdateMap(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestGoBinaryRequirementsForEquivalentPaths(t *testing.T) {
+	const name = "example.org/lib"
+	higher := unversioned.UpdatePackage{Type: utils.GoBinary, Name: name, PkgPath: "/bin/app", FixedVersion: "1.2.10"}
+	lower := unversioned.UpdatePackage{Type: utils.GoBinary, Name: name, PkgPath: "bin/app", FixedVersion: "v1.2.9"}
+	for _, rows := range []unversioned.LangUpdatePackages{{higher, lower}, {lower, higher}} {
+		groups, paths := binaryTargets(rows)
+		require.Equal(t, []string{"/bin/app"}, paths)
+		group := groups["/bin/app"]
+		require.Equal(t, rows, group, "preserve both reported paths for verification")
+		require.Equal(t, map[string]string{name: "v1.2.10"}, buildBinaryUpdateMap(group))
+	}
+}
+
 // TestVerifyGoModUpdates asserts that the post-update go.mod check catches
 // updates that did not land. `go mod tidy -e` drops requirements for modules
 // no longer imported by reachable code, so a `go get` bump can be silently

@@ -1085,7 +1085,11 @@ func buildBinaryUpdateMap(updates unversioned.LangUpdatePackages) map[string]str
 		if !strings.HasPrefix(version, "v") {
 			version = "v" + version
 		}
-		updateMap[update.Name] = appendIncompatibleIfNeeded(update.Name, version)
+		// Absolute and relative report paths can share one rebuild. Keep the
+		// highest pin without collapsing their separate advisory checks.
+		if current := updateMap[update.Name]; current == "" || isLessThanGoVersion(current, version) {
+			updateMap[update.Name] = appendIncompatibleIfNeeded(update.Name, version)
+		}
 	}
 	return updateMap
 }
