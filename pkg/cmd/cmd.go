@@ -241,7 +241,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 	flags.StringVar(&ua.compression, "compression", patch.DefaultLocalExportCompression,
 		"Layer compression for patched-platform local export (BuildKit values such as 'uncompressed', 'gzip', 'estargz', or 'zstd')")
 	flags.BoolVar(&ua.forceCompression, "force-compression", false, "Re-encode BuildKit-exported patched-platform layers to the selected compression on local export")
-	flags.BoolVar(&ua.dryRun, "dry-run", false, "Print the machine-readable JSON patch plan and exit without modifying or exporting the image")
+	flags.BoolVar(&ua.dryRun, "dry-run", false, "Preview the patch plan without modifying or exporting the image (summary in a terminal, JSON when piped or redirected)")
 
 	// Experimental flags - only available when COPA_EXPERIMENTAL=1
 	if os.Getenv("COPA_EXPERIMENTAL") == "1" {
