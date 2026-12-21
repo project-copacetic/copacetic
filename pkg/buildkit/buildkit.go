@@ -688,8 +688,8 @@ func DiscoverReportPlatforms(reportDir, scanner string, strict bool, pkgTypes []
 // ReportOSSupported applies the same OS eligibility rules to execution and previews.
 func ReportOSSupported(manifest *unversioned.UpdateManifest, strict bool, pkgTypes []string) bool {
 	osType := strings.TrimSpace(manifest.Metadata.OS.Type)
-	osName := strings.TrimSpace(manifest.Metadata.Config.OS)
-	if (osName != "" && osName != linux) || strings.EqualFold(osType, "windows") {
+	osName := manifest.Metadata.ImageOS()
+	if osName != "" && osName != linux {
 		return false
 	}
 	// Library updates do not require a supported distro. For an unknown

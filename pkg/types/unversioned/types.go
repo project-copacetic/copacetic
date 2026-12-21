@@ -1,5 +1,7 @@
 package unversioned
 
+import "strings"
+
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
 	Total   int `json:"total"`   // vulns considered (after pkg-type filtering)
@@ -92,6 +94,15 @@ type Metadata struct {
 	Config      Config `json:"config"`
 	NodeVersion string `json:"nodeVersion,omitempty"` // Detected Node.js version from image
 	YarnVersion string `json:"yarnVersion,omitempty"` // Detected Yarn version from image
+}
+
+// ImageOS returns the reported platform OS, not the Linux distribution.
+// A Windows family rules out Linux even if config.os is absent or contradictory.
+func (m *Metadata) ImageOS() string {
+	if strings.EqualFold(strings.TrimSpace(m.OS.Type), "windows") {
+		return "windows"
+	}
+	return strings.TrimSpace(m.Config.OS)
 }
 
 type OS struct {

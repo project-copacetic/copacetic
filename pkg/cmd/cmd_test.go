@@ -232,6 +232,21 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	return buf.String(), runErr
 }
 
+func TestDryRunRejectsWindowsLibraryReportWithoutConfigOS(t *testing.T) {
+	t.Setenv("COPA_EXPERIMENTAL", "1")
+	const report = `{"apiVersion":"v1alpha2","metadata":{"os":{"type":"windows"},"config":{"arch":"amd64"}},
+		"langupdates":[{"name":"example","type":"python-pkg","installedVersion":"1.0.0","fixedVersion":"1.0.1"}]}`
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	cmd := NewPatchCmd()
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"-i", "example.io/app:1.0", "-r", path, "--scanner=native", "--dry-run", "--pkg-types=library"})
+	out, err := captureStdout(t, cmd.Execute)
+	require.ErrorContains(t, err, `unsupported scan report OS "windows"`)
+	require.Empty(t, out)
+}
+
 func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
 	t.Setenv("COPA_EXPERIMENTAL", "1")
 	for _, tc := range []struct {
@@ -239,7 +254,8 @@ func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
 		directory                     bool
 		wantErr                       string
 	}{
-		{"unsupported family", `{"type":"windows","version":"11"}`, "1.0.1", "os", false, "unsupported osType"},
+		{"unsupported family", `{"type":"wolfi","version":"1"}`, "1.0.1", "os", false, "unsupported osType"},
+		{"Windows family with Linux config", `{"type":"windows","version":"11"}`, "1.0.1", "os", false, `unsupported scan report OS "windows"`},
 		{"missing OS", `{}`, "1.0.1", "os,library", false, "metadata is incomplete"},
 		{"missing version", `{"type":"debian"}`, "1.0.1", "os", false, "metadata is incomplete"},
 		{"directory missing version", `{"type":"debian"}`, "1.0.1", "os", true, "metadata is incomplete"},
