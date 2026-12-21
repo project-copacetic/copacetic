@@ -356,7 +356,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 		if discoverErr != nil {
 			return fmt.Errorf("discover platforms in OCI layout input: %w", discoverErr)
 		}
-		patchPlatform, err = resolveOCIReportPlatform(discoveredPlatforms, targetPlatforms, parsedUpdates)
+		patchPlatform, err = resolveOCIReportPlatform(discoveredPlatforms, targetPlatforms, parsedUpdates, pkgTypesList)
 		if err != nil {
 			return err
 		}
@@ -450,7 +450,7 @@ func dryRunReportDir(ctx context.Context, opts *types.Options, reportDir string)
 		}
 		var patchPlatform types.PatchPlatform
 		if opts.OCISource != nil {
-			patchPlatform, err = resolveOCIReportPlatform(available, nil, parsedUpdates)
+			patchPlatform, err = resolveOCIReportPlatform(available, nil, parsedUpdates, pkgTypesList)
 		} else {
 			if parsedUpdates.Metadata.Config.Arch == "" {
 				return fmt.Errorf("report %s has no platform metadata", filePath)
@@ -659,13 +659,13 @@ func containsIgnoreCase(s, substr string) bool {
 	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
 }
 
-func resolveOCIReportPlatform(discovered []types.PatchPlatform, targets []string, updates *unversioned.UpdateManifest) (types.PatchPlatform, error) {
+func resolveOCIReportPlatform(discovered []types.PatchPlatform, targets []string, updates *unversioned.UpdateManifest, pkgTypes []string) (types.PatchPlatform, error) {
 	// Platform resolution uses only the report's architecture, so a report for
 	// another OS family, such as Windows, would otherwise select the Linux
 	// sibling. Apply the strict report-directory rule; OS-less reports, such as
 	// language-only ones, remain valid.
 	if updates != nil {
-		if osType := strings.TrimSpace(updates.Metadata.OS.Type); osType != "" && !buildkit.IsSupportedOSType(osType) {
+		if osType := strings.TrimSpace(updates.Metadata.OS.Type); osType != "" && !buildkit.ReportOSSupported(updates, true, pkgTypes) {
 			return types.PatchPlatform{}, fmt.Errorf("unsupported scan report OS %q", osType)
 		}
 	}

@@ -25,6 +25,7 @@ func TestConvertV1alpha2UpdateManifestToUnversionedUpdateManifest(t *testing.T) 
 						"version": "4.19"
 					},
 					"config": {
+						"os": "linux",
 						"arch": "amd64",
 						"variant": "v1"
 					}
@@ -57,6 +58,7 @@ func TestConvertV1alpha2UpdateManifestToUnversionedUpdateManifest(t *testing.T) 
 						Version: "4.19",
 					},
 					Config: unversioned.Config{
+						OS:      "linux",
 						Arch:    "amd64",
 						Variant: "v1",
 					},

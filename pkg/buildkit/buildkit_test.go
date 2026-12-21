@@ -2581,3 +2581,37 @@ func TestMixedReportDiscoveryWithoutOSFamily(t *testing.T) {
 		require.Len(t, found, 1)
 	}
 }
+
+func TestLinuxLibraryReportDiscovery(t *testing.T) {
+	const input = `{"SchemaVersion":2,"Metadata":{"OS":{"Family":%q},"ImageConfig":{"os":%q,"architecture":"amd64"}},
+		"Results":[{"Class":"os-pkgs","Vulnerabilities":[{"PkgName":"demo","FixedVersion":%q}]},
+		{"Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[{"PkgName":"example","InstalledVersion":"1.0.0","FixedVersion":"1.0.1"}]}]}`
+	mixed := []string{utils.PkgTypeOS, utils.PkgTypeLibrary}
+	for _, tc := range []struct {
+		name, family, osName, fix string
+		selection                 []string
+		want                      bool
+	}{
+		{"library ignores OS rows", "wolfi", "linux", "1.0.1", []string{utils.PkgTypeLibrary}, true},
+		{"no OS fix", "wolfi", "linux", "", mixed, true},
+		{"needs OS manager", "wolfi", "linux", "1.0.1", mixed, false},
+		{"no Linux evidence", "wolfi", "", "", mixed, false},
+		{"non-Linux config", "debian", "windows", "", mixed, false},
+		{"conflicting Windows family", "windows", "linux", "", mixed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data := fmt.Sprintf(input, tc.family, tc.osName, tc.fix)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "scan.json"), []byte(data), 0o600))
+			for _, strict := range []bool{false, true} {
+				found, err := DiscoverReportPlatforms(dir, "trivy", strict, tc.selection)
+				if strict && !tc.want {
+					require.ErrorContains(t, err, "unsupported scan report OS")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, tc.want, len(found) == 1)
+			}
+		})
+	}
+}

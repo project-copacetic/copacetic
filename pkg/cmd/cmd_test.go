@@ -247,12 +247,13 @@ func TestDryRunRequiresMetadataOnlyForInstallableOSRows(t *testing.T) {
 		{"unfixed OS", `{}`, "", "os,library", false, ""},
 		{"directory with unfixed OS", `{}`, "", "os,library", true, ""},
 		{"directory excludes OS", `{}`, "1.0.1", "library", true, ""},
+		{"Linux plugin library report", `{"type":"wolfi"}`, "1.0.1", "library", true, ""},
 		{"directory needs OS", `{}`, "1.0.1", "os,library", true, "no vulnerability reports found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "scan.json")
-			input := `{"apiVersion":"v1alpha2","metadata":{"os":` + tc.osInfo + `,"config":{"arch":"amd64"}},
+			input := `{"apiVersion":"v1alpha2","metadata":{"os":` + tc.osInfo + `,"config":{"arch":"amd64","os":"linux"}},
         "osupdates":[{"name":"demo","fixedVersion":"` + tc.fixed + `"}],
         "langupdates":[{"name":"example","type":"python-pkg","installedVersion":"1.0.0","fixedVersion":"1.0.1"}]}`
 			require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
@@ -472,6 +473,18 @@ func TestNewPatchCmdDryRun_EndToEndCLI(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(dirOut), &dirPlans))
 		require.Len(t, dirPlans, 1)
 		assert.Equal(t, singlePlan, dirPlans[0])
+
+		// Explicit Linux metadata is sufficient for libraries even when the
+		// distribution has no OS package manager in Copa.
+		wolfi := bytes.Replace([]byte(scratchGoReport), []byte(`"ImageConfig":`), []byte(`"OS":{"Family":"wolfi"},"ImageConfig":`), 1)
+		require.NoError(t, os.WriteFile(filepath.Join(scratchDir, "arm64.json"), wolfi, 0o600))
+		out, err := captureStdout(t, func() error {
+			cmd := NewPatchCmd()
+			cmd.SetArgs([]string{"-i", "example.io/scratch-go:1.0", "-r", scratchDir, "--pkg-types", "library", "--library-patch-level", "minor", "--dry-run"})
+			return cmd.Execute()
+		})
+		require.NoError(t, err)
+		require.JSONEq(t, dirOut, out)
 		require.NoError(t, os.WriteFile(filepath.Join(scratchDir, "duplicate.json"), []byte(scratchGoReport), 0o600))
 		cmd := NewPatchCmd()
 		cmd.SetArgs([]string{"-i", "example.io/scratch-go:1.0", "-r", scratchDir, "--pkg-types", "library", "--dry-run"})

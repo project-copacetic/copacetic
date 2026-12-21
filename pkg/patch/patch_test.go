@@ -508,7 +508,7 @@ func TestResolveOCIReportPlatform(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			updates := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{Arch: test.arch}}}
-			got, err := resolveOCIReportPlatform([]types.PatchPlatform{actual}, test.targets, updates)
+			got, err := resolveOCIReportPlatform([]types.PatchPlatform{actual}, test.targets, updates, nil)
 			if test.wantError {
 				require.ErrorContains(t, err, "matches 0 platforms")
 				return
@@ -519,7 +519,7 @@ func TestResolveOCIReportPlatform(t *testing.T) {
 	}
 	other := actual
 	other.OSFeatures = []string{"other"}
-	_, err := resolveOCIReportPlatform([]types.PatchPlatform{actual, other}, nil, nil)
+	_, err := resolveOCIReportPlatform([]types.PatchPlatform{actual, other}, nil, nil, nil)
 	require.ErrorContains(t, err, "no platform metadata")
 	_, err = filterOCIPlatforms([]types.PatchPlatform{actual, other}, []string{"linux/arm64"})
 	require.ErrorContains(t, err, "matches 2 platforms")
@@ -554,7 +554,7 @@ func TestOCIReportRejectsUnsupportedReportOS(t *testing.T) {
 				OS:     unversioned.OS{Type: test.osType},
 				Config: unversioned.Config{Arch: test.arch},
 			}}
-			got, err := resolveOCIReportPlatform(discovered, test.targets, updates)
+			got, err := resolveOCIReportPlatform(discovered, test.targets, updates, nil)
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 				return
@@ -563,6 +563,20 @@ func TestOCIReportRejectsUnsupportedReportOS(t *testing.T) {
 			assert.Equal(t, linux, got)
 		})
 	}
+}
+
+func TestOCIReportWithLinuxLibraryUpdates(t *testing.T) {
+	available := []types.PatchPlatform{{Platform: ispec.Platform{OS: "linux", Architecture: "amd64"}}}
+	updates := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+		OS: unversioned.OS{Type: "wolfi"}, Config: unversioned.Config{OS: "linux", Arch: "amd64"},
+	}}
+	selection := []string{"os", "library"}
+	got, err := resolveOCIReportPlatform(available, nil, updates, selection)
+	require.NoError(t, err)
+	require.Equal(t, available[0], got)
+	updates.OSUpdates = unversioned.UpdatePackages{{Name: "demo", FixedVersion: "1.0.1"}}
+	_, err = resolveOCIReportPlatform(available, nil, updates, selection)
+	require.ErrorContains(t, err, `unsupported scan report OS "wolfi"`)
 }
 
 func TestOCIOutputNaming(t *testing.T) {
@@ -618,7 +632,7 @@ func TestOCIReportDeduplicatesResolvedSelectors(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			updates := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{Config: unversioned.Config{Arch: test.reportArch}}}
-			got, err := resolveOCIReportPlatform([]types.PatchPlatform{arm, amd}, test.targets, updates)
+			got, err := resolveOCIReportPlatform([]types.PatchPlatform{arm, amd}, test.targets, updates, nil)
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 				return
@@ -629,6 +643,6 @@ func TestOCIReportDeduplicatesResolvedSelectors(t *testing.T) {
 	}
 	other := arm
 	other.OSVersion = "2"
-	_, err := resolveOCIReportPlatform([]types.PatchPlatform{arm, other}, []string{"linux/arm64", "linux/aarch64"}, nil)
+	_, err := resolveOCIReportPlatform([]types.PatchPlatform{arm, other}, []string{"linux/arm64", "linux/aarch64"}, nil, nil)
 	require.ErrorContains(t, err, "matches 2 platforms")
 }

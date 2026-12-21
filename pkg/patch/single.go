@@ -800,6 +800,9 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 		return nil
 	}
 
+	if osName := strings.TrimSpace(updates.Metadata.Config.OS); osName != "" && osName != LINUX {
+		return fmt.Errorf("unsupported scan report OS %q; generate the report for the selected platform", osName)
+	}
 	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArch == "" {
 		return nil

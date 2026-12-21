@@ -24,6 +24,7 @@ type OS struct {
 }
 
 type Config struct {
+	OS      string `json:"os,omitempty"`
 	Arch    string `json:"arch"`
 	Variant string `json:"variant,omitempty"`
 }

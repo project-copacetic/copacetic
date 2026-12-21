@@ -522,6 +522,14 @@ func TestValidateReportPlatform(t *testing.T) {
 			target: v1.Platform{OS: LINUX, Architecture: "amd64"},
 		},
 		{
+			name: "non-Linux image without architecture",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "windows"},
+			}},
+			target:        v1.Platform{OS: LINUX, Architecture: "amd64"},
+			expectedError: `unsupported scan report OS "windows"`,
+		},
+		{
 			name: "missing report architecture",
 			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
 				Config: unversioned.Config{Variant: "v6"},

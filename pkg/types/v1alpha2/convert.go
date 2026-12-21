@@ -25,6 +25,7 @@ func ConvertV1alpha2UpdateManifestToUnversionedUpdateManifest(data []byte) (*unv
 				Version: v1alpha2Manifest.Metadata.OS.Version,
 			},
 			Config: unversioned.Config{
+				OS:      v1alpha2Manifest.Metadata.Config.OS,
 				Arch:    v1alpha2Manifest.Metadata.Config.Arch,
 				Variant: v1alpha2Manifest.Metadata.Config.Variant,
 			},

@@ -687,12 +687,16 @@ func DiscoverReportPlatforms(reportDir, scanner string, strict bool, pkgTypes []
 
 // ReportOSSupported applies the same OS eligibility rules to execution and previews.
 func ReportOSSupported(manifest *unversioned.UpdateManifest, strict bool, pkgTypes []string) bool {
-	osType := manifest.Metadata.OS.Type
-	if strings.TrimSpace(osType) == "" && slices.Contains(pkgTypes, utils.PkgTypeLibrary) {
-		// Discovery reads only OS rows. Ignore them for a library-only run;
-		// a mixed run needs a distro only if an OS fix would be installed.
-		osName := strings.TrimSpace(manifest.Metadata.Config.OS)
-		return (osName == "" || osName == linux) && (!slices.Contains(pkgTypes, utils.PkgTypeOS) || !manifest.HasInstallableOSUpdates())
+	osType := strings.TrimSpace(manifest.Metadata.OS.Type)
+	osName := strings.TrimSpace(manifest.Metadata.Config.OS)
+	if (osName != "" && osName != linux) || strings.EqualFold(osType, "windows") {
+		return false
+	}
+	// Library updates do not require a supported distro. For an unknown
+	// family require explicit Linux evidence; scratch reports may omit both.
+	if slices.Contains(pkgTypes, utils.PkgTypeLibrary) && (osName == linux || osType == "") &&
+		(!slices.Contains(pkgTypes, utils.PkgTypeOS) || !manifest.HasInstallableOSUpdates()) {
+		return true
 	}
 	if strict {
 		return IsSupportedOSType(osType)
