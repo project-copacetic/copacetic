@@ -8,11 +8,17 @@ type PatchSummary struct {
 }
 
 type UpdateManifest struct {
+	ImageID        string             `json:"-"`
 	Metadata       Metadata           `json:"metadata"`
 	OSUpdates      UpdatePackages     `json:"osupdates"`
 	LangUpdates    LangUpdatePackages `json:"langupdates"`
 	OSSummary      *PatchSummary      `json:"-"` // internal, not serialized
 	LibrarySummary *PatchSummary      `json:"-"` // internal, not serialized
+}
+
+// Empty distinguishes a clean report from nil (comprehensive patching).
+func (m *UpdateManifest) Empty() bool {
+	return m != nil && len(m.OSUpdates) == 0 && len(m.LangUpdates) == 0
 }
 
 // CombinedSummary merges OS and library summaries into a single PatchSummary.

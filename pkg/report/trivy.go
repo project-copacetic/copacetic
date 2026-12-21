@@ -581,6 +581,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	}
 
 	updates := unversioned.UpdateManifest{
+		ImageID: report.Metadata.ImageID,
 		Metadata: unversioned.Metadata{
 			OS: unversioned.OS{
 				Type:    osType,

@@ -3,6 +3,8 @@ package patch
 import (
 	"testing"
 
+	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/solver/pb"
 	"github.com/moby/buildkit/sourcepolicy"
 	policytypes "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/opencontainers/go-digest"
@@ -26,7 +28,7 @@ func TestAuthorizePinnedInput(t *testing.T) {
 		t.Helper()
 		id, err := imageSourceIdentifier(ref)
 		require.NoError(t, err)
-		ok, err := policyAllowsUnchanged(t.Context(), policy, id)
+		ok, err := (imagePolicy{policy, llb.ResolveModePreferLocal}).allowsUnchanged(t.Context(), id)
 		require.NoError(t, err)
 		return ok
 	}
@@ -87,6 +89,69 @@ func TestAuthorizePinnedInput(t *testing.T) {
 	exact := func(action policytypes.PolicyAction, ref string) *policytypes.Rule {
 		return &policytypes.Rule{Action: action, Selector: &policytypes.Selector{Identifier: "docker-image://" + ref, MatchType: policytypes.MatchType_EXACT}}
 	}
+	t.Run("pull-only child allowance still needs metadata access", func(t *testing.T) {
+		rule := exact(policytypes.PolicyAction_ALLOW, child)
+		rule.Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}}
+		policy := allowlist()
+		policy.Rules = append(policy.Rules, rule)
+		input := imagePolicy{policy, llb.ResolveModeForcePull}
+		got, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+		require.NoError(t, err)
+		_, err = sourcepolicy.NewEngine([]*policytypes.Policy{got}).Evaluate(t.Context(), &pb.SourceOp{Identifier: imageSourceScheme + child})
+		require.NoError(t, err)
+	})
+	t.Run("exact tag filesystem allowance does not grant child metadata", func(t *testing.T) {
+		for _, mode := range []llb.ResolveMode{llb.ResolveModePreferLocal, llb.ResolveModeForcePull} {
+			policy := allowlist()
+			policy.Rules[1].Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: mode.String()}}
+			input := imagePolicy{policy, mode}
+			got, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.NoError(t, err)
+			_, err = sourcepolicy.NewEngine([]*policytypes.Policy{got}).Evaluate(t.Context(), &pb.SourceOp{Identifier: imageSourceScheme + child})
+			require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied, mode.String())
+		}
+	})
+	t.Run("filesystem-only allowance does not authorize metadata", func(t *testing.T) {
+		for _, mode := range []llb.ResolveMode{llb.ResolveModePreferLocal, llb.ResolveModeForcePull} {
+			policy := allowlist()
+			policy.Rules[1].Selector = &policytypes.Selector{
+				Identifier: imageSourceScheme + repo + "*", MatchType: policytypes.MatchType_WILDCARD,
+				Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: mode.String()}},
+			}
+			input := imagePolicy{policy, mode}
+			got, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.NoError(t, err)
+			require.Same(t, policy, got)
+
+			convert := exact(policytypes.PolicyAction_CONVERT, child)
+			convert.Updates = &policytypes.Update{Attrs: map[string]string{"custom": "value"}}
+			policy.Rules = append(policy.Rules, convert)
+			_, err = input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied)
+		}
+	})
+	t.Run("registry allowlist preserves child denials", func(t *testing.T) {
+		for _, mode := range []string{pb.AttrImageResolveModeForcePull, ""} {
+			rule := exact(policytypes.PolicyAction_DENY, child)
+			rule.Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: mode}}
+			policy := allowlist()
+			policy.Rules = append(policy.Rules, rule)
+			input := imagePolicy{policy, llb.ResolveModeForcePull}
+			_, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+			require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied, "mode %q", mode)
+		}
+	})
+	t.Run("separate wildcard rules for metadata and pull", func(t *testing.T) {
+		policy := allowlist()
+		policy.Rules[0].Selector.Constraints = []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: pb.AttrImageResolveModeForcePull}}
+		policy.Rules = append(policy.Rules, &policytypes.Rule{Action: policytypes.PolicyAction_DENY, Selector: &policytypes.Selector{
+			Identifier: imageSourceScheme + repo + "*", MatchType: policytypes.MatchType_WILDCARD,
+			Constraints: []*policytypes.AttrConstraint{{Key: pb.AttrImageResolveMode, Value: ""}},
+		}})
+		input := imagePolicy{policy, llb.ResolveModeForcePull}
+		_, err := input.authorizePinnedInput(t.Context(), repo+":approved", child)
+		require.NoError(t, err)
+	})
 	for _, tc := range []struct {
 		name  string
 		rules []*policytypes.Rule
@@ -123,7 +188,7 @@ func TestAuthorizePinnedInput(t *testing.T) {
 	})
 
 	t.Run("BuildKit engine denies the pinned child without the rule", func(t *testing.T) {
-		_, err := sourcepolicy.NewEngine([]*policytypes.Policy{allowlist()}).Evaluate(t.Context(), imageSourceOp("docker-image://"+child))
+		_, err := sourcepolicy.NewEngine([]*policytypes.Policy{allowlist()}).Evaluate(t.Context(), imagePolicy{mode: llb.ResolveModePreferLocal}.sourceOp("docker-image://"+child))
 		require.ErrorIs(t, err, sourcepolicy.ErrSourceDenied)
 	})
 }

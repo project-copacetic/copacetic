@@ -99,6 +99,7 @@ func patchMultiPlatformImage(
 			return fmt.Errorf("no platforms provided for image %s", image)
 		}
 
+		platforms = slices.Clone(discoveredPlatforms)
 		if len(opts.Platforms) > 0 {
 			// Filter platforms based on user specification and validate
 			var patchPlatforms []types.PatchPlatform
@@ -122,29 +123,29 @@ func patchMultiPlatformImage(
 				shouldPatchMap[key] = true
 			}
 
-			// Process all platforms, marking which should be patched vs preserved
-			for _, p := range discoveredPlatforms {
-				platformCopy := p
-				key := buildkit.PlatformKey(p.Platform)
-				if shouldPatchMap[key] {
-					// Platform should be patched
-					platformCopy.ReportFile = ""
-					platformCopy.ShouldPreserve = false
-				} else {
-					// Platform should be preserved
-					platformCopy.ShouldPreserve = true
-				}
-				platforms = append(platforms, platformCopy)
+			for i := range platforms {
+				key := buildkit.PlatformKey(platforms[i].Platform)
+				platforms[i].ShouldPreserve = !shouldPatchMap[key]
 			}
 		} else {
-			// Patch supported platforms, retaining any source preservation decisions.
-			for _, p := range discoveredPlatforms {
-				platformCopy := p
-				platformCopy.ReportFile = "" // No vulnerability report, just patch with latest packages
-				platforms = append(platforms, platformCopy)
-			}
-			log.Infof("Patching all available platforms")
+			log.Info("Patching all supported platforms")
 		}
+	}
+
+	// A report matching an index child does not make it patchable. Preserve
+	// unsupported children before either preflight can materialize their layers.
+	hasSupported := false
+	for i := range platforms {
+		p := &platforms[i]
+		supported := isSupportedPatchPlatform(&p.Platform)
+		hasSupported = hasSupported || supported
+		p.ShouldPreserve = p.ShouldPreserve || !supported
+		if reportDir == "" || p.ShouldPreserve {
+			p.ReportFile = ""
+		}
+	}
+	if !hasSupported {
+		return fmt.Errorf("no supported patch platforms found in image %s", image)
 	}
 
 	return patchPreparedMultiPlatformImage(ctx, opts, platforms)
@@ -228,10 +229,19 @@ func patchPreparedMultiPlatformImage(
 			input.image = sourceImages[key]
 			input.locator = multiPlatformBaseImageLocator(image, source.Current, sourceImages[key])
 			input.digest = sourceDescriptors[key].Digest
+			if !source.Current.Registry {
+				input.localRoot = capturedRoot
+			}
 			input.annotations = sourceAnnotations[key]
 		}
 		patchInputs[key] = input
 	}
+	// A builder outage during origin validation must not mask an EOL
+	// decision that a verified clean report can establish independently.
+	if err := preflightPlatformLifecycle(ctx, opts, platforms, patchInputs); err != nil {
+		return err
+	}
+
 	if source != nil {
 		if err := preflightPlatformOrigins(ctx, opts, platforms, patchInputs, capturedRoot); err != nil {
 			return err
