@@ -147,6 +147,8 @@ type Config struct {
 }
 ```
 
+Copa treats `metadata.os.type: "windows"` as a Windows report even when `metadata.config.os` is missing or says `linux`. It will not plan or apply those updates to a Linux image, even with `--pkg-types library`.
+
 ## Format Examples
 
 From the above, we can see that the plugin must return a JSON object via standard out with the following fields.
