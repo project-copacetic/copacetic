@@ -17,6 +17,7 @@ import (
 )
 
 type pacmanManager struct {
+	mirrors       repoMirrors
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -107,7 +108,8 @@ func validatePacmanPackageVersions(updates unversioned.UpdatePackages, cmp Versi
 	return errorPkgs, errors.Join(allErrors...)
 }
 
-func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (*llb.State, []string, error) {
+func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (patched *llb.State, skipped []string, retErr error) {
+	defer pm.mirrors.collect(ctx, pm.config, &retErr)
 	if manifest == nil {
 		updatedImageState, _, err := pm.upgradePackages(ctx, nil, ignoreErrors)
 		if err != nil {
@@ -149,13 +151,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		}
 	}
 
-	imageStateCurrent := pm.config.ImageState
-	if pm.config.PatchedConfigData != nil {
-		imageStateCurrent = pm.config.PatchedImageState
-	}
-
-	pacmanUpdated := imageStateCurrent.Run(
-		llb.Shlex("/usr/bin/pacman -Sy"),
+	pacmanUpdated := pm.mirrors.run(suppliedImageState(pm.config), "/", []string{"/usr/bin/pacman", "-Sy"},
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database"),
@@ -174,8 +170,11 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 
-		_, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker)
+		_, err := buildkit.TryExtractFileFromState(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker)
 		if err != nil {
+			if pm.mirrors.rules != "" && !isMarkerMissingErr(err, updatesAvailableMarker) {
+				return nil, nil, fmt.Errorf("checking for available pacman updates: %w", err)
+			}
 			log.Info("No upgradable packages found for this image.")
 			return nil, nil, types.ErrNoUpdatesFound
 		}
@@ -231,13 +230,7 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		}
 	}
 
-	if pm.config.PatchedConfigData != nil {
-		return repatchMerge(pm.config, &pacmanUpdated, &pacmanInstalled), resultManifestBytes, nil
-	}
-
-	patchDiff := llb.Diff(pacmanUpdated, pacmanInstalled)
-	patchMerge := llb.Merge([]llb.State{pm.config.ImageState, patchDiff})
-	return &patchMerge, resultManifestBytes, nil
+	return mergePackageUpdates(pm.config, &pacmanUpdated, &pacmanInstalled), resultManifestBytes, nil
 }
 
 func (pm *pacmanManager) GetPackageType() string {
