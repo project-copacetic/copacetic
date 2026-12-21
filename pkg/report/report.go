@@ -37,15 +37,32 @@ type packageTypeScanReportParser interface {
 	ParseWithPackageTypes(string, string, string) (*unversioned.UpdateManifest, error)
 }
 
+// ValidatePlatformOS checks the image config OS, not the distribution family.
+// Older scanners may omit it; an explicit OS must match even without an arch.
+func ValidatePlatformOS(manifest *unversioned.UpdateManifest, targetOS string) error {
+	if manifest == nil {
+		return nil
+	}
+	if declared := strings.TrimSpace(manifest.Metadata.Config.OS); declared != "" && !strings.EqualFold(declared, targetOS) {
+		return fmt.Errorf("scan report OS %q does not match target OS %q; generate the report for the selected platform", declared, targetOS)
+	}
+	return nil
+}
+
 // TryParseScanReport parses a scan report. An empty libraryPatchLevel means the user did not set
 // --library-patch-level: Trivy reports use the default "patch", and plugin reports keep the plugin's
 // own fixed versions.
 func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+	return ParseScanReport(file, scanner, pkgTypes, libraryPatchLevel, false)
+}
+
+// ParseScanReport optionally retains Trivy package inventory without changing update selection.
+func ParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string, inventory bool) (*unversioned.UpdateManifest, error) {
 	if scanner == "trivy" {
 		if libraryPatchLevel == "" {
 			libraryPatchLevel = utils.PatchTypePatch
 		}
-		return defaultParseScanReport(file, pkgTypes, libraryPatchLevel)
+		return defaultParseScanReport(file, pkgTypes, libraryPatchLevel, inventory)
 	}
 	manifest, err := customParseScanReport(file, scanner)
 	if err != nil {
@@ -203,9 +220,9 @@ func customParseScanReport(file, scanner string) (*unversioned.UpdateManifest, e
 	return updateManifest, nil
 }
 
-func defaultParseScanReport(file, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+func defaultParseScanReport(file, pkgTypes, libraryPatchLevel string, inventory bool) (*unversioned.UpdateManifest, error) {
 	allParsers := []ScanReportParser{
-		&TrivyParser{},
+		&TrivyParser{inventory: inventory},
 	}
 	for _, parser := range allParsers {
 		var manifest *unversioned.UpdateManifest

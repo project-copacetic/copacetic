@@ -5,6 +5,7 @@ import (
 
 	"github.com/moby/buildkit/util/progress/progressui"
 
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 )
 
@@ -61,8 +62,10 @@ type Options struct {
 	OutputContext string
 
 	// EOL configuration
-	EOLAPIBaseURL string
-	ExitOnEOL     bool
+	EOLAPIBaseURL   string
+	ExitOnEOL       bool
+	Lifecycle       *lifecycle.Run // Non-nil only for explicit inventory requests.
+	LifecycleOutput string
 
 	// Chart patching
 	ChartName     string
@@ -70,3 +73,7 @@ type Options struct {
 	ChartRepo     string
 	ChartRegistry string
 }
+
+// InventoryEnabled distinguishes explicit inventory from OS-only enforcement
+// and from an explicit request to disable all lifecycle activity.
+func (o *Options) InventoryEnabled() bool { return o.Lifecycle != nil && !o.Lifecycle.Disabled() }

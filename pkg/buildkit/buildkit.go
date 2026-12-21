@@ -269,14 +269,20 @@ func ResolveImageSource(ctx context.Context, imageRef string) (*ImageSource, err
 	}
 	log.Debugf("Failed to resolve image source %s from local daemon: %v", named.String(), localErr)
 
-	descriptor, err = getRemoteImageDescriptor(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
+	return ResolveRegistryImageSource(ctx, ref)
+}
+
+// ResolveRegistryImageSource reads the registry identity without inspecting or
+// exporting a cached daemon image. Callers must establish registry authority first.
+func ResolveRegistryImageSource(ctx context.Context, ref name.Reference) (*ImageSource, error) {
+	descriptor, err := getRemoteImageDescriptor(ref, remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithContext(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("resolve image source %q remotely: %w", named.String(), err)
+		return nil, fmt.Errorf("resolve image source %q remotely: %w", ref.String(), err)
 	}
 	if descriptor == nil {
-		return nil, fmt.Errorf("registry returned no descriptor for %q", named.String())
+		return nil, fmt.Errorf("registry returned no descriptor for %q", ref.String())
 	}
-	source, err := imageSourceFromRemoteDescriptor(named.String(), descriptor)
+	source, err := imageSourceFromRemoteDescriptor(ref.String(), descriptor)
 	if err != nil {
 		return nil, err
 	}
@@ -539,8 +545,14 @@ func withRequestedVariant(state *llb.State, configData []byte, requested *specs.
 // digest its config was resolved from, without looking up any image its
 // metadata records. It is for exporting the image unchanged.
 func ReadSuppliedImage(ctx context.Context, c gwclient.Client, userImage string, platform *specs.Platform) (*Config, error) {
+	return ReadSuppliedImageWithMode(ctx, c, userImage, platform, llb.ResolveModePreferLocal)
+}
+
+// ReadSuppliedImageWithMode applies the same resolution mode to the config
+// lookup and the filesystem source, so registry-only reads stay registry-only.
+func ReadSuppliedImageWithMode(ctx context.Context, c gwclient.Client, userImage string, platform *specs.Platform, mode llb.ResolveMode) (*Config, error) {
 	resolver := &gatewayImageResolver{ImageMetaResolver: sourceresolver.NewImageMetaResolver(c), client: c}
-	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: llb.ResolveModePreferLocal.String()}}
+	resolveOpt := sourceresolver.Opt{ImageOpt: &sourceresolver.ResolveImageOpt{Platform: platform, ResolveMode: mode.String()}}
 	resolved, dgst, configData, err := resolver.ResolveImageConfig(ctx, userImage, resolveOpt)
 	if err != nil {
 		return nil, err
@@ -558,7 +570,7 @@ func ReadSuppliedImage(ctx context.Context, c gwclient.Client, userImage string,
 		return nil, err
 	}
 	config := &Config{ImageName: userImage, Platform: platform, ConfigData: configData, Client: c, SuppliedImage: source}
-	imageOpts := []llb.ImageOption{llb.ResolveModePreferLocal, llb.WithMetaResolver(resolver)}
+	imageOpts := []llb.ImageOption{mode, llb.WithMetaResolver(resolver)}
 	if platform != nil {
 		imageOpts = append(imageOpts, llb.Platform(*platform))
 	}
@@ -650,19 +662,26 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 		if file.IsDir() {
 			continue
 		}
-		report, err := report.TryParseScanReport(filePath, scanner, utils.PkgTypeOS, utils.PatchTypePatch)
+		manifest, err := report.TryParseScanReport(filePath, scanner, utils.PkgTypeOS, utils.PatchTypePatch)
 		if err != nil {
 			return nil, fmt.Errorf("error parsing report %w", err)
 		}
 
-		// use this to confirm that os type (ex/Debian) is linux based and supported since report.Metadata.OS.Type gives specific like "debian" rather than "linux"
-		supported := isSupportedOsType(report.Metadata.OS.Type)
+		if err := report.ValidatePlatformOS(manifest, linux); err != nil {
+			if strict {
+				return nil, fmt.Errorf("report %s: %w", filePath, err)
+			}
+			log.Debugf("Skipping report %s: %v", filePath, err)
+			continue
+		}
+
+		supported := isSupportedOsType(manifest.Metadata.OS.Type)
 		if strict {
-			supported = IsSupportedOSType(report.Metadata.OS.Type)
+			supported = IsSupportedOSType(manifest.Metadata.OS.Type)
 		}
 		if !supported {
 			if strict {
-				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", report.Metadata.OS.Type, filePath)
+				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", manifest.Metadata.OS.Type, filePath)
 			}
 			continue
 		}
@@ -670,8 +689,8 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 		platform := types.PatchPlatform{
 			Platform: specs.Platform{
 				OS:           linux,
-				Architecture: report.Metadata.Config.Arch,
-				Variant:      report.Metadata.Config.Variant,
+				Architecture: manifest.Metadata.Config.Arch,
+				Variant:      manifest.Metadata.Config.Variant,
 			},
 			ReportFile:     filePath,
 			ShouldPreserve: false, // This platform has a report, so it should be patched
