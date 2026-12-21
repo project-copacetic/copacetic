@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -25,26 +23,8 @@ func validateOCIVEXDestination(path, format string) error {
 	if err := vex.ValidateFormat(format); err != nil {
 		return err
 	}
-	target, err := ocilayout.ResolveWritePath(path)
-	if err != nil {
-		// Includes a parent that is not a directory (ENOTDIR).
-		return fmt.Errorf("resolve VEX output %q: %w", path, err)
-	}
-	info, err := os.Stat(target)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("VEX output %q exists and is not a regular file", path)
-		}
-		return nil
-	}
-	if !os.IsNotExist(err) {
-		return fmt.Errorf("stat VEX output %q: %w", path, err)
-	}
-	parent := filepath.Dir(target)
-	if _, err := os.Stat(parent); err != nil {
-		return fmt.Errorf("VEX output %q: parent directory %q: %w", path, parent, err)
-	}
-	return nil
+	_, err := ocilayout.ReportFile(path, "VEX")
+	return err
 }
 
 // writeOCIVEX binds only validated patches to manifests in the final output.

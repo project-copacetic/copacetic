@@ -2530,3 +2530,17 @@ func TestDiscoverPlatformsFromReportIncludesArchLinux(t *testing.T) {
 		}
 	}
 }
+
+func TestReportDirectoryHonorsExplicitPlatformOS(t *testing.T) {
+	dir := t.TempDir()
+	for _, osName := range []string{"freebsd", "linux"} {
+		body := fmt.Sprintf(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":%q,"architecture":"amd64"}},"Results":[]}`, osName)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, osName+".json"), []byte(body), 0o600))
+	}
+	found, err := DiscoverPlatformsFromReport(dir, "trivy")
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	require.Equal(t, "linux.json", filepath.Base(found[0].ReportFile))
+	_, err = DiscoverPlatformsFromReportStrict(dir, "trivy")
+	require.ErrorContains(t, err, "freebsd.json")
+}

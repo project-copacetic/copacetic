@@ -28,7 +28,7 @@ supported for images that use `/var/lib/chisel/manifest.wall`. See
 [Ubuntu Chiseled Images](./chiseled-images.md#platforms-and-provenance).
 
 :::note
-Any platform not listed above (such as `windows/amd64`) is not supported by Copa for patching. However, they'll be always be preserved as is if they exist in the original manifest.
+Copa skips unsupported platforms such as `windows/amd64` and `linux/loong64` during automatic patching and lifecycle inspection. A pushed index or an OCI layout patched with `--input-oci-layout` preserves these platforms unchanged. Without a report, an image with no supported platforms is rejected before connecting to BuildKit.
 :::
 
 ## Multi-Platform Patching Strategies
@@ -105,7 +105,9 @@ These flags are essential for multi-platform patching:
 
 - **Automatic platform detection**: Copa automatically detects whether an image is multi-platform (Docker manifest list or OCI Index) or single-platform and handles them accordingly.
 
-- **Report and platform flags**: With one report file, pass zero or one `--platform` value; an explicit value is honored and must match the report architecture, while multiple values are rejected. If it is omitted, Copa determines the platform from the report metadata and uses the host's default Linux platform only as a fallback. With a report directory, platforms are determined from the reports and `--platform` is ignored. Without a report, `--platform` can select any subset of discovered platforms.
+- **Single report**: If the report declares an image OS, it must match the target OS, even when the report omits the architecture. Reports without an image OS still work. You can specify one `--platform` that matches the reported architecture and variant. Otherwise, Copa uses the report metadata, falling back to the host's default Linux platform for named images.
+
+- **Report directory**: Copa selects platforms from the reports and ignores `--platform`. For named images, it skips incompatible reports and preserves unsupported siblings. For OCI layout inputs, it rejects incompatible reports. Without a report, use `--platform` to select a subset of supported platforms.
 
 - **Platform preservation**: When using `--platform`, only specified platforms are patched; others are preserved unchanged in a pushed index or an OCI layout.
 

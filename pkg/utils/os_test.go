@@ -29,6 +29,7 @@ func TestCanonicalOSType(t *testing.T) {
 
 		// CentOS variations
 		{name: "centos exact", input: "centos", expected: OSTypeCentOS},
+		{name: "CentOS Stream uses the CentOS package manager", input: OSTypeCentOSStream, expected: OSTypeCentOS},
 		{name: "CentOS Linux", input: "CentOS Linux", expected: OSTypeCentOS},
 
 		// CBL-Mariner variations

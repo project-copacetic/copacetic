@@ -14,14 +14,15 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/report"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	log "github.com/sirupsen/logrus"
 )
 
 // skipCheckResult encapsulates the decision about whether to skip patching an image.
 type skipCheckResult struct {
-	ShouldSkip  bool
+	CleanReport *unversioned.UpdateManifest // Set only when reusing an existing tag.
 	Reason      string
-	ResolvedTag string // The tag to use if NOT skipping (versioned)
+	ResolvedTag string
 }
 
 var archTagSuffixSet = struct {
@@ -449,42 +450,22 @@ func (idx *reportIndex) lookup(imageRef string) (string, bool) {
 	return path, found
 }
 
-// checkReportForVulnerabilities parses a vulnerability report file to check for fixable vulnerabilities.
-// Returns (hasVulns, error) where:
-// - hasVulns=true means fixable vulnerabilities were found.
-// - error is set if the report couldn't be parsed.
-var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (bool, error) {
-	// Use existing report parsing from pkg/report
-	updateManifest, err := report.TryParseScanReport(reportPath, scanner, pkgTypes, libraryPatchLevel)
-	if err != nil {
-		return false, fmt.Errorf("failed to parse report: %w", err)
-	}
-
-	// Check if there are any updates (fixable vulnerabilities)
-	hasUpdates := len(updateManifest.OSUpdates) > 0 || len(updateManifest.LangUpdates) > 0
-	return hasUpdates, nil
-}
+var parsePatchReport = report.ParseScanReport
 
 // evaluatePatchAction orchestrates the full workflow: discover existing tags, check report if needed, and decide whether to patch.
-func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string) skipCheckResult {
+func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string, inventory bool) skipCheckResult {
 	// Discover existing patched tags
 	existingTags, err := discoverExistingPatchTags(repo, baseTag)
 	if err != nil {
 		// Fail-open: if we can't discover tags, proceed with patching
 		log.Warnf("Failed to discover existing tags for '%s': %v. Proceeding with patch.", repo, err)
-		return skipCheckResult{
-			ShouldSkip:  false,
-			ResolvedTag: baseTag,
-		}
+		return skipCheckResult{ResolvedTag: baseTag}
 	}
 
 	// If no existing patched tags, proceed with base tag
 	if len(existingTags) == 0 {
 		log.Debugf("No existing patched tags found for '%s', proceeding with base tag '%s'", repo, baseTag)
-		return skipCheckResult{
-			ShouldSkip:  false,
-			ResolvedTag: baseTag,
-		}
+		return skipCheckResult{ResolvedTag: baseTag}
 	}
 
 	// Compute the next version tag
@@ -493,10 +474,7 @@ func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pk
 	// If no reports index provided, fail-open and proceed to patch
 	if reports == nil {
 		log.Debugf("No reports index provided, proceeding with patch for '%s'", repo)
-		return skipCheckResult{
-			ShouldSkip:  false,
-			ResolvedTag: nextTag,
-		}
+		return skipCheckResult{ResolvedTag: nextTag}
 	}
 
 	// Get the latest existing tag to check
@@ -508,28 +486,22 @@ func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pk
 	if !found {
 		// Report not found, fail-open and proceed to patch
 		log.Debugf("No report found for image '%s' in index, proceeding with patch (fail-open)", imageRef)
-		return skipCheckResult{
-			ShouldSkip:  false,
-			ResolvedTag: nextTag,
-		}
+		return skipCheckResult{ResolvedTag: nextTag}
 	}
 
 	log.Debugf("Checking vulnerability report '%s' for image '%s'", reportPath, imageRef)
-	hasVulns, err := checkReportForVulnerabilities(reportPath, scanner, pkgTypes, libraryPatchLevel)
+	updates, err := parsePatchReport(reportPath, scanner, pkgTypes, libraryPatchLevel, inventory)
 	if err != nil {
 		// Fail-open: if report parsing fails, proceed with patching
 		log.Warnf("Failed to parse report '%s': %v. Proceeding with patch (fail-open).", reportPath, err)
-		return skipCheckResult{
-			ShouldSkip:  false,
-			ResolvedTag: nextTag,
-		}
+		return skipCheckResult{ResolvedTag: nextTag}
 	}
 
-	if !hasVulns {
+	if updates.Empty() {
 		// No fixable vulnerabilities, skip patching
 		log.Debugf("No fixable vulnerabilities found in report for '%s', skipping patch", imageRef)
 		return skipCheckResult{
-			ShouldSkip:  true,
+			CleanReport: updates,
 			Reason:      "no fixable vulnerabilities",
 			ResolvedTag: latestTag,
 		}
@@ -537,8 +509,5 @@ func evaluatePatchAction(repo, baseTag, scanner string, reports *reportIndex, pk
 
 	// Vulnerabilities found, proceed with patching using next version tag
 	log.Debugf("Fixable vulnerabilities found in report for '%s', re-patching with tag '%s'", imageRef, nextTag)
-	return skipCheckResult{
-		ShouldSkip:  false,
-		ResolvedTag: nextTag,
-	}
+	return skipCheckResult{ResolvedTag: nextTag}
 }

@@ -14,6 +14,7 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/mocks"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -33,9 +34,28 @@ func TestSingleSourceCaptureFailureStopsPatch(t *testing.T) {
 	resolveImageSource = func(context.Context, string) (*buildkit.ImageSource, error) { return nil, failure }
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	result, err := patchSingleArchImage(ctx, &types.Options{Image: "127.0.0.1:1/app:source", PkgTypes: "os", Progress: "quiet", Push: true}, types.PatchPlatform{Platform: platform}, false, nil)
+	run, err := lifecycle.NewRun("https://mirror.invalid/products")
+	require.NoError(t, err)
+	opts := &types.Options{Image: "127.0.0.1:1/app:source", PkgTypes: "os", Progress: "quiet", Push: true, Lifecycle: run}
+	result, err := patchSingleArchImage(ctx, opts, types.PatchPlatform{Platform: platform}, false, nil)
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, result)
+	requireUnverifiedSourceGap(t, opts)
+}
+
+func requireUnverifiedSourceGap(t *testing.T, opts *types.Options) {
+	t.Helper()
+	results := readLifecycleResults(t, opts.Lifecycle)
+	require.Len(t, results, 1)
+	r := results[0]
+	require.Equal(t, opts.Image, r.Image)
+	require.Equal(t, "unknown", r.Platform)
+	require.Empty(t, r.Digest)
+	require.Equal(t, lifecycle.NotInspected, r.Inspection)
+	require.Len(t, r.Gaps, 1)
+	require.Contains(t, r.Gaps[0], "could not be verified")
+	require.Empty(t, r.Components)
+	require.Empty(t, r.Findings)
 }
 
 func TestCaptureSinglePlatformSourceUsesIncompleteLocalIndex(t *testing.T) {

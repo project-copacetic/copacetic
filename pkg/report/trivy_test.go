@@ -1391,7 +1391,7 @@ func TestPatchSummary_PkgTypesFiltering(t *testing.T) {
 	tmpFile := writeTempReport(t, report)
 
 	// Filter to OS only
-	manifest, err := defaultParseScanReport(tmpFile, utils.PkgTypeOS, patchPatchLevel)
+	manifest, err := defaultParseScanReport(tmpFile, utils.PkgTypeOS, patchPatchLevel, false)
 	assert.NoError(t, err)
 	assert.NotNil(t, manifest.OSSummary)
 	assert.Nil(t, manifest.LibrarySummary)

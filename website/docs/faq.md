@@ -271,19 +271,27 @@ Visit [endoflife.date](https://endoflife.date/) to easily check the End-of-Life 
 
 ## How does Copa check for EOL status?
 
-Copa automatically checks if an image's operating system is End-of-Life by querying the [endoflife.date API](https://endoflife.date/). This check:
+Without a scanner report, Copa checks the operating system against [endoflife.date](https://endoflife.date/) and warns if patching may fail. With a report, Copa makes **no lifecycle request by default**.
 
-- Runs before attempting to patch the image
-- Warns you if the OS is EOL and patching may fail
-- Can optionally exit with an error if EOL is detected (using `--exit-on-eol`)
-- Has built-in retry logic for 15s for rate limiting (HTTP 429 responses)
+Use `--exit-on-eol` with or without a report to stop before patching, loading, exporting or pushing any selected platform if a selected Linux OS is confirmed EOL. This includes reports with no fixes. `--ignore-errors` cannot override that decision. The policy applies per image: other images in a bulk or chart job can still be patched.
 
-### EOL Check Configuration
+```shell
+copa patch -i example.org/app:1 -r trivy.json --exit-on-eol
+```
 
-You can customize the EOL check behavior using these flags:
+Copa checks the supplied image, not a previous base image or a Chisel release override. The OS check uses `ID` from `os-release` when present and falls back to the display `NAME` when `ID` is missing. If the distribution or version is missing, Copa can fill it in from Trivy only when the image configuration digest and platform match. A report cannot replace an explicitly unknown distribution or supply a version for a different distribution.
 
-- `--exit-on-eol`: Exit with an error when an EOL operating system is detected (default: false)
-- `--eol-api-url`: Specify a custom EOL API base URL (default: `https://endoflife.date/api/v1/products`)
+CentOS Linux and CentOS Stream share `ID=centos` but have separate support schedules. Copa recognizes `NAME="CentOS Stream"`. If `NAME` is missing, a verified `centos-stream` report can identify Stream. Mirrors must serve Stream under `centos-stream/releases/<major>`; Copa never substitutes a CentOS Linux release for a missing Stream release.
+
+Use reports from a trusted scanner. The configuration digest identifies the image, but it does not authenticate the distribution or version stated in the report. If Copa cannot read `os-release`, an altered report could hide an EOL release or cause a false rejection.
+
+Missing evidence or an inconclusive lookup produces a warning, not a support verdict. A source policy can select a replacement before inspection. Once Copa selects the input, `--exit-on-eol` stops with an integrity error if BuildKit switches to another tag or changes the selected digest, even for a report with no fixes.
+
+Platform checks run concurrently, each limited to 10% of the patch timeout or 30 seconds, whichever is shorter. Pulls needed for patching use the patch deadline.
+
+`--eol-api-url` sets the products endpoint (default: `https://endoflife.date/api/v1/products`). A custom mirror is never retried against the public service. Redirects must preserve the origin and exact release path. Both advisory and enforced OS checks try the legacy mirror path first. Only an HTTP 404 triggers a second request to a distinct canonical path on that same mirror, such as `alpine-linux/releases/3.18` after `alpine/releases/3.18`.
+
+For advisory package inventory, explicitly opt in with `--lifecycle` or `--lifecycle-output`. See [software lifecycle checks](./lifecycle.md).
 
 ### Retry Behavior
 
