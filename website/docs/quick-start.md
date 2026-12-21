@@ -106,7 +106,7 @@ Update only packages with known vulnerabilities:
    copa patch -r nginx-report.json -i $IMAGE --dry-run
    ```
 
-   On an interactive terminal Copa prints a styled summary; when piped or redirected (for example, `> plan.json`), it writes machine-readable JSON (a single object for one report file, or an array for a report directory).
+   Copa shows a summary in a terminal. Redirect stdout (`> plan.json`) for JSON: one object for a report file or an array for a report directory. The [preview](./app-level-patching.md#previewing-a-patch-plan-with---dry-run) uses the report without checking the remote image, so a planned update is not a verified fix.
 
 3. Patch using the vulnerability report:
 

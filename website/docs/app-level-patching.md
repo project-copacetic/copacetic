@@ -646,13 +646,22 @@ copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run
 copa patch -i $IMAGE -r trivy.json --pkg-types os,library --dry-run > patch-plan.json
 ```
 
-**Output behavior and constraints:**
-- **Single report file** emits a single JSON object on non-TTY stdout; a **report directory** (multi-platform) emits a JSON array of per-platform plan objects.
-- Works for both OS patching (no `COPA_EXPERIMENTAL=1` needed) and app-level patching (`COPA_EXPERIMENTAL=1` with `--pkg-types`).
-- Requires `-r/--report` and cannot be combined with `--config` (bulk mode) or `--chart`.
-- The preview uses the report, not the contents of a remote image. Vendored Python packages, Node application manifests and Go updates at or below the installed version appear as skipped without behavior warnings. Runtime validation can reject planned targets, and .NET alignment can add installed siblings.
-- When an OS package has a fix to install, the report must identify a supported OS family and supply its version. When only libraries need patching, a report that identifies the image OS as `linux` can name a distribution without a supported OS package manager, such as Wolfi. This works for single files and report directories, including `--pkg-types os,library` when no OS package has a fix to install. Scratch reports may omit the OS family.
-- For a report directory, supply the architecture in each report and only one report per platform.
+**Reading and saving the plan**
+
+In a terminal, Copa shows a summary. When you pipe or redirect stdout, Copa writes JSON. A single report file produces one object. A report directory produces an array of per-platform objects, even for one report. Redirect stdout to save the plan, as above. `--output` is for [VEX](./output.md), not the plan. A dry run does not write a VEX document.
+
+**Inputs**
+
+- Supply `-r/--report` and an image reference (`-i`) or a [local OCI layout](./oci-layouts.md). With `--input-oci-layout`, Copa still requires `--oci-dir` and checks the layout’s platforms, but does not export an image.
+- For a report directory, supply the architecture in each report and only one report per platform. The reports select the platforms, not `--platform`.
+- OS-only previews do not require `COPA_EXPERIMENTAL=1`. Enable it to include libraries with `--pkg-types`. You cannot combine `--dry-run` with `--config` (bulk mode) or `--chart`.
+- An OS fix requires a supported distribution and version. If no selected OS package has a fix, a Linux library report can name an unsupported distribution such as Wolfi, even with `--pkg-types os,library`. Scratch reports may omit the OS family.
+
+**What the preview cannot verify**
+
+`planned` means the report and selected policy allow an attempt. Copa does not pull a remote image, confirm its platforms or installed packages, or check release availability. For example, a reported executable may be missing, or .NET alignment may add installed siblings. A [scanner plugin](./scanner-plugins.md) still runs to parse its report and may need network access.
+
+`skipped` means Copa does not plan that update. Examples include vendored Python packages, Node application manifests and Go targets at or below the installed version. Skipped targets do not generate behavior warnings.
 
 **Example JSON output:**
 
