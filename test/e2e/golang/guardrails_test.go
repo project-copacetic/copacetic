@@ -43,6 +43,8 @@ RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && ln -s /opt /linked && cp /
 	const inspect = `set -eu
  test "$(readlink /app/accepted)" = /opt/gojq
  test "$(readlink /linked)" = /opt
+ test ! -e /app/gojq
+ test ! -L /app/gojq
  for exe in /app/accepted /linked/gojq /app/rollback; do
    test "$("$exe" -n -r '0 | strftime("%Y-%m-%d")')" = 1970-01-01
    go version -m "$exe" > /tmp/buildinfo
@@ -65,11 +67,14 @@ RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && ln -s /opt /linked && cp /
 	// The rollback copy requests a module gojq does not import. The directory
 	// alias targets the accepted executable with an x/sys version that satisfies
 	// its own advisory but not the first path's synthetic v0.22.x constraint.
+	// The stale /app/gojq rows supply compiler metadata but no original file.
 	const report = `{"apiVersion":"v1alpha2","metadata":{"config":{"arch":%q}},"langupdates":[
  {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"app/accepted","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ACCEPTED"},
  {"type":"gobinary","name":"golang.org/x/sys","pkgPath":"app/accepted","installedVersion":"v0.20.0","fixedVersion":"v0.21.0, v0.22.1","vulnerabilityID":"TEST-SYS"},
  {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"linked/gojq","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ALIAS"},
  {"type":"gobinary","name":"golang.org/x/sys","pkgPath":"linked/gojq","installedVersion":"v0.20.0","fixedVersion":"v0.22.0","vulnerabilityID":"TEST-ALIAS-SYS"},
+ {"type":"gobinary","name":"stdlib","pkgPath":"app/gojq","installedVersion":"1.25.1"},
+ {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"app/gojq","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-MISSING"},
  {"type":"gobinary","name":"github.com/itchyny/timefmt-go","pkgPath":"app/rollback","installedVersion":"v0.1.6","fixedVersion":"v0.1.7","vulnerabilityID":"TEST-ROLLBACK"},
  {"type":"gobinary","name":"github.com/stretchr/testify","pkgPath":"app/rollback","installedVersion":"v1.8.3","fixedVersion":"v1.8.4","vulnerabilityID":"TEST-ABSENT"}
  ]}`
@@ -78,6 +83,7 @@ RUN mkdir -p /app && ln -s /opt/gojq /app/accepted && ln -s /opt /linked && cp /
 	require.NoError(t, os.WriteFile(reportFile, []byte(fmt.Sprintf(report, runtime.GOARCH)), 0o600))
 	log, err := tryPatchImage(t, base, "patched", reportFile, "major", "--scanner=native", "--go-vcs-url="+source, "--ignore-errors", "--output="+vexFile, "--format=openvex")
 	require.NoError(t, err, log)
+	require.Contains(t, log, "reported Go binary /app/gojq not found", log)
 	require.Contains(t, log, "could not verify github.com/stretchr/testify", log)
 	require.Contains(t, log, "verifying /app/accepted: rebuilt golang.org/x/sys version v0.22.0 does not satisfy advisory fixes", log)
 	require.Equal(t, original, check(patched, "v0.1.7 v0.21.0"))
