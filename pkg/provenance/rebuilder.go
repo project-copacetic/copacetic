@@ -1130,6 +1130,7 @@ var (
 	goamd64ValueRe      = regexp.MustCompile(`^v[1-4]$`)
 	goarmValueRe        = regexp.MustCompile(`^[5-7](,(softfloat|hardfloat))?$`)
 	goarm64ValueRe      = regexp.MustCompile(`^v[89]\.\d+(,(lse|crypto))*$`)
+	goFIPSSnapshotRe    = regexp.MustCompile(`^(v[0-9]+\.[0-9]+)\.[0-9]+(?:-[0-9a-f]{8})?$`)
 	goexperimentValueRe = regexp.MustCompile(`^[a-z0-9]+(,[a-z0-9]+)*$`)
 )
 
@@ -1159,7 +1160,11 @@ func validateGoBuildEnvValue(key, val string) error {
 		if val != "rva20u64" && val != "rva22u64" && val != "rva23u64" {
 			return fmt.Errorf("GORISCV64 contains invalid value: %q", val)
 		}
-	case "GOEXPERIMENT":
+	case goFIPS140Setting:
+		if val != "off" && val != "latest" && !goFIPSSnapshotRe.MatchString(val) {
+			return fmt.Errorf("GOFIPS140 contains invalid value: %q", val)
+		}
+	case goExperimentSetting:
 		if !goexperimentValueRe.MatchString(val) {
 			return fmt.Errorf("GOEXPERIMENT contains invalid value: %q", val)
 		}
@@ -1181,7 +1186,7 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 			return "", "", err
 		}
 	}
-	extraEnvKeys := []string{"GO386", "GOAMD64", "GOARM", "GOARM64", "GOPPC64", "GORISCV64", "GOEXPERIMENT"}
+	extraEnvKeys := []string{"GO386", "GOAMD64", "GOARM", "GOARM64", "GOPPC64", "GORISCV64", goExperimentSetting, goFIPS140Setting}
 	for _, key := range extraEnvKeys {
 		if val, ok := buildInfo.BuildArgs[key]; ok && val != "" {
 			if err := validateGoBuildEnvValue(key, val); err != nil {

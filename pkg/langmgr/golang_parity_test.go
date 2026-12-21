@@ -175,3 +175,39 @@ func TestGoParityRejectsCGOFlagDrift(t *testing.T) {
 		})
 	}
 }
+
+func TestGoFIPSParity(t *testing.T) {
+	binary := func(module, defaults string) *provenance.BinaryInfo {
+		settings := map[string]string{"GOOS": "linux", "DefaultGODEBUG": defaults}
+		if module != "" {
+			settings["GOFIPS140"] = module
+		}
+		return &provenance.BinaryInfo{Path: "/app", BuildSettings: settings}
+	}
+	const on = "fips140=on"
+	for _, tc := range []struct {
+		name          string
+		before, after *provenance.BinaryInfo
+		wantErr       string
+	}{
+		{"unchanged", binary("latest", on), binary("latest", on), ""},
+		{"omitted to off", binary("", ""), binary("off", "fips140=off"), ""},
+		{"off to omitted", binary("off", "fips140=off"), binary("", ""), ""},
+		{"lost module", binary("latest", on), binary("", ""), "GOFIPS140"},
+		{"disabled", binary("latest", on), binary("off", on), "GOFIPS140"},
+		{"changed snapshot", binary("v1.0.0-c2097c7c", on), binary("v1.26.0-cd900eea", on), "GOFIPS140"},
+		{"enabled", binary("", ""), binary("latest", on), "GOFIPS140"},
+		{"lost runtime default", binary("latest", on), binary("latest", ""), "DefaultGODEBUG:fips140"},
+		{"relaxed runtime default", binary("latest", "fips140=only"), binary("latest", on), "DefaultGODEBUG:fips140"},
+		{"unrelated default stays advisory", binary("latest", "fips140=on,httpmuxgo121=1"), binary("latest", on), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyGoBuildParity(tc.before, tc.after, "")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}

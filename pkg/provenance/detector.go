@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	goExperimentSetting = "GOEXPERIMENT"
+	goFIPS140Setting    = "GOFIPS140"
+
 	// golangToolingImage is the full image reference for running go version -m.
 	golangToolingImage = "golang:" + golangToolingTag
 	// outputDir is where the detection results are written.
@@ -281,7 +284,7 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 				release, experiments := SplitGoVersion(parts[1])
 				current.GoVersion = release
 				if experiments != "" {
-					current.BuildSettings["GOEXPERIMENT"] = experiments
+					current.BuildSettings[goExperimentSetting] = experiments
 				}
 			}
 			continue
@@ -428,8 +431,10 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	if v := strings.TrimSpace(bi.BuildSettings["GORISCV64"]); v != "" && goarch == "riscv64" {
 		buildInfo.BuildArgs["GORISCV64"] = v
 	}
-	if v := strings.TrimSpace(bi.BuildSettings["GOEXPERIMENT"]); v != "" {
-		buildInfo.BuildArgs["GOEXPERIMENT"] = v
+	for _, key := range []string{goExperimentSetting, goFIPS140Setting} {
+		if v := strings.TrimSpace(bi.BuildSettings[key]); v != "" {
+			buildInfo.BuildArgs[key] = v
+		}
 	}
 
 	// Extract ldflags if present.
@@ -441,7 +446,18 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	}
 	// Preserve -tags if the original binary was built with build tags (e.g. netgo).
 	if tags, ok := bi.BuildSettings["-tags"]; ok {
-		if cleaned := strings.TrimSpace(stripOuterQuotes(tags)); cleaned != "" {
+		cleaned := strings.TrimSpace(stripOuterQuotes(tags))
+		// Go appends fips140vX.Y when selecting a snapshot. Let it add that
+		// final tag again, preserving any tags explicitly supplied by the user.
+		if match := goFIPSSnapshotRe.FindStringSubmatch(buildInfo.BuildArgs[goFIPS140Setting]); match != nil {
+			generated := "fips140" + match[1]
+			if cleaned == generated {
+				cleaned = ""
+			} else {
+				cleaned = strings.TrimSuffix(cleaned, ","+generated)
+			}
+		}
+		if cleaned != "" {
 			buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-tags="+cleaned)
 		}
 	}

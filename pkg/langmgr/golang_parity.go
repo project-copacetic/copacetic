@@ -13,7 +13,7 @@ import (
 
 // CriticalGoBuildSettings lists the `go version -m` build settings that must
 // match between the original and rebuilt Go binary to prevent subtle ABI/flag
-// regressions (CGO, build tags, buildmode, ldflags, GOEXPERIMENT, architecture micro-level).
+// regressions (CGO, build tags, buildmode, ldflags, GOEXPERIMENT, GOFIPS140, architecture micro-level).
 var CriticalGoBuildSettings = []string{
 	"GOOS",
 	"GOARCH",
@@ -28,6 +28,7 @@ var CriticalGoBuildSettings = []string{
 	"-buildmode",
 	"-ldflags",
 	"GOEXPERIMENT",
+	"GOFIPS140",
 	"GO386",
 	"GOAMD64",
 	"GOARM",
@@ -57,7 +58,9 @@ func (d BuildSettingDrift) String() string {
 //     (see provenance/rebuilder.go `inject_version_ldflags`). Pure `-X` ldflags
 //     injected when original had none are allowed; any change when the original
 //     binary declared `-ldflags` (or any non-`-X` flag) is reported as drift.
-//   - `DefaultGODEBUG` (Go 1.21+): newly added keys in the rebuilt binary are
+//   - `GOFIPS140` and the `fips140` runtime default must both match. An
+//     omitted value is equivalent to `off`.
+//   - For other `DefaultGODEBUG` settings, new keys in the rebuilt binary are
 //     allowed (newer toolchains add keys to preserve old behavior for the
 //     unchanged go line), whereas any key that existed in the original binary
 //     and is missing or changed in the rebuilt binary is reported as a drift.
@@ -72,10 +75,7 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 		if key == "-ldflags" && strings.TrimSpace(origVal) == "" && isInjectedVersionXFlagsOnly(rebuiltVal) {
 			continue
 		}
-		// Normalize implicit architecture micro-level defaults so pre-Go 1.23
-		// ARM64 binaries (which omit GOARM64) compare equal to Go 1.23+ rebuilds
-		// that explicitly record GOARM64=v8.0 (and analogously GOAMD64=v1).
-		if normalizeImplicitArchDefault(key, origVal) == normalizeImplicitArchDefault(key, rebuiltVal) {
+		if normalizeGoBuildSetting(key, origVal) == normalizeGoBuildSetting(key, rebuiltVal) {
 			continue
 		}
 		if origVal != rebuiltVal {
@@ -88,17 +88,14 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 	}
 
 	origGodebug := parseGodebugMap(original["DefaultGODEBUG"])
-	if len(origGodebug) > 0 {
-		rebuiltGodebug := parseGodebugMap(rebuilt["DefaultGODEBUG"])
-		for k, origVal := range origGodebug {
-			rebuiltVal, ok := rebuiltGodebug[k]
-			if !ok || rebuiltVal != origVal {
-				drifts = append(drifts, BuildSettingDrift{
-					Key:      "DefaultGODEBUG:" + k,
-					Original: origVal,
-					Rebuilt:  rebuiltVal,
-				})
-			}
+	rebuiltGodebug := parseGodebugMap(rebuilt["DefaultGODEBUG"])
+	for k, origVal := range origGodebug {
+		if rebuiltVal, ok := rebuiltGodebug[k]; !ok || rebuiltVal != origVal {
+			drifts = append(drifts, BuildSettingDrift{
+				Key:      "DefaultGODEBUG:" + k,
+				Original: origVal,
+				Rebuilt:  rebuiltVal,
+			})
 		}
 	}
 
@@ -108,14 +105,19 @@ func DiffGoBuildSettings(original, rebuilt map[string]string) []BuildSettingDrif
 	return drifts
 }
 
-// normalizeImplicitArchDefault maps omitted or legacy-shorthand architecture
-// micro-level settings to Go's canonical defaults (GO386 -> "sse2",
+// normalizeGoBuildSetting maps omitted settings and legacy architecture
+// shorthands to Go's canonical defaults (GOFIPS140 -> "off", GO386 -> "sse2",
 // GOAMD64 -> "v1", GOARM64 -> "v8.0", and GOARM "5"/"6"/"7" ->
 // "5,softfloat"/"6,hardfloat"/"7,hardfloat" per Go 1.22+ internal/buildcfg)
 // while preserving real differences such as "7,softfloat" vs "7,hardfloat".
-func normalizeImplicitArchDefault(key, val string) string {
+func normalizeGoBuildSetting(key, val string) string {
 	v := strings.TrimSpace(val)
 	switch key {
+	case "GOFIPS140":
+		if v == "" {
+			return "off"
+		}
+		return v
 	case "GO386":
 		if v == "" {
 			return "sse2"
@@ -177,7 +179,8 @@ func isInjectedVersionXFlagsOnly(raw string) bool {
 }
 
 func parseGodebugMap(raw string) map[string]string {
-	out := make(map[string]string)
+	// Unlike other defaults, introducing a FIPS mode is also a policy change.
+	out := map[string]string{"fips140": "off"}
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
@@ -246,7 +249,7 @@ func verifyGoBuildParity(original, rebuilt *provenance.BinaryInfo, level string)
 	}
 	var hard []BuildSettingDrift
 	for _, drift := range DiffGoBuildSettings(original.BuildSettings, rebuilt.BuildSettings) {
-		if strings.HasPrefix(drift.Key, "DefaultGODEBUG:") {
+		if strings.HasPrefix(drift.Key, "DefaultGODEBUG:") && drift.Key != "DefaultGODEBUG:fips140" {
 			log.Warnf("Go behavior change in %s: %s", original.Path, drift)
 		} else {
 			hard = append(hard, drift)

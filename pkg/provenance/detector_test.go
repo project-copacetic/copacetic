@@ -588,11 +588,35 @@ func TestConvertAndConstructBuildCommand_PreservesAndValidatesBuildSettings(t *t
 		}
 	})
 
-	t.Run("rejects unsafe or invalid GOAMD64/GOEXPERIMENT values before shell eval", func(t *testing.T) {
+	t.Run("preserves GOFIPS140 without duplicating the compiler-generated snapshot tag", func(t *testing.T) {
+		for _, tc := range []struct{ module, tags, wantTags string }{
+			{"latest", "netgo", "netgo"},
+			{"off", "netgo", "netgo"},
+			{"v1.0.0", "fips140v1.0", ""},
+			{"v1.0.0-c2097c7c", "netgo,fips140v1.0", "netgo"},
+			{"v1.26.0-cd900eea", "netgo,fips140v1.26,fips140v1.26", "netgo,fips140v1.26"},
+		} {
+			bi := &BinaryInfo{BuildSettings: map[string]string{"GOFIPS140": tc.module, "-tags": tc.tags}}
+			buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(bi, nil)
+			cmd, _, err := rebuilder.constructBuildCommandParts(buildInfo, "go", "/out/bin")
+			require.NoError(t, err)
+			require.Contains(t, cmd, "GOFIPS140="+tc.module+" ")
+			if tc.wantTags == "" {
+				require.NotContains(t, cmd, "-tags=")
+			} else {
+				require.Contains(t, buildInfo.BuildFlags, "-tags="+tc.wantTags)
+			}
+		}
+	})
+
+	t.Run("rejects unsafe or invalid build settings before shell eval", func(t *testing.T) {
 		for _, tc := range []struct{ key, val string }{
 			{"GOAMD64", "v2;id"},
 			{"GO386", "sse2$(whoami)"},
 			{"GOARM", "7,weird"},
+			{"GOFIPS140", "latest unexpected"},
+			{"GOFIPS140", "../v1.0.0"},
+			{"GOFIPS140", "v1.0.0-invalid"},
 			{"GOPPC64", "power11"},
 			{"GORISCV64", "rva21u64"},
 			{"GOARM64", "v8.2;rm -rf /"},
