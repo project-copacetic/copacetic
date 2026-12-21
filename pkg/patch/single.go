@@ -497,7 +497,7 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 	}
 	if updates == nil {
 		var err error
-		updates, err = report.TryParseScanReport(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+		updates, err = report.TryParseScanReportWithToolchain(opts.Report, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel, opts.ToolchainPatchLevel)
 		if err != nil {
 			return nil, err
 		}
@@ -1253,14 +1253,13 @@ func populateValidatedManifest(
 		reportedTypes[o.Type] = true
 	}
 
-	// Only known supported language package types can use the legacy
+	// Only known supported non-binary package types can use the legacy
 	// error-list fallback; unsupported plugin package types have no manager and
 	// must NEVER be credited as fixed.
 	supportedLangTypes := map[string]bool{
 		utils.PythonPackages: true,
 		utils.NodePackages:   true,
 		utils.GoModules:      true,
-		utils.GoBinary:       true,
 		utils.DotNetPackages: true,
 	}
 
