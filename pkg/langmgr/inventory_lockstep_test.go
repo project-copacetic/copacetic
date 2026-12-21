@@ -195,6 +195,57 @@ func TestExpandLockstepFamilies_DotnetIdentityModel(t *testing.T) {
 	assert.True(t, excl[""]["microsoft.identitymodel.tokens"], "genuinely pathless exclusion must remain in global bucket")
 }
 
+func TestIdentityModelMajorUpgrade(t *testing.T) {
+	const (
+		jwt     = "System.IdentityModel.Tokens.Jwt"
+		tokens  = "Microsoft.IdentityModel.Tokens"
+		logging = "Microsoft.IdentityModel.Logging"
+	)
+	cmp := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
+	installed := map[string]string{
+		jwt:                                 "7.7.1",
+		tokens:                              "7.7.1",
+		logging:                             "7.6.0",
+		"Microsoft.IdentityModel.Protocols": "6.1.0",
+	}
+	rows := unversioned.LangUpdatePackages{{Type: utils.DotNetPackages, Name: jwt, InstalledVersion: "7.7.1", FixedVersion: "8.0.2", PkgPath: "app/Probe.deps.json"}}
+	plan, err := ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Equal(t, []string{logging, tokens}, plan.AddedSiblings)
+	for _, sibling := range plan.ExpandedUpdates[1:] {
+		require.Equal(t, installed[sibling.Name], sibling.InstalledVersion)
+		require.Equal(t, rows[0].FixedVersion, sibling.FixedVersion)
+		require.Equal(t, rows[0].PkgPath, sibling.PkgPath)
+	}
+	observed := map[string]string{"system.identitymodel.tokens.jwt": "8.0.2", "microsoft.identitymodel.logging": "8.0.2", "microsoft.identitymodel.tokens": "8.0.2"}
+	require.NoError(t, validateResolvedDotnetVersions(plan, installed, observed, utils.PatchTypeMajor))
+	observed["microsoft.identitymodel.logging"] = "8.0.3"
+	require.ErrorContains(t, validateResolvedDotnetVersions(plan, installed, observed, utils.PatchTypeMajor), "conflicting target versions")
+
+	for _, level := range []string{"", utils.PatchTypePatch, utils.PatchTypeMinor} {
+		_, err = ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, level)
+		require.ErrorContains(t, err, "exceeds the library patch level")
+	}
+	plan, err = ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, map[string]bool{logging: true}, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Equal(t, []string{tokens}, plan.AddedSiblings)
+
+	// Prefer the active manifest over a stale report, even if the casing differs.
+	rows[0].Name = "system.identitymodel.tokens.jwt"
+	rows[0].InstalledVersion = "6.1.0"
+	plan, err = ExpandLockstepFamilies(utils.DotNetPackages, rows, installed, nil, cmp, utils.PatchTypeMajor)
+	require.NoError(t, err)
+	require.Equal(t, []string{logging, tokens}, plan.AddedSiblings)
+	// Both splitting an installed line and converging on conflicting 8.x pins are invalid.
+	for _, other := range []unversioned.UpdatePackage{
+		{Name: tokens, InstalledVersion: "7.7.1", FixedVersion: "7.7.2"},
+		{Name: "Microsoft.IdentityModel.Protocols", InstalledVersion: "6.1.0", FixedVersion: "8.0.3"},
+	} {
+		_, err = ExpandLockstepFamilies(utils.DotNetPackages, append(rows, other), installed, nil, cmp, utils.PatchTypeMajor)
+		require.ErrorContains(t, err, "conflicting target versions")
+	}
+}
+
 func TestLockstepHonorsSiblingPatchLevel(t *testing.T) {
 	updates := unversioned.LangUpdatePackages{{Name: "System.IdentityModel.Tokens.Jwt", InstalledVersion: "7.4.0", FixedVersion: "7.4.1"}}
 	inventory := map[string]string{"Microsoft.IdentityModel.Tokens": "7.1.0"}

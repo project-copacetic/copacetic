@@ -74,11 +74,7 @@ type LockstepPlanResult struct {
 	AddedSiblings []string
 }
 
-// versionMajorLine extracts the leading major version token (e.g., "7" from
-// "7.1.3" or "v7.1.3-preview.1") so curated lockstep expansion only aligns
-// siblings on the same major version line (preventing unrelated packages under
-// the same prefix like Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9
-// from being pulled to 7.1.3).
+// versionMajorLine returns the normalized NuGet major, including for prereleases.
 func versionMajorLine(v string) string {
 	v = strings.TrimSpace(strings.TrimPrefix(v, "v"))
 	if v == "" {
@@ -94,12 +90,9 @@ func versionMajorLine(v string) string {
 // Rules:
 //   - Only curated loose-metadata families (such as Microsoft.IdentityModel.*)
 //     trigger expansion—never blind prefix matching.
-//   - If two updates in the same family and major line request different target
-//     versions, return an error rather than creating a mixed-version runtime crash.
-//   - If a sibling installed in the environment shares the same major version
-//     line as the planned update and is missing from the update list (and not
-//     explicitly excluded via excludedNames or FixedVersion == ""), add it to
-//     ExpandedUpdates at the family's target version so the family moves together.
+//   - Updates starting or ending on the same major line must agree on a target.
+//   - Align siblings on the triggering package's installed major, respecting
+//     explicit exclusions and the patch-level limit on each sibling.
 //   - If a sibling is already at a higher version than the planned target,
 //     refuse with a clear error instead of downgrading it.
 func ExpandLockstepFamilies(
@@ -141,88 +134,71 @@ func ExpandLockstepFamilies(
 		if fam.pkgType != pkgType {
 			continue
 		}
-		type majorTarget struct {
-			version string
-			source  unversioned.UpdatePackage
+		installedMajors := make(map[string]string)
+		var siblings []string
+		for name, version := range installed {
+			if fam.matches(pkgType, name) {
+				installedMajors[strings.ToLower(name)] = versionMajorLine(version)
+				siblings = append(siblings, name)
+			}
 		}
-		targetsByMajor := make(map[string]majorTarget)
-		var majorLines []string
+
+		// A 7 -> 8 update must take its 7.x siblings with it. Also reject
+		// conflicting pins from different lines converging on the same major.
+		byInstalled := make(map[string]*unversioned.UpdatePackage)
+		byTarget := make(map[string]*unversioned.UpdatePackage)
 		for j := range updates {
 			u := &updates[j]
 			if u.FixedVersion == "" || !fam.matches(pkgType, u.Name) {
 				continue
 			}
-			majorLine := versionMajorLine(u.FixedVersion)
-			if existing, ok := targetsByMajor[majorLine]; !ok {
-				targetsByMajor[majorLine] = majorTarget{version: u.FixedVersion, source: *u}
-				majorLines = append(majorLines, majorLine)
-			} else if nugetVersionKey(existing.version) != nugetVersionKey(u.FixedVersion) {
-				return nil, fmt.Errorf("lockstep family %s (major %s) has conflicting target versions: %s wants %s, %s wants %s",
-					fam.id, majorLine, existing.source.Name, existing.version, u.Name, u.FixedVersion)
+			from := installedMajors[strings.ToLower(u.Name)]
+			if from == "" {
+				from = versionMajorLine(u.InstalledVersion)
+			}
+			to := versionMajorLine(u.FixedVersion)
+			for _, prior := range []*unversioned.UpdatePackage{byInstalled[from], byTarget[to]} {
+				if prior != nil && nugetVersionKey(prior.FixedVersion) != nugetVersionKey(u.FixedVersion) {
+					return nil, fmt.Errorf("lockstep family %s has conflicting target versions: %s wants %s, %s wants %s",
+						fam.id, prior.Name, prior.FixedVersion, u.Name, u.FixedVersion)
+				}
+			}
+			byTarget[to] = u
+			if from != "" {
+				byInstalled[from] = u
 			}
 		}
-		if len(majorLines) == 0 {
-			continue
-		}
-		sort.Strings(majorLines)
 
-		// Find all installed siblings in this family on the same major version
-		// line and align them.
-		instNames := make([]string, 0, len(installed))
-		for name := range installed {
-			instNames = append(instNames, name)
-		}
-		sort.Strings(instNames)
-
-		for _, targetMajor := range majorLines {
-			mt := targetsByMajor[targetMajor]
-			familyTarget := mt.version
-			familySource := mt.source
-
-			for _, sibName := range instNames {
-				if !fam.matches(pkgType, sibName) {
-					continue
-				}
-				if plannedByName[strings.ToLower(sibName)] {
-					continue
-				}
-				if skippedNames[strings.ToLower(sibName)] {
-					// Respect explicit exclusions / patch-level skips: never re-add
-					// a sibling that was intentionally excluded from patching.
-					continue
-				}
-				sibInstalled := installed[sibName]
-				if nugetVersionKey(sibInstalled) == nugetVersionKey(familyTarget) {
-					continue
-				}
-				if targetMajor != "" && versionMajorLine(sibInstalled) != targetMajor {
-					// Sibling is on a different major version line (e.g.
-					// Microsoft.IdentityModel.Clients.ActiveDirectory 5.2.9 vs
-					// Microsoft.IdentityModel.Tokens 7.1.3): do not pull it across
-					// major versions.
-					continue
-				}
-				if cmp.IsValid != nil && cmp.LessThan != nil &&
-					cmp.IsValid(sibInstalled) && cmp.IsValid(familyTarget) &&
-					cmp.LessThan(familyTarget, sibInstalled) {
-					return nil, fmt.Errorf("lockstep family %s: refusing to downgrade sibling %s from %s to %s",
-						fam.id, sibName, sibInstalled, familyTarget)
-				}
-				if report.SelectOptimalVersionForAdvisories(sibInstalled, []string{familyTarget}, patchLevel) == "" {
-					return nil, fmt.Errorf("lockstep family %s: %s %s -> %s exceeds the library patch level", fam.id, sibName, sibInstalled, familyTarget)
-				}
-				sibUpdate := unversioned.UpdatePackage{
-					Name:             sibName,
-					InstalledVersion: sibInstalled,
-					FixedVersion:     familyTarget,
-					Type:             pkgType,
-					Class:            utils.LangPackages,
-					PkgPath:          familySource.PkgPath,
-				}
-				expanded = append(expanded, sibUpdate)
-				plannedByName[strings.ToLower(sibName)] = true
-				addedSiblings = append(addedSiblings, sibName)
+		sort.Strings(siblings)
+		for _, sibName := range siblings {
+			key := strings.ToLower(sibName)
+			source := byInstalled[installedMajors[key]]
+			if source == nil || plannedByName[key] || skippedNames[key] {
+				continue
 			}
+			sibInstalled, familyTarget := installed[sibName], source.FixedVersion
+			if nugetVersionKey(sibInstalled) == nugetVersionKey(familyTarget) {
+				continue
+			}
+			if cmp.IsValid != nil && cmp.LessThan != nil &&
+				cmp.IsValid(sibInstalled) && cmp.IsValid(familyTarget) &&
+				cmp.LessThan(familyTarget, sibInstalled) {
+				return nil, fmt.Errorf("lockstep family %s: refusing to downgrade sibling %s from %s to %s",
+					fam.id, sibName, sibInstalled, familyTarget)
+			}
+			if report.SelectOptimalVersionForAdvisories(sibInstalled, []string{familyTarget}, patchLevel) == "" {
+				return nil, fmt.Errorf("lockstep family %s: %s %s -> %s exceeds the library patch level", fam.id, sibName, sibInstalled, familyTarget)
+			}
+			expanded = append(expanded, unversioned.UpdatePackage{
+				Name:             sibName,
+				InstalledVersion: sibInstalled,
+				FixedVersion:     familyTarget,
+				Type:             pkgType,
+				Class:            utils.LangPackages,
+				PkgPath:          source.PkgPath,
+			})
+			plannedByName[key] = true
+			addedSiblings = append(addedSiblings, sibName)
 		}
 	}
 
