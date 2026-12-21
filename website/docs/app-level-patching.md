@@ -593,7 +593,9 @@ Copa generates correct metadata by using `dotnet publish` in an SDK container an
 
 **Validation**: Copa verifies that patched DLLs are successfully copied to the app directory. The updated `deps.json` is verified to contain the new package versions. However, runtime compatibility is not tested.
 
-**Package alignment**: In each application manifest, Copa may align installed `Microsoft.IdentityModel.*` and `System.IdentityModel.Tokens.Jwt` siblings on the same major line. It excludes the independently versioned `Microsoft.IdentityModel.Clients.ActiveDirectory`. If alignment requires a downgrade, conflicting target versions, or a change beyond the allowed patch level, Copa rejects the batch. For example, `patch` cannot align a 7.1.0 sibling with a 7.4.1 target.
+**Package alignment**: Within each application manifest, Copa groups `System.IdentityModel.Tokens.Jwt` and `Microsoft.IdentityModel.*` packages by their **installed** major version. For example, with `--library-patch-level major`, upgrading JWT from 7.7.1 to 8.0.2 also moves its installed 7.x siblings to 8.0.2, even if the report lists only JWT. Copa leaves excluded packages and the independently versioned `Microsoft.IdentityModel.Clients.ActiveDirectory` untouched.
+
+Copa rejects the batch if alignment requires a downgrade, conflicting target versions, or a change beyond the allowed patch level. For example, `patch` cannot align a 7.1.0 sibling with a 7.4.1 target.
 
 **Ignore Errors**: Use `--ignore-errors` to continue patching even if some packages fail. This is useful when:
 - Some packages have dependency conflicts
