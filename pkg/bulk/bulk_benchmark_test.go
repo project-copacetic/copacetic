@@ -128,12 +128,12 @@ func BenchmarkDiscoverExistingPatchTags(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		got, err := discoverExistingPatchTags("example.com/team/app", baseTag)
+		got, err := discoverExistingPatchTags("example.com/team/app", baseTag, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if len(got) != 10000 {
-			b.Fatalf("expected 10000 tags, got %d", len(got))
+		if len(got.revisions) != 10000 {
+			b.Fatalf("expected 10000 tags, got %d", len(got.revisions))
 		}
 	}
 }
@@ -162,7 +162,10 @@ func BenchmarkBuildReportIndex(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		idx := buildReportIndex(dir)
+		idx, err := buildReportIndex(dir)
+		if err != nil {
+			b.Fatal(err)
+		}
 		if len(idx.refs) != 200 {
 			b.Fatalf("expected 200 indexed refs, got %d", len(idx.refs))
 		}
@@ -172,17 +175,16 @@ func BenchmarkBuildReportIndex(b *testing.B) {
 func BenchmarkReportIndexLookup(b *testing.B) {
 	withBenchmarkLogger(b)
 
-	idx := &reportIndex{refs: make(map[string]string, 10000)}
+	idx := &reportIndex{refs: make(map[string][]string, 10000)}
 	for i := 0; i < 10000; i++ {
-		idx.refs[fmt.Sprintf("example.com/team/app:%d", i)] = fmt.Sprintf("/reports/%d.json", i)
+		idx.refs[fmt.Sprintf("example.com/team/app:%d", i)] = []string{fmt.Sprintf("/reports/%d.json", i)}
 	}
 	lookupRef := "example.com/team/app:9999"
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		path, ok := idx.lookup(lookupRef)
-		if !ok || path == "" {
+		if len(idx.lookup(lookupRef)) != 1 {
 			b.Fatal("expected lookup hit")
 		}
 	}

@@ -141,7 +141,7 @@ func TestMatchOverride(t *testing.T) {
 		{
 			name:       "partial name should not match (security: avoid prefix attacks)",
 			repository: "malicious/timberio/vector",
-			wantFound:  true, // suffix "timberio/vector" does match
+			wantFound:  false,
 		},
 	}
 

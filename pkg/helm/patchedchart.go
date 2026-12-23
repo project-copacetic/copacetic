@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/distribution/reference"
 )
 
 type ImageMapping struct {
@@ -23,44 +26,100 @@ type ValuePathMapping struct {
 	TagPath        string
 	RegistryPath   string
 	FullReference  bool
+	// Prefix is the part of the image name that the chart adds in front of the
+	// value at RepositoryPath, such as a global registry.
+	Prefix string
 }
 
+// ResolveImageValuePaths finds every place in the chart values that sets one of
+// the images, which are named as the chart renders them. explicitPaths adds a
+// place, by repository, that cannot be detected.
 func ResolveImageValuePaths(chartValues map[string]interface{}, images []ChartImage, explicitPaths map[string]string) ([]ValuePathMapping, error) {
 	candidates := findRepositoryPaths(chartValues, "")
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].path < candidates[j].path })
 	result := make([]ValuePathMapping, 0, len(images))
+	owners := make(map[string]string)
 	for _, image := range images {
-		if explicitPath, found := matchExplicitPath(image.Repository, explicitPaths); found {
-			candidate, ok := candidateAtPath(candidates, explicitPath)
-			if !ok {
-				candidate = repositoryCandidate{path: explicitPath + ".repository", tagPath: explicitPath + ".tag"}
+		imageRef := image.Repository + ":" + image.Tag
+		otherTags := otherRenderedTags(images, image)
+		locations, exact := imageLocations(candidates, image, otherTags)
+		if path, found := matchRepositoryKey(image.Repository, explicitPaths); found {
+			explicit, detected := candidateAtPath(candidates, path)
+			if !detected {
+				explicit = repositoryCandidate{path: path + ".repository", tagPath: path + ".tag"}
 			}
-			result = append(result, candidate.mapping(image))
-			continue
-		}
-		bestScore := 0
-		var best []repositoryCandidate
-		for _, candidate := range candidates {
-			score := candidate.matchScore(image)
-			if score > bestScore {
-				bestScore, best = score, []repositoryCandidate{candidate}
-			} else if score > 0 && score == bestScore {
-				best = append(best, candidate)
+			// The path belongs to the tag it holds, or else to a tag that has no
+			// place of its own.
+			_, holdsOtherTag := otherTags[explicit.tag]
+			switch {
+			case holdsOtherTag:
+			case !exact:
+				locations = []repositoryCandidate{explicit}
+			case (explicit.tag == image.Tag || len(otherTags) == 0) && !slices.Contains(locations, explicit):
+				locations = append(locations, explicit)
 			}
 		}
-		if len(best) == 0 {
-			return nil, fmt.Errorf("could not detect values path for image %q; set overrides.valuePath", image.Repository+":"+image.Tag)
+		if len(locations) == 0 {
+			return nil, fmt.Errorf("could not detect values path for image %q; set overrides.valuePath", imageRef)
 		}
-		if len(best) > 1 {
-			paths := make([]string, len(best))
-			for i := range best {
-				paths[i] = best[i].path
+		// Only the image's own tag shows that several places hold the same image.
+		for i := range locations {
+			if !exact && (locations[i].value != locations[0].value || locations[i].tag != locations[0].tag) {
+				return nil, fmt.Errorf("ambiguous values paths for image %q: %s; set overrides.valuePath", imageRef, joinPaths(locations))
 			}
-			return nil, fmt.Errorf("ambiguous values paths for image %q: %s; set overrides.valuePath", image.Repository+":"+image.Tag, strings.Join(paths, ", "))
+			path := locations[i].path
+			if owner, taken := owners[path]; taken {
+				return nil, fmt.Errorf("ambiguous values path %s: it would be set for both %q and %q", path, owner, imageRef)
+			}
+			owners[path] = imageRef
+			result = append(result, locations[i].mapping(image))
 		}
-		result = append(result, best[0].mapping(image))
 	}
 	return result, nil
+}
+
+// imageLocations returns the places that hold the image. exact is false if none
+// has the image's tag, as when the chart supplies a default for an empty tag.
+func imageLocations(candidates []repositoryCandidate, image ChartImage, otherTags map[string]struct{}) (locations []repositoryCandidate, exact bool) {
+	for _, exact := range []bool{true, false} {
+		for _, matches := range []func(string, string) bool{sameRepository, samePathInOtherRegistry} {
+			var found []repositoryCandidate
+			for _, candidate := range candidates {
+				if !matches(image.Repository, candidate.value) || exact != (candidate.tag == image.Tag) {
+					continue
+				}
+				// A complete reference, or another rendered image's tag, is not
+				// a default that the chart replaced with this image's tag.
+				if _, holdsOtherTag := otherTags[candidate.tag]; !exact && (candidate.fullReference || holdsOtherTag) {
+					continue
+				}
+				found = append(found, candidate)
+			}
+			if len(found) > 0 {
+				return found, exact
+			}
+		}
+	}
+	return nil, false
+}
+
+// otherRenderedTags returns the other tags of the image's repository among images.
+func otherRenderedTags(images []ChartImage, image ChartImage) map[string]struct{} {
+	tags := make(map[string]struct{})
+	for _, other := range images {
+		if other.Tag != image.Tag && sameRepository(other.Repository, image.Repository) {
+			tags[other.Tag] = struct{}{}
+		}
+	}
+	return tags
+}
+
+func joinPaths(candidates []repositoryCandidate) string {
+	paths := make([]string, len(candidates))
+	for i := range candidates {
+		paths[i] = candidates[i].path
+	}
+	return strings.Join(paths, ", ")
 }
 
 type repositoryCandidate struct {
@@ -69,25 +128,15 @@ type repositoryCandidate struct {
 }
 
 func (candidate *repositoryCandidate) mapping(image ChartImage) ValuePathMapping {
-	return ValuePathMapping{
+	mapping := ValuePathMapping{
 		ImageRepo: image.Repository, ImageTag: image.Tag,
 		RepositoryPath: candidate.path, TagPath: candidate.tagPath,
 		RegistryPath: candidate.registryPath, FullReference: candidate.fullReference,
 	}
-}
-
-func (candidate *repositoryCandidate) matchScore(image ChartImage) int {
-	if !imageMatchesValue(image.Repository, candidate.value) {
-		return 0
+	if prefix, ok := strings.CutSuffix(image.Repository, "/"+candidate.value); ok && candidate.registryPath == "" {
+		mapping.Prefix = prefix
 	}
-	score := 1
-	if image.Repository == candidate.value {
-		score = 3
-	}
-	if candidate.tag != "" && candidate.tag == image.Tag {
-		score += 4
-	}
-	return score
+	return mapping
 }
 
 func findRepositoryPaths(values map[string]interface{}, prefix string) []repositoryCandidate {
@@ -96,18 +145,32 @@ func findRepositoryPaths(values map[string]interface{}, prefix string) []reposit
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	pathOf := func(key string) string {
+		if prefix == "" {
+			return key
+		}
+		return prefix + "." + key
+	}
 	var results []repositoryCandidate
 	for _, key := range keys {
 		value := values[key]
-		currentPath := key
-		if prefix != "" {
-			currentPath = prefix + "." + key
-		}
+		currentPath := pathOf(key)
 		if key == "image" {
 			if imageRef, ok := value.(string); ok && imageRef != "" {
 				repo, tag, err := parseImageRef(imageRef)
 				if err == nil {
-					results = append(results, repositoryCandidate{path: currentPath, value: repo, tag: tag, fullReference: true})
+					candidate := repositoryCandidate{path: currentPath, value: repo, tag: tag, fullReference: true}
+					// An untagged image takes its tag from a value beside it, if there is one.
+					if repo == imageRef {
+						for _, tagKey := range []string{"imageTag", "tag"} {
+							if tag, ok := values[tagKey].(string); ok {
+								candidate.tag, candidate.tagPath, candidate.fullReference = tag, pathOf(tagKey), false
+								break
+							}
+						}
+					}
+					candidate.setRegistry(values, pathOf("registry"))
+					results = append(results, candidate)
 				}
 			}
 		}
@@ -125,16 +188,20 @@ func findRepositoryPaths(values map[string]interface{}, prefix string) []reposit
 				candidate.tag = tag
 				candidate.tagPath = currentPath + ".tag"
 			}
-			if registry, ok := child["registry"].(string); ok && registry != "" {
-				candidate.value = strings.TrimSuffix(registry, "/") + "/" + imageRepo
-				candidate.registryPath = currentPath + ".registry"
-			}
+			candidate.setRegistry(child, currentPath+".registry")
 			results = append(results, candidate)
 			break
 		}
 		results = append(results, findRepositoryPaths(child, currentPath)...)
 	}
 	return results
+}
+
+func (candidate *repositoryCandidate) setRegistry(values map[string]interface{}, path string) {
+	if registry, ok := values["registry"].(string); ok && registry != "" {
+		candidate.value = strings.TrimSuffix(registry, "/") + "/" + candidate.value
+		candidate.registryPath = path
+	}
 }
 
 func candidateAtPath(candidates []repositoryCandidate, path string) (repositoryCandidate, bool) {
@@ -145,27 +212,6 @@ func candidateAtPath(candidates []repositoryCandidate, path string) (repositoryC
 		}
 	}
 	return repositoryCandidate{}, false
-}
-
-func imageMatchesValue(imageRepo, valueRepo string) bool {
-	return imageRepo == valueRepo || strings.HasSuffix(imageRepo, "/"+valueRepo) || strings.HasSuffix(valueRepo, "/"+imageRepo)
-}
-
-func matchExplicitPath(imageRepo string, explicitPaths map[string]string) (string, bool) {
-	if path, ok := explicitPaths[imageRepo]; ok {
-		return path, true
-	}
-	keys := make([]string, 0, len(explicitPaths))
-	for key := range explicitPaths {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if MatchRepositoryPattern(imageRepo, key) {
-			return explicitPaths[key], true
-		}
-	}
-	return "", false
 }
 
 // BuildPatchedChart creates local wrapper chart files and embeds the original archive.
@@ -205,26 +251,40 @@ type (
 func buildOverrideValues(subchartName string, mappings []ImageMapping, valuePaths []ValuePathMapping) (map[string]interface{}, error) {
 	lookup := make(map[imageMappingKey]ImageMapping, len(mappings))
 	for _, mapping := range mappings {
-		lookup[imageMappingKey{mapping.OriginalRepo, mapping.OriginalTag}] = mapping
+		lookup[imageMappingKey{CanonicalRepository(mapping.OriginalRepo), mapping.OriginalTag}] = mapping
 	}
 	subchartValues := make(map[string]interface{})
-	for _, valuePath := range valuePaths {
-		patched, found := findPatchedMapping(valuePath.ImageRepo, valuePath.ImageTag, lookup)
+	for i := range valuePaths {
+		valuePath := &valuePaths[i]
+		patched, found := lookup[imageMappingKey{CanonicalRepository(valuePath.ImageRepo), valuePath.ImageTag}]
 		if !found {
 			return nil, fmt.Errorf("no patched mapping found for image %q", valuePath.ImageRepo+":"+valuePath.ImageTag)
 		}
-		if valuePath.FullReference {
-			setNestedValue(subchartValues, valuePath.RepositoryPath, patched.PatchedRepo+":"+patched.PatchedTag)
-			continue
-		}
-		if valuePath.TagPath == "" {
+		if !valuePath.FullReference && valuePath.TagPath == "" {
 			return nil, fmt.Errorf("no writable tag path found for image %q", valuePath.ImageRepo+":"+valuePath.ImageTag)
 		}
 		repository := patched.PatchedRepo
-		if valuePath.RegistryPath != "" {
-			registry, remainder := splitRegistry(patched.PatchedRepo)
-			setNestedValue(subchartValues, valuePath.RegistryPath, registry)
+		switch {
+		case valuePath.RegistryPath != "":
+			named, err := reference.ParseNormalizedNamed(patched.PatchedRepo)
+			if err != nil {
+				return nil, fmt.Errorf("invalid patched repository %q: %w", patched.PatchedRepo, err)
+			}
+			setNestedValue(subchartValues, valuePath.RegistryPath, reference.Domain(named))
+			repository = reference.Path(named)
+		case valuePath.Prefix != "":
+			remainder, ok := strings.CutPrefix(patched.PatchedRepo, valuePath.Prefix+"/")
+			if !ok {
+				remainder, ok = strings.CutPrefix(CanonicalRepository(patched.PatchedRepo), valuePath.Prefix+"/")
+			}
+			if !ok {
+				return nil, fmt.Errorf("values path %s cannot point to %q because the chart puts %q in front of it", valuePath.RepositoryPath, patched.PatchedRepo, valuePath.Prefix)
+			}
 			repository = remainder
+		}
+		if valuePath.FullReference {
+			setNestedValue(subchartValues, valuePath.RepositoryPath, repository+":"+patched.PatchedTag)
+			continue
 		}
 		setNestedValue(subchartValues, valuePath.RepositoryPath, repository)
 		setNestedValue(subchartValues, valuePath.TagPath, patched.PatchedTag)
@@ -260,26 +320,6 @@ func sanitizeRepository(repository string) (string, error) {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed.String(), nil
-}
-
-func findPatchedMapping(imageRepo, imageTag string, lookup map[imageMappingKey]ImageMapping) (ImageMapping, bool) {
-	if mapping, ok := lookup[imageMappingKey{imageRepo, imageTag}]; ok {
-		return mapping, true
-	}
-	for key, mapping := range lookup {
-		if key.tag == imageTag && imageMatchesValue(imageRepo, key.repository) {
-			return mapping, true
-		}
-	}
-	return ImageMapping{}, false
-}
-
-func splitRegistry(repository string) (string, string) {
-	first, remainder, found := strings.Cut(repository, "/")
-	if found && (strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost") {
-		return first, remainder
-	}
-	return "", repository
 }
 
 func setNestedValue(m map[string]interface{}, path string, value interface{}) {
