@@ -3,6 +3,8 @@ package bulk
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +20,9 @@ import (
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/helm"
+	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
@@ -411,6 +415,7 @@ func runConfig(ctx context.Context, config *PatchConfig, opts *types.Options) er
 	failCollisions(jobs, func(j *patchJob) imageRef { return j.base })
 	forEachPendingJob(jobs, func(j *patchJob) { evaluateJob(ctx, j, reports, opts) })
 	failCollisions(jobs, func(j *patchJob) imageRef { return j.output })
+	failPlatformTagCollisions(ctx, jobs)
 	outputs := newJobOutputs(jobs, opts)
 	forEachPendingJob(jobs, func(j *patchJob) { runJob(ctx, j, reports, outputs, opts) })
 
@@ -557,6 +562,62 @@ func failCollisions(jobs []*patchJob, destination func(*patchJob) imageRef) {
 	}
 }
 
+// failPlatformTagCollisions fails pending jobs that write each other's images
+// through the tags of single platforms: patching a multi-platform image as "7.0"
+// also writes "7.0-amd64" and so on. A pending job must not replace the existing
+// image of a skipped job either.
+func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
+	type collision struct{ multi, other *patchJob }
+	var collisions []collision
+	for _, multi := range jobs {
+		if multi.done() {
+			continue
+		}
+		repo := helm.CanonicalRepository(multi.output.repo)
+		var targets *patchTargets
+		for _, other := range jobs {
+			written := other.output
+			if other.done() {
+				written = other.latest
+			}
+			if other == multi || other.status == statusFailed || helm.CanonicalRepository(written.repo) != repo || !mayBePlatformTag(written.tag, multi.output.tag) {
+				continue
+			}
+			// Only now does it matter whether the image has several platforms.
+			if targets == nil {
+				found, err := findPatchTargets(ctx, multi.source.String(), multi.platforms)
+				if err != nil {
+					multi.fail(fmt.Errorf("cannot tell whether %s would be replaced by an image for one platform of %s: %w", written, multi.source, err))
+					break
+				}
+				targets = &found
+			}
+			writes := func(platform ocispec.Platform) bool { return patch.ArchTag(multi.output.tag, &platform) == written.tag }
+			if !targets.single && slices.ContainsFunc(targets.platforms, writes) {
+				collisions = append(collisions, collision{multi, other})
+			}
+		}
+	}
+	for _, c := range collisions {
+		written := c.other.output
+		if c.other.done() && c.other.status != statusFailed {
+			written = c.other.latest
+		}
+		err := fmt.Errorf("%s has several platforms, and the image for one of them would be written to %s, which is the patched image of %s; give each its own target.registry or target.tag",
+			c.multi.source, written, c.other.source)
+		c.multi.fail(err)
+		if !c.other.done() {
+			c.other.fail(err)
+		}
+	}
+}
+
+// mayBePlatformTag reports whether tag can name one platform of an image patched as
+// base. It includes the amd64 levels, such as "<base>-amd64-v2".
+func mayBePlatformTag(tag, base string) bool {
+	return isArchSpecificTag(tag, base) || strings.HasPrefix(tag, base+"-amd64-")
+}
+
 // forEachPendingJob runs fn for every job that has no outcome yet.
 func forEachPendingJob(jobs []*patchJob, fn func(*patchJob)) {
 	var group errgroup.Group
@@ -589,7 +650,9 @@ func evaluateJob(ctx context.Context, j *patchJob, reports *reportIndex, opts *t
 		j.output = j.base
 		return
 	}
-	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, j.platforms)
+	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, func() (patchTargets, error) {
+		return findPatchTargets(ctx, j.source.String(), j.platforms)
+	})
 	if latest := latestPatchTag(existing.revisions); latest != "" {
 		j.latest = imageRef{repo: j.base.repo, tag: latest}
 	}
@@ -638,6 +701,13 @@ type jobOutputs struct {
 	names       map[*patchJob]string // empty for a run with a single job
 }
 
+const (
+	// maxOutputNameLength keeps a name below the 255 bytes that file systems allow,
+	// with room for what is added to it.
+	maxOutputNameLength = 220
+	minOutputNameLength = 40
+)
+
 func newJobOutputs(jobs []*patchJob, opts *types.Options) *jobOutputs {
 	outputs := &jobOutputs{ociDir: opts.OCIDir, vex: opts.Output}
 	if len(jobs) < 2 {
@@ -645,11 +715,17 @@ func newJobOutputs(jobs []*patchJob, opts *types.Options) *jobOutputs {
 	}
 	outputs.names = make(map[*patchJob]string, len(jobs))
 	used := make(map[string]struct{}, len(jobs))
+	limit := max(maxOutputNameLength-len(filepath.Base(opts.Output)), minOutputNameLength)
 	for _, j := range jobs {
 		if j.done() {
 			continue
 		}
 		name := strings.NewReplacer("/", "_", ":", "_").Replace(j.output.String())
+		if len(name) > limit {
+			sum := sha256.Sum256([]byte(j.output.String()))
+			hash := hex.EncodeToString(sum[:8])
+			name = name[:limit-len(hash)-1] + "_" + hash
+		}
 		for _, taken := used[name]; taken; _, taken = used[name] {
 			name += "_"
 		}

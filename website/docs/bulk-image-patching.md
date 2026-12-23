@@ -187,7 +187,7 @@ copa patch --config ./copa-bulk-config.yaml --oci-dir ./out
 Restrictions in bulk mode:
 
 - `--config` cannot be combined with `--image`, `--tag`, or the CLI `--chisel-release` flag. Put Chisel release defaults and overrides in the YAML.
-- If a run has more than one image, each gets its own output, named after its patched reference with `/` and `:` replaced by `_`. `--oci-dir ./out` writes `./out/ghcr.io_myorg_nginx_1.25.3-patched/`, and `--output vex.json` writes `vex-ghcr.io_myorg_nginx_1.25.3-patched.json`. With one image, the paths are used as given.
+- If a run has more than one image, each gets its own output, named after its patched reference with `/` and `:` replaced by `_`. `--oci-dir ./out` writes `./out/ghcr.io_myorg_nginx_1.25.3-patched/`, and `--output vex.json` writes `vex-ghcr.io_myorg_nginx_1.25.3-patched.json`. A long name is shortened and ends in a hash instead. With one image, the paths are used as given.
 - Global flags like `--push`, `--timeout`, `--ignore-errors`, `--oci-dir`, `--compression`, and `--force-compression` apply to every job defined by the config. `--push` and `--oci-dir` cannot be used together.
 
 ## Behavior and Output
@@ -295,7 +295,9 @@ The skip detection feature works with **any scanner that Copa supports** through
 - Native format: `--scanner=native`
 - Custom plugins: `--scanner=custom-plugin`
 
-Copa parses the vulnerability reports you provide, making it scanner-agnostic. This maintains separation of concerns: you control when and how scanning happens, Copa focuses on patching.
+Copa matches a report to an image by the top-level `ArtifactName` field of its JSON file, whatever the scanner. Trivy writes this field. For the native format or a custom plugin, add it to the file, for example `"ArtifactName": "nginx:1.25.3"`. Copa ignores a report without it and logs a warning, so OS packages of the image are then all updated, and library patching fails.
+
+This maintains separation of concerns: you control when and how scanning happens, Copa focuses on patching.
 
 ### Tag Versioning
 
@@ -326,7 +328,8 @@ If Copa cannot determine whether to skip (e.g., report not found, parse errors),
 
 **Fail-open scenarios:**
 - `-r` not provided → always patches
-- No report names the patched image, or none covers one of the image's configured `platforms` → proceeds with patching
+- No report names the patched image, or none covers one of the platforms to patch → proceeds with patching. These are the configured `platforms`, or else every platform of the image that Copa can patch
+- A report says nothing about the selected package types, for example because it has no OS information and only OS packages are patched → proceeds with patching
 - Report parsing fails → proceeds with patching, logs warning
 
 A `-r` path that does not exist is an error.

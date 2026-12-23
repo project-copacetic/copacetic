@@ -1,6 +1,8 @@
 package bulk
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -9,8 +11,11 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
 func TestDiscoverExistingPatchTags(t *testing.T) {
@@ -709,7 +714,9 @@ func TestEvaluatePatchAction(t *testing.T) {
 
 			existing, err := discoverExistingPatchTags(tt.repo, tt.baseTag, nil)
 			require.NoError(t, err)
-			result := evaluatePatchAction(tt.repo, existing, tt.scanner, tt.reports, "os", "patch", nil)
+			result := evaluatePatchAction(tt.repo, existing, tt.scanner, tt.reports, "os", "patch", func() (patchTargets, error) {
+				return patchTargets{platforms: []ocispec.Platform{{OS: linuxOS, Architecture: "amd64"}}, single: true}, nil
+			})
 
 			assert.Equal(t, tt.expectedSkip, result.ShouldSkip, "ShouldSkip mismatch")
 			assert.Equal(t, tt.expectedReason, result.Reason, "Reason mismatch")
@@ -728,30 +735,68 @@ func TestEvaluatePatchAction(t *testing.T) {
 	}
 }
 
-func TestSkipNeedsAReportOfEverySelectedPlatform(t *testing.T) {
+func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 	dir := t.TempDir()
-	clean := func(arch string) string {
-		path := filepath.Join(dir, arch+".json")
-		report := fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1-patched","Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"architecture":%q,"os":"linux"}},"Results":[]}`, arch)
-		require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+	report := func(name, metadata string) string {
+		path := filepath.Join(dir, name+".json")
+		require.NoError(t, os.WriteFile(path, []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1-patched","Metadata":{`+metadata+`},"Results":[]}`), 0o600))
 		return path
 	}
-	amd64, arm64 := clean("amd64"), clean("arm64")
+	const debian = `"OS":{"Family":"debian","Name":"12"},`
+	amd64 := report("amd64", debian+`"ImageConfig":{"architecture":"amd64","os":"linux"}`)
+	arm64 := report("arm64", debian+`"ImageConfig":{"architecture":"arm64","os":"linux"}`)
+	windows := report("windows", `"ImageConfig":{"architecture":"amd64","os":"windows"}`)
+	noOS := report("no-os", `"ImageConfig":{"architecture":"amd64","os":"linux"}`)
+	noPlatform := report("no-platform", `"OS":{"Family":"debian","Name":"12"}`)
+
+	platform := func(os, arch string) types.PatchPlatform {
+		return types.PatchPlatform{Platform: ocispec.Platform{OS: os, Architecture: arch}}
+	}
+	one := []types.PatchPlatform{platform("linux", "amd64")}
+	two := []types.PatchPlatform{platform("linux", "amd64"), platform("linux", "arm64")}
 	existing := existingPatchTags{revisions: []string{"1-patched"}, next: "1-patched-1"}
 	for _, tt := range []struct {
 		name     string
+		image    []types.PatchPlatform // nil if they cannot be discovered
 		reports  []string
 		selected []string
+		pkgTypes string
 		want     bool
 	}{
-		{"no selection", []string{amd64}, nil, true},
-		{"other platform", []string{amd64}, []string{"linux/arm64"}, false},
-		{"one of two", []string{amd64}, []string{"linux/amd64", "linux/arm64"}, false},
-		{"both", []string{amd64, arm64}, []string{"linux/amd64", "linux/arm64/v8"}, true},
+		{name: "single platform", image: one, reports: []string{amd64}, want: true},
+		{name: "single platform, unnamed", image: one, reports: []string{noPlatform}, want: true},
+		{name: "one of two without a selection", image: two, reports: []string{amd64}},
+		{name: "one of two, unnamed", image: two, reports: []string{noPlatform}},
+		{name: "both", image: two, reports: []string{amd64, arm64}, want: true},
+		{name: "the selected one", image: two, reports: []string{amd64}, selected: []string{"linux/amd64"}, want: true},
+		{name: "another than selected", image: two, reports: []string{amd64}, selected: []string{"linux/arm64/v8"}},
+		{name: "one of two selected", image: two, reports: []string{amd64}, selected: []string{"linux/amd64", "linux/arm64"}},
+		{name: "selected platform is missing", image: two, reports: []string{amd64}, selected: []string{"linux/s390x"}},
+		{name: "preserved platforms need no report", image: append([]types.PatchPlatform{platform("windows", "amd64"), platform("linux", "mips64le")}, one...), reports: []string{amd64}, want: true},
+		{name: "amd64 level", image: append([]types.PatchPlatform{{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64", Variant: "v2"}}}, one...), reports: []string{amd64}},
+		{name: "Windows report", image: two, reports: []string{windows}, selected: []string{"linux/amd64"}, pkgTypes: "library"},
+		{name: "no OS packages examined", image: one, reports: []string{noOS}},
+		{name: "language-only image", image: one, reports: []string{noOS}, pkgTypes: "os,library", want: true},
+		{name: "unknown platforms", reports: []string{amd64}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			discover := discoverPlatforms
+			t.Cleanup(func() { discoverPlatforms = discover })
+			discoverPlatforms = func(context.Context, string) ([]types.PatchPlatform, error) {
+				if tt.image == nil {
+					return nil, errors.New("503 from registry")
+				}
+				return tt.image, nil
+			}
+			pkgTypes := tt.pkgTypes
+			if pkgTypes == "" {
+				pkgTypes = "os"
+			}
 			index := &reportIndex{refs: map[string][]string{"r.io/app:1-patched": tt.reports}}
-			assert.Equal(t, tt.want, evaluatePatchAction("r.io/app", existing, "trivy", index, "os", "patch", tt.selected).ShouldSkip)
+			got := evaluatePatchAction("r.io/app", existing, "trivy", index, pkgTypes, "patch", func() (patchTargets, error) {
+				return findPatchTargets(t.Context(), "r.io/app:1", tt.selected)
+			})
+			assert.Equal(t, tt.want, got.ShouldSkip)
 		})
 	}
 }

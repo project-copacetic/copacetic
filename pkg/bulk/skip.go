@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -24,6 +23,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/report"
+	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -556,7 +556,7 @@ func (idx *reportIndex) lookup(imageRef string) []string {
 // Returns (hasVulns, platform, error) where:
 // - hasVulns=true means fixable vulnerabilities were found.
 // - platform is the platform the report describes, or "" if it does not say.
-// - error is set if the report couldn't be parsed.
+// - error is set if the report couldn't be parsed or does not cover pkgTypes.
 var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (hasVulns bool, platform string, err error) {
 	// Use existing report parsing from pkg/report
 	updateManifest, err := report.TryParseScanReport(reportPath, scanner, pkgTypes, libraryPatchLevel)
@@ -564,13 +564,20 @@ var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryP
 		return false, "", fmt.Errorf("failed to parse report: %w", err)
 	}
 
+	if strings.TrimSpace(updateManifest.Metadata.OS.Type) == "" && !strings.Contains(pkgTypes, utils.PkgTypeLibrary) {
+		return false, "", fmt.Errorf("the report has no OS information, so it says nothing about OS packages")
+	}
+
 	return updateManifest.HasFixes(), reportPlatform(updateManifest), nil
 }
 
 // evaluatePatchAction decides from the reports of the latest existing patched
 // image whether a new patch is needed. Without a usable report it is, also if one
-// of the platforms that the config selects has no report.
-func evaluatePatchAction(repo string, existing existingPatchTags, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string, selected []string) skipCheckResult {
+// of the platforms that a patch would cover has no report. targets returns those
+// platforms, and is called only if the reports themselves allow a skip.
+func evaluatePatchAction(repo string, existing existingPatchTags, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string,
+	targets func() (patchTargets, error),
+) skipCheckResult {
 	patchNext := skipCheckResult{ResolvedTag: existing.next}
 
 	latestTag := latestPatchTag(existing.revisions)
@@ -591,7 +598,7 @@ func evaluatePatchAction(repo string, existing existingPatchTags, scanner string
 		log.Debugf("Checking vulnerability report '%s' for image '%s'", reportPath, imageRef)
 		hasVulns, platform, err := checkReportForVulnerabilities(reportPath, scanner, pkgTypes, libraryPatchLevel)
 		if err != nil {
-			log.Warnf("Failed to parse report '%s': %v. Proceeding with patch (fail-open).", reportPath, err)
+			log.Warnf("Cannot use report '%s': %v. Proceeding with patch (fail-open).", reportPath, err)
 			return patchNext
 		}
 		if hasVulns {
@@ -601,14 +608,20 @@ func evaluatePatchAction(repo string, existing existingPatchTags, scanner string
 		covered[platform] = struct{}{}
 	}
 
-	for _, target := range selected {
-		platform, err := platforms.Parse(target)
-		if err != nil {
-			// Patching reports the invalid platform.
-			return patchNext
+	required, err := targets()
+	if err != nil || len(required.platforms) == 0 {
+		// Patching reports what is wrong with the image or its platforms.
+		log.Warnf("Cannot tell which platforms the reports of '%s' have to cover, so it is patched again: %v", imageRef, err)
+		return patchNext
+	}
+	for i := range required.platforms {
+		platform := platformName(&required.platforms[i])
+		_, ok := covered[platform]
+		if !ok && required.single {
+			_, ok = covered[""]
 		}
-		if _, ok := covered[platformName(&platform)]; !ok {
-			log.Infof("No report of '%s' covers platform %s, so it is patched again", imageRef, target)
+		if !ok {
+			log.Infof("No report of '%s' covers platform %s, so it is patched again", imageRef, platform)
 			return patchNext
 		}
 	}

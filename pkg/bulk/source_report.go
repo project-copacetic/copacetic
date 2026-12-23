@@ -107,32 +107,19 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		byPlatform[key] = platformReport{path: path, osType: manifest.Metadata.OS.Type}
 	}
 
-	discovered, err := discoverPlatforms(ctx, opts.Image)
+	targets, err := findPatchTargets(ctx, opts.Image, opts.Platforms)
 	if err != nil {
-		return nil, false, fmt.Errorf("discover platforms: %w", err)
+		return nil, false, err
 	}
-	singlePlatform = len(discovered) == 1
-	selected := make([]string, 0, len(opts.Platforms))
-	for _, platform := range opts.Platforms {
-		parsed, err := platforms.Parse(platform)
-		if err != nil {
-			return nil, false, fmt.Errorf("parse platform %q: %w", platform, err)
-		}
-		selected = append(selected, platformName(&parsed))
-	}
-	for i := range discovered {
-		platform := &discovered[i].Platform
-		key := platformName(platform)
-		if platform.OS != linuxOS || (!singlePlatform && len(selected) > 0 && !slices.Contains(selected, key)) {
-			continue
-		}
+	for i := range targets.platforms {
+		key := platformName(&targets.platforms[i])
 		found, ok := byPlatform[key]
 		if !ok {
 			return nil, false, fmt.Errorf("there is no report for platform %s", key)
 		}
 		// Copa leaves the platform of such a report in a directory unpatched.
 		languageOnly := found.osType == "" && strings.Contains(opts.PkgTypes, utils.PkgTypeLibrary)
-		if !singlePlatform && !languageOnly && !buildkit.IsSupportedOSType(found.osType) {
+		if !targets.single && !languageOnly && !buildkit.IsSupportedOSType(found.osType) {
 			return nil, false, fmt.Errorf("report %s has no supported OS", found.path)
 		}
 		bound = append(bound, found.path)
@@ -140,7 +127,38 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 	if len(bound) == 0 {
 		return nil, false, fmt.Errorf("the image has no platform that can be patched")
 	}
-	return bound, singlePlatform, nil
+	return bound, targets.single, nil
+}
+
+// patchTargets are the platforms of an image that a job patches.
+type patchTargets struct {
+	platforms []ocispec.Platform
+	single    bool // the image has no other platforms, so no selection applies
+}
+
+// findPatchTargets returns the platforms of image that patching does not preserve:
+// those that Copa can patch and that selected, if not empty, names.
+func findPatchTargets(ctx context.Context, image string, selected []string) (patchTargets, error) {
+	discovered, err := discoverPlatforms(ctx, image)
+	if err != nil {
+		return patchTargets{}, fmt.Errorf("discover platforms: %w", err)
+	}
+	targets := patchTargets{single: len(discovered) == 1}
+	names := make([]string, 0, len(selected))
+	for _, platform := range selected {
+		parsed, err := platforms.Parse(platform)
+		if err != nil {
+			return patchTargets{}, fmt.Errorf("parse platform %q: %w", platform, err)
+		}
+		names = append(names, platformName(&parsed))
+	}
+	for i := range discovered {
+		platform := discovered[i].Platform
+		if patch.PatchesPlatform(&platform) && (targets.single || len(names) == 0 || slices.Contains(names, platformName(&platform))) {
+			targets.platforms = append(targets.platforms, platform)
+		}
+	}
+	return targets, nil
 }
 
 // reportPlatform returns the platform a report describes, or "" if it does not say.
@@ -149,7 +167,11 @@ func reportPlatform(manifest *unversioned.UpdateManifest) string {
 	if arch == "" {
 		return ""
 	}
-	return platformName(&ocispec.Platform{OS: linuxOS, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
+	os := manifest.ForeignOS()
+	if os == "" {
+		os = linuxOS
+	}
+	return platformName(&ocispec.Platform{OS: os, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
 }
 
 // checkSourceReportsCover fails if the reports of the latest patched image list a
@@ -165,41 +187,42 @@ func checkSourceReportsCover(sourcePaths, latestPaths []string, opts *types.Opti
 		return finding{platform, update.VulnerabilityID, update.Name, update.Type, fix}
 	}
 	known := make(map[finding]struct{})
+	covered := make(map[string]bool)
 	for _, path := range sourcePaths {
-		if err := forEachFinding(path, opts, func(platform string, update *unversioned.UpdatePackage) error {
-			known[key(platform, update)] = struct{}{}
-			return nil
-		}); err != nil {
+		platform, updates, err := readFindings(path, opts)
+		if err != nil {
 			return err
+		}
+		covered[platform] = true
+		for i := range updates {
+			known[key(platform, &updates[i])] = struct{}{}
 		}
 	}
 	for _, path := range latestPaths {
-		if err := forEachFinding(path, opts, func(platform string, update *unversioned.UpdatePackage) error {
-			if _, ok := known[key(platform, update)]; !ok && update.FixedVersion != "" {
-				return fmt.Errorf("the report of the source image is out of date: it does not list the fix for %s in %s, which %s reports; scan the source image again",
-					update.VulnerabilityID, update.Name, path)
-			}
-			return nil
-		}); err != nil {
+		platform, updates, err := readFindings(path, opts)
+		if err != nil {
 			return err
+		}
+		if platform != "" && !covered[platform] {
+			continue // This job does not patch it.
+		}
+		for i := range updates {
+			if _, ok := known[key(platform, &updates[i])]; !ok && updates[i].FixedVersion != "" {
+				return fmt.Errorf("the report of the source image is out of date: it does not list the fix for %s in %s, which %s reports; scan the source image again",
+					updates[i].VulnerabilityID, updates[i].Name, path)
+			}
 		}
 	}
 	return nil
 }
 
-func forEachFinding(path string, opts *types.Options, fn func(platform string, update *unversioned.UpdatePackage) error) error {
+// readFindings returns the platform that a report describes and its findings.
+func readFindings(path string, opts *types.Options) (platform string, updates []unversioned.UpdatePackage, err error) {
 	manifest, err := report.TryParseScanReport(path, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
 	if err != nil {
-		return fmt.Errorf("report %s: %w", path, err)
+		return "", nil, fmt.Errorf("report %s: %w", path, err)
 	}
-	for _, updates := range [][]unversioned.UpdatePackage{manifest.OSUpdates, manifest.LangUpdates} {
-		for i := range updates {
-			if err := fn(reportPlatform(manifest), &updates[i]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return reportPlatform(manifest), slices.Concat([]unversioned.UpdatePackage(manifest.OSUpdates), []unversioned.UpdatePackage(manifest.LangUpdates)), nil
 }
 
 func platformName(platform *ocispec.Platform) string {

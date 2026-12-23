@@ -29,6 +29,8 @@ type fakeRun struct {
 	patchErr map[string]error    // result by source image
 	recorded map[string][]string // BaseImage labels by image
 
+	platforms map[string][]string // Linux architectures by source image; only amd64 if not listed
+
 	mu      sync.Mutex
 	jobs    map[string]types.Options // options by source image
 	reports map[string][]string      // report file contents by source image
@@ -41,11 +43,25 @@ func (f *fakeRun) install(t *testing.T) {
 	f.jobs, f.reports = map[string]types.Options{}, map[string][]string{}
 
 	download, render, renderWrapper, push := helm.DownloadChart, helm.RenderChart, helm.RenderWrapperChart, helm.PackageAndPushFunc
-	patchFn, list, recorded := patchImage, listAllTags, recordedBaseImages
+	patchFn, list, recorded, discover := patchImage, listAllTags, recordedBaseImages, discoverPlatforms
 	t.Cleanup(func() {
 		helm.DownloadChart, helm.RenderChart, helm.RenderWrapperChart, helm.PackageAndPushFunc = download, render, renderWrapper, push
-		patchImage, listAllTags, recordedBaseImages = patchFn, list, recorded
+		patchImage, listAllTags, recordedBaseImages, discoverPlatforms = patchFn, list, recorded, discover
 	})
+	discoverPlatforms = func(_ context.Context, image string) ([]types.PatchPlatform, error) {
+		architectures, listed := f.platforms[image]
+		if !listed {
+			architectures = []string{"amd64"}
+		}
+		if len(architectures) == 0 {
+			return nil, errors.New("503 from registry")
+		}
+		var result []types.PatchPlatform
+		for _, arch := range architectures {
+			result = append(result, types.PatchPlatform{Platform: ocispec.Platform{OS: linuxOS, Architecture: arch}})
+		}
+		return result, nil
+	}
 
 	helm.DownloadChart = func(context.Context, string, string, string) (*helm.Chart, error) {
 		return &helm.Chart{Metadata: helm.Metadata{Name: "app", Version: "1.0.0"}, Values: f.values}, nil
@@ -395,21 +411,12 @@ func TestBulkReports(t *testing.T) {
 			for i, report := range tt.reports {
 				contents[i] = writeReport(t, filepath.Join(dir, fmt.Sprintf("%d.json", i)), report[0], report[1])
 			}
-			origDiscover := discoverPlatforms
-			t.Cleanup(func() { discoverPlatforms = origDiscover })
-			discoverPlatforms = func(context.Context, string) ([]types.PatchPlatform, error) {
-				var result []types.PatchPlatform
-				for _, arch := range tt.platforms {
-					result = append(result, types.PatchPlatform{Platform: ocispec.Platform{OS: linuxOS, Architecture: arch}})
-				}
-				return result, nil
-			}
 			config := tt.config
 			if config == "" {
 				config = images
 			}
 
-			run := &fakeRun{}
+			run := &fakeRun{platforms: map[string][]string{"nginx:1.0": tt.platforms, "redis:7.0": tt.platforms}}
 			run.install(t)
 			err := runBulk(t, config, &types.Options{Push: true, Report: dir, Scanner: "trivy", PkgTypes: tt.pkgTypes})
 			if tt.wantErr == "" {
@@ -450,11 +457,6 @@ func TestSourceReportOlderThanPatchedImageReport(t *testing.T) {
 func TestChartReportFileAppliesToItsImageOnly(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "report.json")
 	report := writeReport(t, file, "nginx:1.0", "amd64")
-	origDiscover := discoverPlatforms
-	t.Cleanup(func() { discoverPlatforms = origDiscover })
-	discoverPlatforms = func(context.Context, string) ([]types.PatchPlatform, error) {
-		return []types.PatchPlatform{{Platform: ocispec.Platform{OS: linuxOS, Architecture: "amd64"}}}, nil
-	}
 	run := &fakeRun{images: []string{"nginx:1.0", "redis:7.0"}, values: values{"a": component("nginx", "1.0"), "b": component("redis", "7.0")}}
 	run.install(t)
 	require.NoError(t, runChart(&types.Options{Report: file, Scanner: "trivy", PkgTypes: "os"}))
