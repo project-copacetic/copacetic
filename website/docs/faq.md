@@ -279,6 +279,7 @@ Copa automatically checks if an image's operating system is End-of-Life by query
 - Warns you if the OS is EOL and patching may fail
 - Can optionally exit with an error if EOL is detected (using `--exit-on-eol`)
 - Has built-in retry logic for 15s for rate limiting (HTTP 429 responses)
+- Logs a warning and continues if the database does not have the release, such as for CBL-Mariner, Azure Linux and rolling releases
 
 ### EOL Check Configuration
 

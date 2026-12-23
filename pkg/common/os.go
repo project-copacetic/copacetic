@@ -20,8 +20,11 @@ const maxOSReleaseSize = 1 << 20
 
 // OSInfo contains the OS type and version information.
 type OSInfo struct {
-	Type    string
+	Type string
+	// Version is empty for a rolling release that does not record one.
 	Version string
+	// EOLType identifies the distribution in utils.CheckEOSL.
+	EOLType string
 }
 
 // GetOSInfo extracts OS type and version from os-release data.
@@ -41,9 +44,20 @@ func GetOSInfo(ctx context.Context, osreleaseBytes []byte) (*OSInfo, error) {
 		return nil, errors.ErrUnsupported
 	}
 
+	version := osData["VERSION_ID"]
+	if version == "" && normalizedType == utils.OSTypeDebian {
+		// Debian testing and unstable only record the codename.
+		version = osData["VERSION_CODENAME"]
+	}
+	eolType := normalizedType
+	if strings.Contains(osType, "centos stream") {
+		eolType = utils.EOLTypeCentOSStream
+	}
+
 	return &OSInfo{
 		Type:    normalizedType,
-		Version: osData["VERSION_ID"],
+		Version: version,
+		EOLType: eolType,
 	}, nil
 }
 
