@@ -463,6 +463,38 @@ func TestValidateRPMPackageVersions(t *testing.T) {
 			resultsBytes: []byte(""),
 		},
 		{
+			name: "every architecture meets the fixed version",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-2.el9\tx86_64\n"),
+			expectedErrPkgs: []string(nil),
+		},
+		{
+			name: "one architecture is still below the fixed version",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+				{Name: "openssl", InstalledVersion: "3.0-1.el9", FixedVersion: "3.0-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-1.el9\tx86_64\nopenssl\t1:3.0-2.el9\tx86_64\n"),
+			expectedError:   "downloaded package glibc version 2.34-1.el9 lower than required 2.34-2.el9 for update",
+			expectedErrPkgs: []string{"glibc"},
+		},
+		{
+			name: "several architectures do not affect later packages",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+				{Name: "openssl", InstalledVersion: "3.0-1.el9", FixedVersion: "3.0-2.el9"},
+				{Name: "zlib", InstalledVersion: "1.2-1.el9", FixedVersion: "1.2-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-2.el9\tx86_64\nopenssl\t1:3.0-2.el9\tx86_64\n"),
+			ignoreErrors:    true,
+			expectedErrPkgs: []string{"zlib"},
+		},
+		{
 			name: "already current package needs no archive despite an epoch",
 			updates: unversioned.UpdatePackages{
 				{Name: "openssl", InstalledVersion: "1:1.1.1k-21.cm2", FixedVersion: "1.1.1k-21.cm2"},
@@ -581,6 +613,10 @@ func TestIsValidVersion(t *testing.T) {
 			testName:    "Valid version, with colon",
 			pkgVersion:  "2:9.0.1314-1.amzn2.0.1",
 			expectedErr: "",
+		},
+		{
+			testName:    "Invalid version, empty",
+			expectedErr: "upstream_version is empty",
 		},
 		{
 			testName:    "Invalid version, starts with letter",

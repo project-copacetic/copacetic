@@ -97,6 +97,9 @@ func isValidRPMVersion(v string) bool { // nolint:revive
 }
 
 func isValidVersion(ver string) error {
+	if ver == "" {
+		return errors.New("upstream_version is empty")
+	}
 	if !unicode.IsDigit(rune(ver[0])) {
 		return errors.New("upstream_version must start with digit")
 	}
@@ -1217,28 +1220,27 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	sort.Strings(lines)
 	log.Debugf("Resulting updates: %s", lines)
 
-	// Assert rpm info list doesn't contain more entries than expected
-	if len(lines) > len(updates) {
-		err = fmt.Errorf("expected %d updates, installed %d", len(updates), len(lines))
+	// results.manifest file is expected to the `rpm -qa <packages ...>`
+	// using the resultQueryFormat with tab delimiters. A package can be
+	// installed more than once, such as for several architectures.
+	installed := make(map[string][]string, len(lines))
+	for _, line := range lines {
+		name, _, _ := strings.Cut(line, "\t")
+		installed[name] = append(installed[name], line)
+	}
+
+	// Assert rpm info list doesn't contain more packages than expected
+	if len(installed) > len(updates) {
+		err = fmt.Errorf("expected %d updates, installed %d", len(updates), len(installed))
 		log.Error(err)
 		return nil, err
 	}
 
-	// Walk files and check update name is prefix for file name
-	// results.manifest file is expected to the `rpm -qa <packages ...>`
-	// using the resultQueryFormat with tab delimiters.
 	var allErrors *multierror.Error
 	var errorPkgs []string
-	lineIndex := 0
 	for _, update := range updates {
-		// An update is absent when no result line is left or the next one is
-		// another package's.
-		var line string
-		if lineIndex < len(lines) {
-			line = lines[lineIndex]
-		}
-		nameLen := len(update.Name)
-		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != '\t' {
+		instances := installed[update.Name]
+		if len(instances) == 0 {
 			if withhold, err := absentPackage(update.Name, update.InstalledVersion, update.FixedVersion, cmp); withhold {
 				errorPkgs = append(errorPkgs, update.Name)
 				if err != nil {
@@ -1248,37 +1250,18 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 			continue
 		}
 
-		// Found a match, trim prefix and drop the arch suffix to get version string
-		archIndex := strings.LastIndexByte(line, '\t')
-		lineIndex++
-		if archIndex <= nameLen {
-			err := fmt.Errorf("unexpected result manifest entry %q for package %s: missing architecture", line, update.Name)
-			log.Error(err)
-			errorPkgs = append(errorPkgs, update.Name)
-			allErrors = multierror.Append(allErrors, err)
-			continue
+		// Every installed instance has to be fixed.
+		fixed := true
+		for _, line := range instances {
+			if err := validateRPMInstance(line, &update, cmp); err != nil {
+				log.Error(err)
+				allErrors = multierror.Append(allErrors, err)
+				fixed = false
+			}
 		}
-		// rpm prints "(none)" for a package without an epoch, which compares
-		// as epoch 0.
-		version := strings.TrimPrefix(line[nameLen+1:archIndex], "(none):")
-
-		if !cmp.IsValid(version) {
-			err := fmt.Errorf("invalid version %s found for package %s", version, update.Name)
-			log.Error(err)
+		if !fixed {
 			errorPkgs = append(errorPkgs, update.Name)
-			allErrors = multierror.Append(allErrors, err)
-			continue
 		}
-		// Both versions carry their epochs, which outrank the version: a fix
-		// that raises the epoch is not met by a higher version at a lower one.
-		if cmp.LessThan(version, update.FixedVersion) {
-			err = fmt.Errorf("downloaded package %s version %s lower than required %s for update", update.Name, version, update.FixedVersion)
-			log.Error(err)
-			errorPkgs = append(errorPkgs, update.Name)
-			allErrors = multierror.Append(allErrors, err)
-			continue
-		}
-		log.Infof("Validated package %s version %s meets requested version %s", update.Name, version, update.FixedVersion)
 	}
 
 	if ignoreErrors {
@@ -1286,4 +1269,27 @@ func validateRPMPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	}
 
 	return errorPkgs, allErrors.ErrorOrNil()
+}
+
+// validateRPMInstance checks that a results manifest line for update's package
+// is at the fixed version or later.
+func validateRPMInstance(line string, update *unversioned.UpdatePackage, cmp VersionComparer) error {
+	fields := strings.Split(line, "\t")
+	if len(fields) != 3 {
+		return fmt.Errorf("unexpected result manifest entry %q for package %s: missing architecture", line, update.Name)
+	}
+	// rpm prints "(none)" for a package without an epoch, which compares
+	// as epoch 0.
+	version, arch := strings.TrimPrefix(fields[1], "(none):"), fields[2]
+
+	if !cmp.IsValid(version) {
+		return fmt.Errorf("invalid version %s found for package %s", version, update.Name)
+	}
+	// Both versions carry their epochs, which outrank the version: a fix
+	// that raises the epoch is not met by a higher version at a lower one.
+	if cmp.LessThan(version, update.FixedVersion) {
+		return fmt.Errorf("downloaded package %s version %s lower than required %s for update", update.Name, version, update.FixedVersion)
+	}
+	log.Infof("Validated package %s (%s) version %s meets requested version %s", update.Name, arch, version, update.FixedVersion)
+	return nil
 }
