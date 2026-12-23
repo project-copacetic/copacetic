@@ -9,11 +9,11 @@ This guide covers Copa's bulk image patching capability for patching many images
 Bulk mode adds a `--config` flag to `copa patch`. Instead of targeting one image, Copa reads a PatchConfig file, discovers tags (via list, pattern, or latest), and runs patch jobs concurrently. This is ideal for nightly sweeps, release hardening, or keeping base images up to date.
 
 :::note
-Without `--report`, bulk patching uses Copa's comprehensive update-all flow. A
-report directory can be supplied for existing-output skip checks; the current
-implementation also forwards that report directory to jobs that are not
-skipped. See [Skip Already-Patched Images](#skip-already-patched-images) for the
-resulting limitations.
+Bulk patching uses Copa's comprehensive update-all flow. Reports of patched
+images, supplied with `--report`, only decide which images can be skipped. A
+report is used to patch an image only if it describes exactly that source image.
+See [Skip Already-Patched Images](#skip-already-patched-images) and
+[Reports of source images](#reports-of-source-images).
 :::
 
 ## Helm Chart Patching (Experimental)
@@ -39,6 +39,14 @@ copa patch \
 
 The wrapper embeds the original chart as a dependency, so consumers can install it directly without running `helm dependency update`.
 
+Both chart modes behave the same way:
+
+- Existing patched tags are never overwritten. A new patch gets the next [version](#tag-versioning), and the wrapper gets a new version with it.
+- An image without available updates keeps the reference that the chart already uses, or its latest existing patched tag. If this is true for every image, there is no wrapper to publish and the run succeeds.
+- If any image of a chart fails, its wrapper is not published. With `--ignore-errors` the other images are still patched, but a wrapper that was not published is still an error.
+- Before publishing, Copa renders the wrapper and checks that it deploys exactly the expected images.
+- `--report` works as in bulk mode: a single report file applies only to the image it names in `ArtifactName`.
+
 ### Charts in PatchConfig
 
 ```yaml
@@ -59,7 +67,11 @@ overrides:
 
 Run the config with `COPA_EXPERIMENTAL=1 copa patch --config copa-bulk-config.yaml --push`.
 
-Copa recognizes scalar `image` values and the common `name/tag`, `repository/tag`, and `registry/repository/tag` schemas. Use `overrides.valuePath` when multiple values paths are equally valid. Chart generation fails rather than publishing partial or ambiguous overrides. Digest-pinned images are rejected because replacing a digest with a tag could select different image content.
+The tag that a chart uses is always patched, even if an `images` entry for the same repository selects other tags, for example with `strategy: latest`. The `target`, `platforms`, and `chiselRelease` of that entry apply to it.
+
+Keys of `overrides` are repositories. `nginx` and `docker.io/library/nginx` are the same repository. A key without a registry, such as `stakater/reloader`, matches that complete path in any registry, but not a longer path that ends in it. Copa warns about a key that matches no chart image.
+
+Copa recognizes scalar `image` values, `image` with a separate `imageTag` or `tag`, and the common `name/tag`, `repository/tag`, and `registry/repository/tag` schemas. It updates every values path that holds a patched image, each by its own tag. Use `overrides.valuePath` to add a path that Copa cannot detect, or to choose one if it reports an ambiguity. Chart generation fails rather than publishing partial or ambiguous overrides. Digest-pinned images are rejected because replacing a digest with a tag could select different image content.
 
 
 ## PatchConfig Schema
@@ -128,8 +140,8 @@ images:
 ## Ubuntu Chiseled images
 
 Native images with `/var/lib/chisel/manifest.wall` are supported in bulk mode
-when the run omits `--report`; each executed job then performs a comprehensive
-re-cut. Set `chiselRelease` at the top level to define
+unless `--report` holds a [report of the source image](#reports-of-source-images);
+each executed job performs a comprehensive re-cut. Set `chiselRelease` at the top level to define
 a default, then set it on an image entry to override that default. If neither
 value is present, Copa infers `ubuntu-<VERSION_ID>` from the image.
 
@@ -164,45 +176,32 @@ copa patch --config ./copa-bulk-config.yaml --oci-dir ./out
 | ----------------------- | ------------------------------------------------------------------------ |
 | `--config`              | Path to PatchConfig YAML. Enables bulk mode.                             |
 | `--push`                | Push patched images and (if multi‑arch) the manifest list to the registry|
-| `-r`, `--report`        | Directory containing vulnerability reports for patched images (for skip detection) |
+| `-r`, `--report`        | Report file or directory of vulnerability reports, matched to images by `ArtifactName`. See [Skip Already-Patched Images](#skip-already-patched-images) |
 | `--timeout`             | Per‑job timeout (e.g., `15m`)                                            |
 | `--ignore-errors`       | Continue processing other jobs if one fails                           |
-| `--oci-dir`             | Export patched image(s) as an OCI layout instead of pushing              |
+| `--oci-dir`             | Export multi-platform images as OCI layouts instead of pushing, one directory per image |
+| `-o`, `--output`        | VEX document, one file per image. Written only for images patched from a report |
 | `--compression`         | Layer compression for patched-platform local export                     |
 | `--force-compression`   | Re-encode patched-platform layers to the selected compression on local export |
 
 Restrictions in bulk mode:
 
 - `--config` cannot be combined with `--image`, `--tag`, or the CLI `--chisel-release` flag. Put Chisel release defaults and overrides in the YAML.
+- If a run has more than one image, each gets its own output, named after its patched reference with `/` and `:` replaced by `_`. `--oci-dir ./out` writes `./out/ghcr.io_myorg_nginx_1.25.3-patched/`, and `--output vex.json` writes `vex-ghcr.io_myorg_nginx_1.25.3-patched.json`. With one image, the paths are used as given.
 - Global flags like `--push`, `--timeout`, `--ignore-errors`, `--oci-dir`, `--compression`, and `--force-compression` apply to every job defined by the config. `--push` and `--oci-dir` cannot be used together.
 
 ## Behavior and Output
 
 - Concurrency: Copa runs a worker pool to process many images/tags in parallel without overwhelming the host.
 - Target tags: If `target.tag` is omitted, Copa uses `{{ .SourceTag }}-patched` (e.g., `1.21.6-patched`).
-- Summary: At the end, Copa prints a summary table listing each `image:tag`, status, and details.
-- Failures: Individual job failures are reported; with `--ignore-errors`, other jobs continue.
+- Same image: An image listed more than once, in any spelling, is patched once if its settings are equal.
+- Collisions: If several images would be written to the same patched reference, such as `team-a/redis:7.0` and `team-b/redis:7.0` with one `target.registry`, none of them is patched and each is reported as failed. Give each its own `target`.
+- Summary: At the end, Copa prints a summary table listing each `image:tag`, status, and details. The status is `Patched`, `Up-to-date` (the source image has no updates, so no image was created), `Skipped`, or `Failed`.
+- Failures: A failed image, including one whose tags cannot be listed, does not stop the others. The run then exits with an error, unless `--ignore-errors` is set.
 
 ## Skip Already-Patched Images
 
 Copa can skip re-patching images that already have patched versions with no fixable vulnerabilities. This saves time and compute in scheduled/CI environments.
-
-:::note
-Reports first decide **whether** an existing output can be skipped. In the
-current implementation, the report directory is also forwarded to jobs that
-are not skipped, so those jobs follow report-directory patching behavior rather
-than a pure no-report comprehensive update.
-:::
-
-:::warning Native Chisel reports
-
-Bulk runs that supply `--report` are not currently compatible with native
-`manifest.wall` images. Copa's pinned Trivy version does not inventory that
-metadata format, and the report path is currently forwarded to jobs that are
-not skipped, which native Chisel patching rejects. Run native Chisel bulk jobs
-without `--report` so every selected image receives a comprehensive re-cut.
-
-:::
 
 ### How It Works
 
@@ -215,10 +214,22 @@ When you run `copa patch --config` with `--push` and `-r`:
    - If report shows fixable vulnerabilities → re-patches **from the original source image** with version-bumped tag
    - If report not found → proceeds with patching (fail-open behavior)
 
+A vulnerability counts as fixable only if Copa can select a version that fixes it, given `--pkg-types` and `--library-patch-level`. If the platforms of a patched image have separate reports, none of them may show a fixable vulnerability.
+
 **Important**: Re-patches are always created from the original source image,
 not the previous patched image. This prevents layer buildup. The skip feature
 saves time by avoiding re-work when no new fixable vulnerabilities are present
 in the supplied report.
+
+### Reports of source images
+
+A report of a patched image is never used to patch, because it omits the fixes which that image already contains and which the source image still needs. A job without a report of its own updates all outdated OS packages.
+
+If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture. Otherwise Copa warns and updates all outdated OS packages.
+
+- Library packages (`--pkg-types library`, experimental) can only be patched from a report. An image without reports of its source fails.
+- Scan source images again before each run. A job with an old source report does not install fixes that were published after the scan.
+- Leave out source reports of native `manifest.wall` images. Copa's pinned Trivy version does not inventory that format, and native Chisel patching rejects reports.
 
 ### Report Directory Setup
 
@@ -298,6 +309,8 @@ Since registry tags are immutable, re-patches use version-suffixed tags:
 
 This works with custom tag templates too (e.g., `{{ .SourceTag }}-fixed` → `1.25.3-fixed`, `1.25.3-fixed-1`, etc.).
 
+With a template that ends in the source tag, such as `{{ .SourceTag }}`, a tag like `9.4-1123` can be a re-patch of `9.4` or the output of a source tag `9.4-1123`. Copa then counts it as a re-patch only if the image records `9.4` as its source. A new patch never reuses an existing tag.
+
 ### Example Output
 
 ```
@@ -309,13 +322,14 @@ ubuntu-test        Patched   registry/ubuntu:22.04   22.04-patched-3    OK
 
 ### Fail-Open Behavior
 
-If Copa cannot determine whether to skip (e.g., report not found, parse errors, registry errors), it defaults to patching. This ensures scheduled jobs don't fail silently.
+If Copa cannot determine whether to skip (e.g., report not found, parse errors), it defaults to patching. This ensures scheduled jobs don't fail silently.
 
 **Fail-open scenarios:**
 - `-r` not provided → always patches
 - Report file not found → proceeds with patching
 - Report parsing fails → proceeds with patching, logs warning
-- Registry tag listing fails → proceeds with patching
+
+With `--push`, an image fails if the tags of its target repository cannot be listed, because the push could overwrite an existing patched tag. A target repository that does not exist yet is fine. Without `--push`, Copa warns and uses the unversioned tag.
 
 ## Examples
 

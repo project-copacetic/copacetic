@@ -30,7 +30,7 @@ When using [bulk image patching](./bulk-image-patching.md) with `--push` and `-r
 **Registry Access**
 - Skip detection queries the registry for existing patched tags
 - Ensure Copa has read access to the target registry
-- Registry errors trigger fail-open behavior (proceeds with patching)
+- With `--push`, an image fails if its target repository exists but its tags cannot be listed, because a push could overwrite an existing patched tag
 
 **Scan Workflow**
 ```bash
