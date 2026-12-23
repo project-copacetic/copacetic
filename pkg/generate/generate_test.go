@@ -128,7 +128,7 @@ func TestCreateTarStream(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputPath := filepath.Join(tmpDir, "test-output.tar")
 
-	err = createTarStream("ubuntu:22.04", patchBuf.Bytes(), outputPath)
+	err = createTarStream("ubuntu:22.04", testPatchLayer(patchBuf.Bytes()), outputPath)
 	require.NoError(t, err)
 
 	// Read the file back
@@ -147,7 +147,7 @@ func TestCreateTarStream(t *testing.T) {
 	dockerfileContent := make([]byte, hdr.Size)
 	_, err = io.ReadFull(tr, dockerfileContent)
 	require.NoError(t, err)
-	assert.Contains(t, string(dockerfileContent), "FROM ubuntu:22.04")
+	assert.Contains(t, string(dockerfileContent), "FROM --platform=linux/amd64 ubuntu:22.04\n")
 	assert.Contains(t, string(dockerfileContent), "COPY patch/ /")
 	assert.Contains(t, string(dockerfileContent), "LABEL sh.copa.image.patched=")
 
@@ -197,7 +197,7 @@ func TestCreateTarStream_OutputToFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputPath := filepath.Join(tmpDir, "output.tar")
 
-	err = createTarStream("alpine:3.18", patchBuf.Bytes(), outputPath)
+	err = createTarStream("alpine:3.18", testPatchLayer(patchBuf.Bytes()), outputPath)
 	require.NoError(t, err)
 
 	// Verify file was created
@@ -238,7 +238,7 @@ func TestCreateTarStream_PatchDirectory(t *testing.T) {
 			require.NoError(t, patchTw.Close())
 
 			outputPath := filepath.Join(t.TempDir(), "output.tar")
-			require.NoError(t, createTarStream("alpine:3.18", patchBuf.Bytes(), outputPath))
+			require.NoError(t, createTarStream("alpine:3.18", testPatchLayer(patchBuf.Bytes()), outputPath))
 
 			f, err := os.Open(outputPath)
 			require.NoError(t, err)
@@ -275,7 +275,7 @@ func TestCreateTarStream_PatchLayerTooLarge(t *testing.T) {
 	maxPatchLayerSize = 1024
 	t.Cleanup(func() { maxPatchLayerSize = prev })
 
-	err := createTarStream("ubuntu:22.04", make([]byte, maxPatchLayerSize+1), "")
+	err := createTarStream("ubuntu:22.04", testPatchLayer(make([]byte, maxPatchLayerSize+1)), "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "patch layer exceeds maximum allowed size")
 }
@@ -354,7 +354,7 @@ func TestCreateTarStream_PathSanitization(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputPath := filepath.Join(tmpDir, "test-paths.tar")
 
-	err = createTarStream("test:latest", patchBuf.Bytes(), outputPath)
+	err = createTarStream("test:latest", testPatchLayer(patchBuf.Bytes()), outputPath)
 	require.NoError(t, err)
 
 	// Read the file back
