@@ -571,10 +571,23 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	if err := nm.evaluateState(ctx, &staged); err != nil {
 		return state, err
 	}
+	droppedDirs, err := nm.readDroppedDirs(ctx, report)
+	if err != nil {
+		return state, err
+	}
+	dropped := func(u *unversioned.UpdatePackage) bool {
+		rel := strings.TrimPrefix(strings.TrimPrefix(nodePackageDirFromPkgPath(u.PkgPath), root), "/")
+		return slices.Contains(droppedDirs, rel)
+	}
 	candidate := staged
 	if tooling != "" {
 		candidate = state
-		for _, u := range batch {
+		for i := range batch {
+			u := &batch[i]
+			if dropped(u) {
+				// Copying the parent replaces this directory.
+				continue
+			}
 			dir := nodePackageDirFromPkgPath(u.PkgPath)
 			src := filepath.Join(workRoot, strings.TrimPrefix(dir, root))
 			observed, err := nm.readInstalledNodePackageVersion(ctx, &staged, src, u.Name)
@@ -588,8 +601,14 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 		}
 	}
 	observed := make([]string, len(batch))
-	for i, u := range batch {
+	for i := range batch {
+		u := &batch[i]
 		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, nodePackageDirFromPkgPath(u.PkgPath), u.Name)
+		if dropped(u) {
+			// The parent's new version may bundle another version, or none at all.
+			observed[i] = version
+			continue
+		}
 		if err != nil {
 			return state, err
 		}
@@ -600,9 +619,14 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	}
 	for i := range batch {
 		u := &batch[i]
-		if observed[i] == u.FixedVersion {
+		switch {
+		case observed[i] == u.FixedVersion:
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
-		} else {
+		case dropped(u) && observed[i] == "":
+			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "removed along with its replaced parent package")
+		case dropped(u) && isValidNodeVersion(observed[i]) && !isLessThanNodeVersion(observed[i], u.FixedVersion):
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
+		default:
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "installed version unchanged")
 		}
 	}

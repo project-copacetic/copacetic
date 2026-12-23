@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/moby/buildkit/client/llb"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -601,5 +603,87 @@ func TestNpmScopedReplacement(t *testing.T) {
 		got, err := os.ReadFile(filepath.Join(dir, path, "package.json"))
 		require.NoError(t, err)
 		require.Equal(t, want, string(got))
+	}
+}
+
+// The replace step names the copies that go away with a replaced parent.
+func TestNpmReplaceRecordsDroppedCopies(t *testing.T) {
+	env := newNpmTestEnv(t)
+	dir := filepath.Dir(env.checkJS)
+	tr := npmTree{t: t, env: env, root: dir}
+	const child = "app/node_modules/parent/node_modules/child"
+	tr.pkg("app", `{"name":"app"}`)
+	tr.pkg("app/node_modules/parent", `{"name":"parent","version":"2.0.0","dependencies":{"child":"^1.0.0"}}`)
+	tr.pkg(child, `{"name":"child","version":"1.0.0"}`)
+	tr.pkg("new-parent/package", `{"name":"parent","version":"2.0.1"}`)
+	tr.pkg("new-parent/package/node_modules/other", `{"name":"other","version":"1.0.0"}`)
+	tr.pkg("new-child/package", `{"name":"child","version":"1.0.1"}`)
+	var items []npmReplaceItem
+	for _, u := range (unversioned.LangUpdatePackages{
+		{Name: "child", InstalledVersion: "1.0.0", FixedVersion: "1.0.1", PkgPath: child + "/package.json"},
+		{Name: "parent", InstalledVersion: "2.0.0", FixedVersion: "2.0.1", PkgPath: "app/node_modules/parent/package.json"},
+	}) {
+		out, err := exec.Command("tar", "-czf", filepath.Join(dir, u.Name+".tgz"), "-C", filepath.Join(dir, "new-"+u.Name), "package").CombinedOutput() //nolint:gosec // test paths
+		require.NoError(t, err, string(out))
+		_, item, err := npmTarget(&u)
+		require.NoError(t, err)
+		items = append(items, item)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "items"), []byte(strings.ReplaceAll(string(npmItemsFile(items)), "/tmp/", dir+"/new-")), 0o600))
+	script := strings.NewReplacer(npmScriptsMount, dir, npmReportMount, dir,
+		`$(npm root -g 2>/dev/null)`, dir,
+		`"${NPM_GLOBAL_ROOT:-/nonexistent}/npm/node_modules/semver"`, env.semver,
+		`sh -c '`+nodeDownloadScript(`$1`, `$2`)+`' copa-download "$URL" "$TB"`, `cp "$M/$N.tgz" "$TB"`).Replace(npmReplaceSh)
+	out, err := exec.Command("sh", "-c", script, "replace", filepath.Join(dir, "app")).CombinedOutput() //nolint:gosec // generated fixture script
+	require.NoError(t, err, string(out))
+	dropped, err := os.ReadFile(filepath.Join(dir, npmDroppedFile))
+	require.NoError(t, err)
+	assert.Equal(t, "node_modules/parent/node_modules/child\n", string(dropped))
+	assert.NoDirExists(t, filepath.Join(dir, child))
+}
+
+// A target nested in a parent that is replaced by a version with its own
+// node_modules goes away with it. That must not undo the rest of the tree.
+func TestNpmTargetDroppedWithParent(t *testing.T) {
+	rows := unversioned.LangUpdatePackages{
+		{Name: "child", InstalledVersion: "1.0.0", FixedVersion: "1.0.1", PkgPath: "app/node_modules/parent/node_modules/child/package.json", Type: utils.NodePackages},
+		{Name: "parent", InstalledVersion: "2.0.0", FixedVersion: "2.0.1", PkgPath: "app/node_modules/parent/package.json", Type: utils.NodePackages},
+	}
+	for _, tt := range []struct {
+		name, bundled string // version of child that the new parent brings
+		want          unversioned.TargetOutcomeStatus
+	}{
+		{"removed", "", unversioned.TargetStatusSkipped},
+		{"replaced by a fixed version", "1.2.0", unversioned.TargetStatusVerified},
+		{"replaced by an older version", "0.9.0", unversioned.TargetStatusSkipped},
+	} {
+		for _, inImage := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s inImage=%t", tt.name, inImage), func(t *testing.T) {
+				files := map[string][]byte{
+					"/" + npmSkippedFile: nil, "/" + npmFailedFile: nil,
+					"/" + npmDroppedFile:                         []byte("node_modules/parent/node_modules/child\n"),
+					"/app/node_modules/parent/package.json":      []byte(`{"name":"parent","version":"2.0.1"}`),
+					"/copa-app/node_modules/parent/package.json": []byte(`{"name":"parent","version":"2.0.1"}`),
+				}
+				if inImage {
+					files[npmCheckFile] = []byte("ok")
+				}
+				if tt.bundled != "" {
+					files["/app/node_modules/parent/node_modules/child/package.json"] = []byte(`{"name":"child","version":"` + tt.bundled + `"}`)
+				}
+				reads := 0
+				nm := &nodejsManager{config: &buildkit.Config{Client: &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}
+				state := llb.Image("app")
+				_, unpatched, err := nm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: rows}, false)
+				require.NoError(t, err)
+				got := make(map[string]unversioned.TargetOutcomeStatus)
+				for _, o := range nm.LastTargetOutcomes() {
+					got[o.Name] = o.Status
+				}
+				assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{"parent": unversioned.TargetStatusVerified, "child": tt.want}, got)
+				assert.Equal(t, tt.want != unversioned.TargetStatusVerified, slices.Contains(unpatched, "child"))
+				assert.NotContains(t, unpatched, "parent")
+			})
+		}
 	}
 }

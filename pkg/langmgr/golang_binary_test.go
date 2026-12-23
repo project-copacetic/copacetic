@@ -160,7 +160,7 @@ func TestGoSourceHints(t *testing.T) {
 	const appURL = "https://github.com/org/app@v1.0.0"
 	type binaries = []*provenance.BinaryInfo
 	label := map[string]string{ociAnnotationSource: "https://github.com/Org/App.git", ociAnnotationRevision: testRevision}
-	labelled := goSourceHints{labels: label, sourceLabel: label[ociAnnotationSource], imageRef: "app:1.0.0"}
+	labeled := goSourceHints{labels: label, sourceLabel: label[ociAnnotationSource], imageRef: "app:1.0.0"}
 	tests := []struct {
 		name      string
 		hints     goSourceHints
@@ -179,8 +179,8 @@ func TestGoSourceHints(t *testing.T) {
 		{name: "two unidentified binaries", hints: goSourceHints{vcsURL: appURL}, binaries: binaries{unknown, unknown2}},
 		{name: "unidentified binary next to the url's own", hints: goSourceHints{vcsURL: appURL}, binaries: binaries{unknown, server}},
 
-		{name: "label names the binary's repository", hints: labelled, binaries: binaries{server, gosu}, wantImage: true},
-		{name: "label is about another binary", hints: labelled, binaries: binaries{plainGosu, server}},
+		{name: "label names the binary's repository", hints: labeled, binaries: binaries{server, gosu}, wantImage: true},
+		{name: "label is about another binary", hints: labeled, binaries: binaries{plainGosu, server}},
 
 		{name: "tag of an image with one program", hints: goSourceHints{imageRef: "docker.io/x/y:1.0.0"}, binaries: binaries{server}, wantImage: true},
 		{name: "tag of an image named after the binary's repository", hints: goSourceHints{imageRef: "docker.io/x/app:1.0.0"}, binaries: binaries{server, gosu}, wantImage: true},
