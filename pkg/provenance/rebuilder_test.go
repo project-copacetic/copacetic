@@ -1107,13 +1107,17 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 	for _, tt := range []struct {
 		name, binary string
 		mains        []string
+		constraint   string // build constraint of the main packages
+		tags         string
 		want         string
 	}{
-		{"root and command", "app", []string{".", "cmd/worker"}, ""},
-		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "cmd/worker"},
-		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, ""},
-		{"only one program", "app", []string{"tools/server"}, "tools/server"},
-		{"none", "app", nil, ""},
+		{"root and command", "app", []string{".", "cmd/worker"}, "", "", ""},
+		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "cmd/worker"},
+		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", ""},
+		{"only one program", "app", []string{"tools/server"}, "", "", "tools/server"},
+		{"none", "app", nil, "", "", ""},
+		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "tools/server"},
+		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1121,14 +1125,18 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Join(source, "lib"), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(source, "go.mod"), []byte("module example.com/app\n\ngo 1.21\n"), 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(source, "lib", "lib.go"), []byte("package lib\n"), 0o600))
+			header := ""
+			if tt.constraint != "" {
+				header = "//go:build " + tt.constraint + "\n\n"
+			}
 			for _, main := range tt.mains {
 				require.NoError(t, os.MkdirAll(filepath.Join(source, main), 0o755))
-				require.NoError(t, os.WriteFile(filepath.Join(source, main, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(source, main, "main.go"), []byte(header+"package main\n\nfunc main() {}\n"), 0o600))
 			}
 			prefix := filepath.Join(dir, "prefix")
 			require.NoError(t, os.WriteFile(prefix, []byte("pwd; :"), 0o600))
 			script := strings.ReplaceAll(discoverAndBuildScript, "/tmp/copa_build_prefix", prefix)
-			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".", goBin)
+			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".", goBin, tt.tags)
 			cmd.Dir = source
 			cmd.Env = append(os.Environ(), "GOFLAGS=")
 			out, err := cmd.CombinedOutput()

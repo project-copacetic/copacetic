@@ -18,13 +18,14 @@ import (
 // discoverAndBuildScript is a shell script that discovers the main package
 // directory in a cloned Go repository and builds the binary from it.
 // Arguments: $1=binary-name $2=output-path $3=explicit-main-pkg $4=go command, if
-// the original binary does not name its main package
+// the original binary does not name its main package $5=its -tags flag, if any
 // Reads the go build command prefix (without main pkg arg) from /tmp/copa_build_prefix.
 const discoverAndBuildScript = `#!/bin/sh
 BINARY_NAME="$1"
 OUTPUT="$2"
 EXPLICIT_PKG="$3"
 UNKNOWN_MAIN_GO="$4"
+TAGS_FLAG="$5"
 BUILD_PREFIX="$(cat /tmp/copa_build_prefix)"
 
 # If the build prefix has no -ldflags and OCI labels are available,
@@ -83,7 +84,7 @@ run_build() {
 # Nothing in the original binary could show that a guess is wrong, so build only
 # the one main package there is, or the one named like the binary.
 if [ -n "$UNKNOWN_MAIN_GO" ]; then
-    MAINS=$("$UNKNOWN_MAIN_GO" list -e -find -mod=mod -f '{{if eq .Name "main"}}{{.Dir}}{{end}}' ./... | sort -u)
+    MAINS=$("$UNKNOWN_MAIN_GO" list -e -find -mod=mod ${TAGS_FLAG:+"$TAGS_FLAG"} -f '{{if eq .Name "main"}}{{.Dir}}{{end}}' ./... | sort -u)
     if [ "$(printf '%s\n' "$MAINS" | grep -c .)" -ne 1 ]; then
         MAINS=$(printf '%s\n' "$MAINS" | grep -E "/$(printf '%s' "$BINARY_NAME" | sed 's/[.+]/\\&/g')\$")
     fi
@@ -1091,13 +1092,15 @@ fi
 			llb.Mkfile("/tmp/copa_discover_build.sh", 0o755, []byte(discoverAndBuildScript)),
 		)
 		args := []string{"sh", "/tmp/copa_discover_build.sh", binaryName, outputPath, mainPkg}
+		runOpts := []llb.RunOption{llb.WithProxy(utils.GetProxy())}
 		if rebuildCtx != nil && rebuildCtx.UnknownMainPackage {
-			args = append(args, goBin)
+			// Look for the main package among the files that the build will compile.
+			args = append(args, goBin, tagsFlag(buildInfo))
+			for _, env := range discoveryEnv(buildInfo) {
+				runOpts = append(runOpts, llb.AddEnv(env[0], env[1]))
+			}
 		}
-		state = state.Run(
-			llb.Args(args),
-			llb.WithProxy(utils.GetProxy()),
-		).Root()
+		state = state.Run(append(runOpts, llb.Args(args))...).Root()
 	} else {
 		// No source cloned (generated go.mod). Let the build fail if it can't find the package.
 		buildCmd := buildPrefix + " " + mainPkg
@@ -1176,6 +1179,31 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// tagsFlag returns the -tags flag of a build, or "".
+func tagsFlag(buildInfo *BuildInfo) string {
+	for _, flag := range buildInfo.BuildFlags {
+		if strings.HasPrefix(flag, "-tags=") {
+			return flag
+		}
+	}
+	return ""
+}
+
+// discoveryEnv returns the settings, besides the tags, that decide which files of
+// a package a build compiles.
+func discoveryEnv(buildInfo *BuildInfo) [][2]string {
+	env := [][2]string{{"CGO_ENABLED", "0"}}
+	if buildInfo.CGOEnabled {
+		env[0][1] = "1"
+	}
+	for _, key := range []string{"GOOS", "GOARCH"} {
+		if value := buildInfo.BuildArgs[key]; value != "" {
+			env = append(env, [2]string{key, value})
+		}
+	}
+	return env
 }
 
 // constructBuildCommand constructs a go build command from build info.
