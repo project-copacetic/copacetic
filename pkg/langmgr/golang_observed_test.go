@@ -166,7 +166,11 @@ func TestWorkspaceMembersShareVersions(t *testing.T) {
 		"without a fix": {sibling: "require example.org/lib v1.3.1\n", want: "v1.3.1"},
 		"with a fix":    {sibling: "require example.org/lib v1.3.2\n", want: "v1.2.4"},
 		"replaced":      {sibling: "require example.org/lib v1.2.4\nreplace example.org/lib => example.org/lib v1.3.1\n", want: "v1.3.1"},
-		"local copy":    {sibling: "replace example.org/lib => ./copy\n", wantErr: "contents are unversioned"},
+		"replaces a version that a dependency can require": {
+			sibling: "require example.org/net v0.43.0\nreplace example.org/lib v1.5.0 => example.org/lib v1.2.0\n", wantErr: "expected 1.2.4 or newer",
+		},
+		"replaces a lower version": {sibling: "replace example.org/lib v1.2.0 => example.org/lib v1.1.0\n", want: "v1.2.4"},
+		"local copy":               {sibling: "replace example.org/lib => ./copy\n", wantErr: "contents are unversioned"},
 	} {
 		for _, inImage := range []bool{false, true} {
 			t.Run(name, func(t *testing.T) {
@@ -265,6 +269,10 @@ func TestWorkspaceMembersElsewhere(t *testing.T) {
 		}},
 		{name: "sibling directory, tooling", path: "svc/go.mod", want: unversioned.TargetStatusVerified, files: map[string][]byte{
 			"/app/go.work": []byte("go 1.24.0\nuse ../svc\n"), "/svc/go.mod": goMod("v1.2.3"), "/workspace/go.mod": goMod("v1.2.4"),
+		}},
+		{name: "in two workspaces", path: "svc/go.mod", want: unversioned.TargetStatusFailed, files: map[string][]byte{
+			"/app/go.work": []byte("go 1.24.0\nuse ../svc\nreplace example.org/lib => example.org/lib v1.2.3\n"),
+			"/svc/go.work": []byte("go 1.24.0\nuse .\n"), "/svc/go.mod": goMod("v1.2.3"), "/workspace/go.mod": goMod("v1.2.4"),
 		}},
 		{name: "not found by the search", want: unversioned.TargetStatusFailed, inImage: true, files: map[string][]byte{
 			goModDetectFile: []byte("/opt/app"), "/opt/app/go.mod": goMod("v1.2.4"),

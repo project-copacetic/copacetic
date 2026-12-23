@@ -904,7 +904,7 @@ func (gm *golangManager) detectGoWorkspace(ctx context.Context, currentState *ll
 type goWorkspaces struct {
 	byDir map[string]*goWorkspace
 	order []string          // keys of byDir, in the order to update them
-	of    map[string]string // the workspace of each module directory that has one
+	of    map[string]string // the workspace in which to update each module directory that has one
 }
 
 // findGoWorkspaces returns the workspaces of the module directories. As for the go
@@ -1043,6 +1043,26 @@ func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned
 	if selected == "" {
 		return "", nil
 	}
+	// A dependency that no member lists can raise the version further, to one that is
+	// replaced. Without the module graph, every such replacement has to be proven.
+	raised := func(replacements []*modfile.Replace, file string) error {
+		for _, rep := range replacements {
+			if rep != nil && rep.Old.Path == u.Name && rep.Old.Version != "" && isLessThanGoVersion(selected, rep.Old.Version) {
+				if err := verifyReplacementVersion(rep, file, u.Name, u.FixedVersion); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := raised(ws.replacements, "go.work"); err != nil {
+		return "", err
+	}
+	for _, member := range members {
+		if err := raised(member.Replace, member.Syntax.Name); err != nil {
+			return "", err
+		}
+	}
 	rep, file := governingReplacement(ws.replacements, u.Name, selected), "go.work"
 	for _, member := range members {
 		if rep == nil {
@@ -1155,7 +1175,11 @@ func (gm *golangManager) verifyGoModules(
 			key := goUpdateKey(u)
 			observed, err := observeGoModUpdates(files.goMod, files.goSum, target.workReplaces, unversioned.LangUpdatePackages{*u})
 			versions := observed[key]
-			if root := workspaces.of[target.dir]; root != "" && err == nil {
+			// A build can start in any workspace that uses the module.
+			for _, root := range workspaces.order {
+				if err != nil || !slices.Contains(workspaces.byDir[root].memberDirs, target.dir) {
+					continue
+				}
 				var selected string
 				if selected, err = workspaceGoVersion(workspaces.byDir[root], members[root], u); selected != "" {
 					versions = append(versions, selected)
