@@ -97,6 +97,9 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		if err != nil {
 			return nil, false, fmt.Errorf("report %s: %w", path, err)
 		}
+		if manifest.OSNotExamined {
+			return nil, false, fmt.Errorf("report %s has no result for OS packages, so they were not scanned", path)
+		}
 		key := reportPlatform(manifest)
 		if key == "" {
 			return nil, false, fmt.Errorf("report %s does not say which platform it describes", path)

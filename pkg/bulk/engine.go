@@ -21,6 +21,7 @@ import (
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -71,8 +72,9 @@ type patchJob struct {
 	base, output imageRef
 	// latest is the newest existing patched image, or empty if there is none.
 	latest imageRef
-	// existing are the tags of all existing patched images in base's repository.
-	existing []string
+	// existing are the tags of the job's existing patched images, and repoTags all
+	// tags in the same repository.
+	existing, repoTags []string
 
 	status  jobStatus
 	err     error
@@ -621,6 +623,45 @@ func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
 			c.other.fail(err)
 		}
 	}
+	forEachPendingJob(jobs, func(j *patchJob) {
+		if err := checkExistingPlatformTags(ctx, j); err != nil {
+			j.fail(err)
+		}
+	})
+}
+
+// checkExistingPlatformTags fails if the images for single platforms of j would
+// replace existing ones that were not made from the same source image.
+func checkExistingPlatformTags(ctx context.Context, j *patchJob) error {
+	isRevision := revisionCheck(ctx, j)
+	if isRevision == nil {
+		return nil // Only Copa gives an image such a tag.
+	}
+	var targets *patchTargets
+	for _, tag := range j.repoTags {
+		if !mayBePlatformTag(tag, j.output.tag) {
+			continue
+		}
+		existing := imageRef{repo: j.output.repo, tag: tag}
+		if targets == nil {
+			found, err := findPatchTargets(ctx, j.source.String(), j.platforms)
+			if err != nil {
+				return fmt.Errorf("cannot tell whether %s would be replaced by an image for one platform of %s: %w", existing, j.source, err)
+			}
+			targets = &found
+		}
+		if targets.single || !slices.ContainsFunc(targets.platforms, func(p ocispec.Platform) bool { return patch.ArchTag(j.output.tag, &p) == tag }) {
+			continue
+		}
+		own, err := isRevision(tag)
+		if err != nil {
+			return fmt.Errorf("failed to read the origin of %s: %w", existing, err)
+		}
+		if !own {
+			return fmt.Errorf("%s has several platforms, and the image for one of them would replace %s, which was not made from it; use another target.registry or target.tag", j.source, existing)
+		}
+	}
+	return nil
 }
 
 // mayBePlatformTag reports whether tag can name one platform of an image patched as
@@ -630,8 +671,13 @@ func mayBePlatformTag(tag, base string) bool {
 	if !ok {
 		return false
 	}
-	platform, err := platforms.Parse(linuxOS + "/" + strings.Replace(suffix, "-", "/", 1))
-	return err == nil && patch.PatchesPlatform(&platform)
+	// A hyphen can belong to the architecture, as in x86-64, or precede a variant.
+	for _, name := range []string{suffix, strings.Replace(suffix, "-", "/", 1)} {
+		if platform, err := platforms.Parse(linuxOS + "/" + name); err == nil && patch.PatchesPlatform(&platform) {
+			return true
+		}
+	}
+	return false
 }
 
 // forEachPendingJob runs fn for every job that has no outcome yet.
@@ -666,7 +712,7 @@ func evaluateJob(ctx context.Context, j *patchJob, reports *reportIndex, opts *t
 		j.output = j.base
 		return
 	}
-	j.existing = existing.revisions
+	j.existing, j.repoTags = existing.revisions, existing.all
 	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, func() (patchTargets, error) {
 		return findPatchTargets(ctx, j.source.String(), j.platforms)
 	})

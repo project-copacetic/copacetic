@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/project-copacetic/copacetic/pkg/types"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
+	"github.com/project-copacetic/copacetic/pkg/vex"
 )
 
 // A multi-platform image is also written under one tag per platform.
@@ -33,6 +35,7 @@ images:
 		{name: "same tag", platforms: []string{"amd64", "arm64"}, other: "7.0-amd64", wantErr: collides + "amd64"},
 		{name: "x86_64", platforms: []string{"x86_64", "aarch64"}, other: "7.0-x86_64", wantErr: collides + "x86_64"},
 		{name: "aarch64", platforms: []string{"x86_64", "aarch64"}, other: "7.0-aarch64", wantErr: collides + "aarch64"},
+		{name: "x86-64", platforms: []string{"x86-64", "arm64"}, other: "7.0-x86-64", wantErr: collides + "x86-64"},
 		{name: "single platform", platforms: []string{"amd64"}, other: "7.0-amd64", patched: 2},
 		{name: "other architecture", platforms: []string{"amd64", "arm64"}, other: "7.0-s390x", patched: 2},
 		{name: "architecture not selected", platforms: []string{"amd64", "arm64"}, selected: "linux/arm64", other: "7.0-amd64", patched: 2},
@@ -85,6 +88,69 @@ images:
 	assert.Empty(t, run.jobs)
 }
 
+// The tags of single platforms can exist without a job for them.
+func TestPlatformTagKeepsUnrelatedImage(t *testing.T) {
+	const config = `
+target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}%s"}
+images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
+`
+	both := []string{"amd64", "arm64"}
+	for _, tt := range []struct {
+		name, suffix string
+		platforms    []string
+		tags         []string
+		recorded     string // source of the existing image
+		wantErr      string
+	}{
+		{name: "unrelated", platforms: both, tags: []string{"7.0-amd64"}, wantErr: "would replace ghcr.io/me/redis:7.0-amd64, which was not made from it"},
+		{name: "other source", platforms: both, tags: []string{"7.0-arm64"}, recorded: "team-b/redis:7.0", wantErr: "would replace ghcr.io/me/redis:7.0-arm64"},
+		{name: "from an incomplete run", platforms: both, tags: []string{"7.0-amd64"}, recorded: "docker.io/team-a/redis:7.0"},
+		{name: "single platform", platforms: []string{"amd64"}, tags: []string{"7.0-amd64"}},
+		{name: "another architecture", platforms: both, tags: []string{"7.0-s390x", "7.0-alpine"}},
+		{name: "a suffix only Copa adds", suffix: "-patched", platforms: both, tags: []string{"7.0-patched-amd64"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			run := &fakeRun{
+				platforms: map[string][]string{"team-a/redis:7.0": tt.platforms},
+				tags:      map[string][]string{"ghcr.io/me/redis": tt.tags},
+				recorded:  map[string][]string{"ghcr.io/me/redis:" + tt.tags[0]: {tt.recorded}},
+			}
+			run.install(t)
+			err := runBulk(t, fmt.Sprintf(config, tt.suffix), &types.Options{Push: true})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, run.jobs)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, run.jobs, 1)
+		})
+	}
+}
+
+// Library-only reports of both images must not make an unscanned image current.
+func TestSourceReportWithoutOSScan(t *testing.T) {
+	dir := t.TempDir()
+	for i, artifact := range []string{"nginx:1.0", "nginx:1.0-patched"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", i)), fmt.Appendf(nil,
+			`{"SchemaVersion":2,"ArtifactName":%q,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
+				`"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app"}]}`, artifact), 0o600))
+	}
+	for pkgTypes, wantErr := range map[string]string{"os": "", "os,library": "they were not scanned"} {
+		run := &fakeRun{tags: map[string][]string{"index.docker.io/library/nginx": {"1.0-patched"}}}
+		run.install(t)
+		err := runBulk(t, `images: [{name: nginx, image: nginx, tags: {strategy: list, list: ["1.0"]}}]`,
+			&types.Options{Push: true, Report: dir, Scanner: "trivy", PkgTypes: pkgTypes})
+		if wantErr != "" {
+			require.ErrorContains(t, err, wantErr)
+			continue
+		}
+		require.NoError(t, err)
+		require.Contains(t, run.jobs, "nginx:1.0")
+		assert.Empty(t, run.jobs["nginx:1.0"].Report, "all outdated OS packages are to be updated")
+	}
+}
+
 func TestOutputNamesFitTheFileSystem(t *testing.T) {
 	repository := "registry.example.com/" + strings.Repeat("long/", 36) + "app"
 	dir := t.TempDir()
@@ -104,7 +170,9 @@ func testOutputNames(t *testing.T, repository, dir, output string) {
 	for source := range run.jobs {
 		job := run.jobs[source]
 		require.NoError(t, os.MkdirAll(job.OCIDir, 0o700))
-		require.NoError(t, os.WriteFile(job.Output, nil, 0o600))
+		require.NoError(t, vex.TryOutputVexDocument(&unversioned.UpdateManifest{
+			OSUpdates: unversioned.UpdatePackages{{Name: "curl", FixedVersion: "2", VulnerabilityID: "CVE-1"}},
+		}, "deb", "app:1", "openvex", job.Output))
 		seen[job.OCIDir], seen[job.Output] = true, true
 		assert.Equal(t, ".json", filepath.Ext(job.Output))
 	}

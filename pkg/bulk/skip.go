@@ -67,6 +67,7 @@ func isArchSpecificTag(tag, baseTag string) bool {
 type existingPatchTags struct {
 	revisions []string // ascending; the last one is the latest
 	next      string   // the tag for a new patch, which does not exist yet
+	all       []string // every tag in the repository
 }
 
 // discoverExistingPatchTags finds the tags "<baseTag>" and "<baseTag>-N" in the
@@ -122,7 +123,7 @@ func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string)
 		}
 	}
 
-	result := existingPatchTags{revisions: make([]string, len(matching))}
+	result := existingPatchTags{revisions: make([]string, len(matching)), all: allTags}
 	for i, match := range matching {
 		result.revisions[i] = match.tag
 	}
