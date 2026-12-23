@@ -175,6 +175,9 @@ func TestWorkspaceMembersShareVersions(t *testing.T) {
 					"/srv/go.work": []byte("go 1.24.0\nuse (\n./a\n./b\n)\n"), "/srv/a/go.mod": member, "/workspace/go.mod": member,
 					"/srv/b/go.mod": []byte("module example.org/b\n\ngo 1.24.0\n\n" + tt.sibling),
 				}
+				if tt.sibling == "" {
+					files["/srv/b/go.mod"] = []byte("module example.org/lib\n\ngo 1.24.0\n")
+				}
 				if inImage {
 					files[goCheckFile] = []byte("ok")
 				}
@@ -192,5 +195,94 @@ func TestWorkspaceMembersShareVersions(t *testing.T) {
 				assert.Equal(t, tt.want, gm.LastTargetOutcomes()[0].ObservedVersion)
 			})
 		}
+	}
+}
+
+// With --ignore-errors, an outcome is what the final image has: a failed module
+// neither lends its rejected updates to others nor takes theirs away.
+func TestIgnoredGoModuleFailures(t *testing.T) {
+	goMod := func(requirements string) []byte {
+		return []byte("module example.org/m\n\ngo 1.24.0\n\n" + requirements)
+	}
+	const uuid, text = "require example.org/uuid v1.6.0\n", "require example.org/text v0.3.8\n"
+	update := func(name, installed, fixed string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "example.org/" + name, Type: utils.GoModules, InstalledVersion: installed, FixedVersion: fixed}
+	}
+	for name, tt := range map[string]struct {
+		files map[string][]byte
+		want  map[string]unversioned.TargetOutcomeStatus
+	}{
+		"a workspace member lacks what another module has": {
+			files: map[string][]byte{
+				"/app/a/go.mod": goMod("require example.org/uuid v1.3.0\n"), "/app/b/go.mod": goMod(text + "replace example.org/text => ./text\n"),
+				"/srv/solo/go.mod": goMod(uuid),
+			},
+			want: map[string]unversioned.TargetOutcomeStatus{"example.org/uuid": unversioned.TargetStatusFailed, "example.org/text": unversioned.TargetStatusFailed},
+		},
+		"another module fails for its own reason": {
+			files: map[string][]byte{
+				"/app/a/go.mod": goMod(uuid), "/app/b/go.mod": goMod(""), "/srv/solo/go.mod": goMod(text + "replace example.org/text => ./text\n"),
+			},
+			want: map[string]unversioned.TargetOutcomeStatus{"example.org/uuid": unversioned.TargetStatusVerified, "example.org/text": unversioned.TargetStatusFailed},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string][]byte{
+				goCheckFile: []byte("ok"), goModDetectFile: []byte("/app/a /app/b /srv/solo"), "/app/go.work": []byte("go 1.24.0\nuse (\n./a\n./b\n)\n"),
+			}
+			for file, content := range tt.files {
+				files[file] = content
+			}
+			gm := observedTestManager(files)
+			state := llb.Scratch()
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{
+				update("uuid", "v1.3.0", "1.6.0"), update("text", "v0.3.7", "0.3.8"),
+			}}, true)
+			require.NoError(t, err)
+			got := map[string]unversioned.TargetOutcomeStatus{}
+			for _, outcome := range gm.LastTargetOutcomes() {
+				got[outcome.Name] = outcome.Status
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// A workspace can use modules outside its own directory, and is the only place
+// that names them if the search finds others first.
+func TestWorkspaceMembersElsewhere(t *testing.T) {
+	goMod := func(version string) []byte {
+		return []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib " + version + "\n")
+	}
+	for _, tt := range []struct {
+		name, path string
+		files      map[string][]byte
+		inImage    bool
+		want       unversioned.TargetOutcomeStatus
+	}{
+		{name: "sibling directory", path: "svc/go.mod", inImage: true, want: unversioned.TargetStatusVerified, files: map[string][]byte{
+			"/app/go.work": []byte("go 1.24.0\nuse ../svc\n"), "/svc/go.mod": goMod("v1.2.4"),
+		}},
+		{name: "sibling directory, tooling", path: "svc/go.mod", want: unversioned.TargetStatusVerified, files: map[string][]byte{
+			"/app/go.work": []byte("go 1.24.0\nuse ../svc\n"), "/svc/go.mod": goMod("v1.2.3"), "/workspace/go.mod": goMod("v1.2.4"),
+		}},
+		{name: "not found by the search", want: unversioned.TargetStatusFailed, inImage: true, files: map[string][]byte{
+			goModDetectFile: []byte("/opt/app"), "/opt/app/go.mod": goMod("v1.2.4"),
+			"/app/go.work": []byte("go 1.24.0\nuse ./svc\n"), "/app/svc/go.mod": goMod("v1.2.3"),
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.files[goWorkDetectFile] = []byte("/app")
+			if tt.inImage {
+				tt.files[goCheckFile] = []byte("ok")
+			}
+			gm := observedTestManager(tt.files)
+			state := llb.Scratch()
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+				Name: "example.org/lib", Type: utils.GoModules, PkgPath: tt.path, InstalledVersion: "v1.2.3", FixedVersion: "1.2.4",
+			}}}, true)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, gm.LastTargetOutcomes()[0].Status)
+		})
 	}
 }
