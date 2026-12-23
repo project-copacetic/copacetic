@@ -23,7 +23,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/report"
-	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -563,9 +562,7 @@ var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryP
 		return false, fmt.Errorf("failed to parse report: %w", err)
 	}
 
-	// The parser keeps findings that no allowed version fixes, without a fixed version.
-	fixable := func(update unversioned.UpdatePackage) bool { return update.FixedVersion != "" }
-	return slices.ContainsFunc(updateManifest.OSUpdates, fixable) || slices.ContainsFunc(updateManifest.LangUpdates, fixable), nil
+	return updateManifest.HasFixes(), nil
 }
 
 // evaluatePatchAction decides from the reports of the latest existing patched

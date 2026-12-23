@@ -243,9 +243,9 @@ func platformReport(reports []types.PatchPlatform, platform *ocispecs.Platform) 
 
 // placeReports returns the reports in the report directory placed by the
 // platform they declare, and the reports that declare no architecture, to be
-// matched by their file names. Unlike platform discovery, it also places
-// reports with no OS family, as for a language-only image. Reports for another
-// operating system or a distribution Copa cannot patch are left out.
+// matched by their file names. Reports with no OS family, as for a language-only
+// image, are placed too. Reports for another operating system or a distribution
+// Copa cannot patch are left out.
 func placeReports(opts *types.Options) ([]types.PatchPlatform, map[string]bool, error) {
 	entries, err := os.ReadDir(opts.Report)
 	if err != nil {
