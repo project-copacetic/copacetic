@@ -214,7 +214,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	var langTargetOutcomes []unversioned.TargetOutcome
 	var langOutcomePackageTypes []string
 	if updates != nil && unversioned.HasFixes(updates.LangUpdates) {
-		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, opts.ImageName)
+		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, userImageReference(opts))
 		var langErrPkgsFromAllManagers []string
 		var combinedLangError error
 
@@ -495,6 +495,15 @@ func addResultAnnotations(result *gwclient.Result, annotations map[string]string
 	for key, value := range annotations {
 		result.AddMeta(exptypes.AnnotationManifestKey(nil, key), []byte(value))
 	}
+}
+
+// userImageReference returns the reference the user gave. ImageName may be pinned
+// to a digest, which drops the tag that can name a source release.
+func userImageReference(opts *Options) string {
+	if opts.SourceImageName != "" {
+		return opts.SourceImageName
+	}
+	return opts.ImageName
 }
 
 // packageType returns the package type string from the manager, or
