@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/moby/buildkit/client/connhelper"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,6 +64,48 @@ func TestGetDockerTransport(t *testing.T) {
 				t.Errorf("getDockerTransport() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
+		})
+	}
+}
+
+// A name that is not a docker context must not lose the given address.
+func TestGetDockerTransportKeepsGivenAddress(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	_, err := getDockerTransport("/copa-test/docker.sock")
+	require.NoError(t, err, "docker:///path names the daemon's socket")
+	_, err = getDockerTransport("no-such-context")
+	require.ErrorContains(t, err, `"no-such-context"`)
+}
+
+// Lookups and loading use the endpoint that the docker CLI would use.
+func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker CLI is not installed")
+	}
+	config := t.TempDir()
+	for _, name := range []string{"current", "selected"} {
+		dir := filepath.Join(config, "contexts", "meta", digest.FromString(name).Encoded())
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "meta.json"),
+			fmt.Appendf(nil, `{"Name":%q,"Metadata":{},"Endpoints":{"docker":{"Host":"tcp://%s:2375"}}}`, name, name), 0o600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(config, "config.json"), []byte(`{"currentContext":"current"}`), 0o600))
+	for _, tc := range []struct{ name, host, context, config, path, want string }{
+		{name: "current context", config: config, path: os.Getenv("PATH"), want: "tcp://current:2375"},
+		{name: "DOCKER_CONTEXT", context: "selected", config: config, path: os.Getenv("PATH"), want: "tcp://selected:2375"},
+		{name: "DOCKER_HOST wins", host: "tcp://host:2375", context: "selected", config: config, path: os.Getenv("PATH"), want: "tcp://host:2375"},
+		{name: "default context", config: t.TempDir(), path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
+		{name: "no docker CLI", config: config, path: t.TempDir(), want: dockerclient.DefaultDockerHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DOCKER_HOST", tc.host)
+			t.Setenv("DOCKER_CONTEXT", tc.context)
+			t.Setenv("DOCKER_CONFIG", tc.config)
+			t.Setenv("PATH", tc.path)
+			cli, err := NewDockerClient()
+			require.NoError(t, err)
+			defer cli.Close()
+			assert.Equal(t, tc.want, cli.DaemonHost())
 		})
 	}
 }

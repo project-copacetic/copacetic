@@ -13,11 +13,14 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/cpuguy83/go-docker/transport"
 	"github.com/cpuguy83/go-docker/version"
 	"github.com/moby/buildkit/client/connhelper"
+	dockerclient "github.com/moby/moby/client"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -55,13 +58,63 @@ func getDockerTransport(addr string) (transport.Doer, error) {
 
 	if !strings.Contains(addr, ":/") {
 		// This is probably a docker context name
-		var err error
-		addr, err = addrFromContext(addr)
-		if err != nil {
-			log.WithError(err).WithField("docker context", addr).Debug("Error getting docker context, assuming connection string")
+		contextAddr, err := addrFromContext(addr)
+		switch {
+		case err == nil:
+			addr = contextAddr
+		case filepath.IsAbs(addr):
+			// docker:///var/run/docker.sock names the daemon's socket.
+			log.WithError(err).WithField("address", addr).Debug("Not a docker context, using it as a unix socket path")
+			addr = "unix://" + addr
+		default:
+			return nil, fmt.Errorf("docker address %q is neither a connection string nor a usable docker context: %w", addr, err)
 		}
 	}
 	return transport.FromConnectionString(addr)
+}
+
+// dockerContextKey holds the environment that selects a docker context.
+type dockerContextKey struct{ context, config, home, path string }
+
+var (
+	dockerContextMu    sync.Mutex
+	dockerContextAddrs = map[dockerContextKey]string{}
+)
+
+// NewDockerClient returns a client for the daemon the docker CLI would use:
+// DOCKER_HOST, then DOCKER_CONTEXT, then the current docker context. Image
+// lookups and image loading must both use it, so that they mean one image store.
+func NewDockerClient() (*dockerclient.Client, error) {
+	opts := []dockerclient.Opt{dockerclient.FromEnv}
+	if os.Getenv(dockerclient.EnvOverrideHost) == "" {
+		if addr := currentDockerContextAddr(); addr != "" {
+			opts = append(opts, dockerclient.WithHost(addr))
+		}
+	}
+	return dockerclient.New(opts...)
+}
+
+// currentDockerContextAddr returns the endpoint of the selected docker context,
+// or "" for the default endpoint. It asks the docker CLI once per environment,
+// so every lookup in a run agrees and does not start another process.
+func currentDockerContextAddr() string {
+	key := dockerContextKey{os.Getenv("DOCKER_CONTEXT"), os.Getenv("DOCKER_CONFIG"), os.Getenv("HOME"), os.Getenv("PATH")}
+	dockerContextMu.Lock()
+	defer dockerContextMu.Unlock()
+	if addr, ok := dockerContextAddrs[key]; ok {
+		return addr
+	}
+	addr, err := AddrFromDockerContext()
+	switch {
+	case err == nil || errors.Is(err, errNoDockerContext):
+	case errors.Is(err, exec.ErrNotFound) && key.context == "":
+		// Without the docker CLI only the default endpoint is known.
+		log.WithError(err).Debug("Cannot read the docker context, using the default docker endpoint")
+	default:
+		log.WithError(err).Error("Error loading docker context, falling back to the default docker endpoint")
+	}
+	dockerContextAddrs[key] = addr
+	return addr
 }
 
 var errNoDockerContext = fmt.Errorf("no docker context found")
