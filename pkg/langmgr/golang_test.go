@@ -361,17 +361,16 @@ func TestCleanGoVersion(t *testing.T) {
 
 func TestFilterGoPackages(t *testing.T) {
 	tests := []struct {
-		name           string
-		input          unversioned.LangUpdatePackages
-		expected       int
-		expectedStdlib string
-		expectedNames  []string
+		name          string
+		input         unversioned.LangUpdatePackages
+		expected      int
+		expectedNames []string
 	}{
 		{
 			name: "all Go modules",
 			input: unversioned.LangUpdatePackages{
-				{Name: "pkg1", Type: utils.GoModules},
-				{Name: "pkg2", Type: utils.GoModules},
+				{Name: "pkg1", FixedVersion: "v1.0.1", Type: utils.GoModules},
+				{Name: "pkg2", FixedVersion: "v1.0.1", Type: utils.GoModules},
 			},
 			expected:      2,
 			expectedNames: []string{"pkg1", "pkg2"},
@@ -379,8 +378,8 @@ func TestFilterGoPackages(t *testing.T) {
 		{
 			name: "all Go binaries",
 			input: unversioned.LangUpdatePackages{
-				{Name: "pkg1", Type: utils.GoBinary},
-				{Name: "pkg2", Type: utils.GoBinary},
+				{Name: "pkg1", FixedVersion: "v1.0.1", Type: utils.GoBinary},
+				{Name: "pkg2", FixedVersion: "v1.0.1", Type: utils.GoBinary},
 			},
 			expected:      2,
 			expectedNames: []string{"pkg1", "pkg2"},
@@ -388,8 +387,8 @@ func TestFilterGoPackages(t *testing.T) {
 		{
 			name: "mixed Go modules and binaries",
 			input: unversioned.LangUpdatePackages{
-				{Name: "pkg1", Type: utils.GoModules},
-				{Name: "pkg2", Type: utils.GoBinary},
+				{Name: "pkg1", FixedVersion: "v1.0.1", Type: utils.GoModules},
+				{Name: "pkg2", FixedVersion: "v1.0.1", Type: utils.GoBinary},
 			},
 			expected:      2,
 			expectedNames: []string{"pkg1", "pkg2"},
@@ -397,19 +396,28 @@ func TestFilterGoPackages(t *testing.T) {
 		{
 			name: "mixed with other package types",
 			input: unversioned.LangUpdatePackages{
-				{Name: "pkg1", Type: utils.GoModules},
-				{Name: "pkg2", Type: utils.PythonPackages},
-				{Name: "pkg3", Type: utils.NodePackages},
-				{Name: "pkg4", Type: utils.GoBinary},
+				{Name: "pkg1", FixedVersion: "v1.0.1", Type: utils.GoModules},
+				{Name: "pkg2", FixedVersion: "v1.0.1", Type: utils.PythonPackages},
+				{Name: "pkg3", FixedVersion: "v1.0.1", Type: utils.NodePackages},
+				{Name: "pkg4", FixedVersion: "v1.0.1", Type: utils.GoBinary},
 			},
 			expected:      2,
 			expectedNames: []string{"pkg1", "pkg4"},
 		},
 		{
+			name: "stdlib is kept and rows without a fix are not",
+			input: unversioned.LangUpdatePackages{
+				{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.23.7", FixedVersion: "1.24.6"},
+				{Name: "pkg1", Type: utils.GoBinary},
+			},
+			expected:      1,
+			expectedNames: []string{"stdlib"},
+		},
+		{
 			name: "no Go packages",
 			input: unversioned.LangUpdatePackages{
-				{Name: "pkg1", Type: utils.PythonPackages},
-				{Name: "pkg2", Type: utils.NodePackages},
+				{Name: "pkg1", FixedVersion: "v1.0.1", Type: utils.PythonPackages},
+				{Name: "pkg2", FixedVersion: "v1.0.1", Type: utils.NodePackages},
 			},
 			expected: 0,
 		},
@@ -422,9 +430,8 @@ func TestFilterGoPackages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, stdlibFixedVersion := filterGoPackages(tt.input)
+			result := filterGoPackages(tt.input)
 			require.Len(t, result, tt.expected, "Expected %d packages, got %d", tt.expected, len(result))
-			assert.Equal(t, tt.expectedStdlib, stdlibFixedVersion, "stdlibFixedVersion mismatch")
 
 			// Verify all returned packages are Go packages with expected names
 			var names []string
@@ -439,49 +446,6 @@ func TestFilterGoPackages(t *testing.T) {
 			}
 		})
 	}
-
-	// Test stdlib detection
-	t.Run("stdlib detected", func(t *testing.T) {
-		input := unversioned.LangUpdatePackages{
-			{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.23.7", FixedVersion: "1.24.6"},
-			{Name: "golang.org/x/crypto", Type: utils.GoModules, FixedVersion: "v0.45.0"},
-		}
-		result, stdlibFixedVersion := filterGoPackages(input)
-		assert.NotEmpty(t, stdlibFixedVersion, "Expected stdlibFixedVersion to be set")
-		assert.Equal(t, "v1.24.6", stdlibFixedVersion)
-		assert.Len(t, result, 1, "Expected 1 non-stdlib package")
-		assert.Equal(t, "golang.org/x/crypto", result[0].Name)
-	})
-
-	t.Run("stdlib only", func(t *testing.T) {
-		input := unversioned.LangUpdatePackages{
-			{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.23.7", FixedVersion: "1.24.6"},
-		}
-		result, stdlibFixedVersion := filterGoPackages(input)
-		assert.NotEmpty(t, stdlibFixedVersion, "Expected stdlibFixedVersion to be set")
-		assert.Equal(t, "v1.24.6", stdlibFixedVersion)
-		assert.Len(t, result, 0, "Expected 0 non-stdlib packages")
-	})
-
-	t.Run("no stdlib", func(t *testing.T) {
-		input := unversioned.LangUpdatePackages{
-			{Name: "golang.org/x/crypto", Type: utils.GoModules, FixedVersion: "v0.45.0"},
-		}
-		result, stdlibFixedVersion := filterGoPackages(input)
-		assert.Empty(t, stdlibFixedVersion, "Expected stdlibFixedVersion to be empty")
-		assert.Len(t, result, 1)
-	})
-
-	t.Run("multiple stdlib vulns picks highest fix", func(t *testing.T) {
-		input := unversioned.LangUpdatePackages{
-			{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.22.0", FixedVersion: "1.23.5"},
-			{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.22.0", FixedVersion: "1.24.1"},
-			{Name: "stdlib", Type: utils.GoBinary, InstalledVersion: "v1.22.0", FixedVersion: "1.23.8"},
-		}
-		result, stdlibFixedVersion := filterGoPackages(input)
-		assert.Equal(t, "v1.24.1", stdlibFixedVersion, "Expected highest stdlib fix version")
-		assert.Len(t, result, 0)
-	})
 }
 
 func TestGetLanguageManagers_Go(t *testing.T) {
@@ -792,124 +756,6 @@ func TestRebuildFailureSliceFormat(t *testing.T) {
 		"rebuildFailure slice must format identically to the old []string representation")
 }
 
-func TestCollectGoBinaryInfo(t *testing.T) {
-	tests := []struct {
-		name        string
-		updates     unversioned.LangUpdatePackages
-		wantPaths   []string
-		wantVersion string
-	}{
-		{
-			name: "extracts paths and Go version from stdlib",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "stdlib", PkgPath: "manager", Type: utils.GoBinary, InstalledVersion: "v1.26.0"},
-				{Name: "golang.org/x/crypto", PkgPath: "manager", Type: utils.GoBinary},
-			},
-			wantPaths:   []string{"manager"},
-			wantVersion: "1.26.0",
-		},
-		{
-			name: "multiple paths no stdlib",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "golang.org/x/crypto", PkgPath: "bin/consul", Type: utils.GoBinary},
-				{Name: "golang.org/x/net", PkgPath: "bin/consul-agent", Type: utils.GoBinary},
-			},
-			wantPaths:   []string{"bin/consul", "bin/consul-agent"},
-			wantVersion: "",
-		},
-		{
-			name:      "skips non-gobinary",
-			updates:   unversioned.LangUpdatePackages{{Name: "flask", PkgPath: "app/requirements.txt", Type: "pip"}},
-			wantPaths: nil,
-		},
-		{
-			name: "skips gomod entries even if PkgPath set",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "github.com/foo/bar", PkgPath: "src/go.mod", Type: utils.GoModules},
-				{Name: "stdlib", PkgPath: "manager", Type: utils.GoBinary, InstalledVersion: "v1.26.0"},
-			},
-			wantPaths:   []string{"manager"},
-			wantVersion: "1.26.0",
-		},
-		{
-			name: "all gomod, no binary paths returned",
-			updates: unversioned.LangUpdatePackages{
-				{Name: "github.com/foo/bar", PkgPath: "src/go.mod", Type: utils.GoModules},
-				{Name: "github.com/baz/qux", PkgPath: "src/go.sum", Type: utils.GoModules},
-			},
-			wantPaths:   nil,
-			wantVersion: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			paths, goVersion := collectGoBinaryInfo(tt.updates)
-			assert.Equal(t, tt.wantPaths, paths)
-			assert.Equal(t, tt.wantVersion, goVersion)
-		})
-	}
-}
-
-func TestBuildSyntheticBinaryInfo(t *testing.T) {
-	tests := []struct {
-		name      string
-		paths     []string
-		goVCSURL  string
-		wantCount int
-		wantPaths []string
-		wantMod   string
-	}{
-		{
-			name:      "single binary path",
-			paths:     []string{"manager"},
-			goVCSURL:  "https://github.com/grafana/grafana-operator@v5.22.0",
-			wantCount: 1,
-			wantPaths: []string{"/manager"},
-			wantMod:   "github.com/grafana/grafana-operator",
-		},
-		{
-			name:      "multiple paths",
-			paths:     []string{"bin/consul", "bin/consul-agent"},
-			goVCSURL:  "https://github.com/hashicorp/consul@v1.22.4",
-			wantCount: 2,
-			wantPaths: []string{"/bin/consul", "/bin/consul-agent"},
-			wantMod:   "github.com/hashicorp/consul",
-		},
-		{
-			name:      "path already has leading slash",
-			paths:     []string{"/usr/local/bin/app"},
-			goVCSURL:  "https://github.com/example/app@v1.0.0",
-			wantCount: 1,
-			wantPaths: []string{"/usr/local/bin/app"},
-			wantMod:   "github.com/example/app",
-		},
-		{
-			name:      "empty paths",
-			paths:     []string{},
-			goVCSURL:  "https://github.com/example/app@v1.0.0",
-			wantCount: 0,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildSyntheticBinaryInfo(tt.paths, tt.goVCSURL, "1.26.0")
-			assert.Len(t, result, tt.wantCount)
-
-			for i, wantPath := range tt.wantPaths {
-				if i < len(result) {
-					assert.Equal(t, wantPath, result[i].Path)
-					assert.Equal(t, tt.wantMod, result[i].ModulePath)
-					assert.Equal(t, "0", result[i].BuildSettings["CGO_ENABLED"])
-					assert.Equal(t, "0755", result[i].FileMode)
-					assert.Equal(t, "0:0", result[i].FileOwner)
-				}
-			}
-		})
-	}
-}
-
 // TestBuildGoUpdateCmd asserts that the shell command emitted for both Go
 // module update sites uses `go mod tidy -e`. The -e flag tolerates broken
 // upstream go.mod files so that unrelated upstream module hygiene issues do
@@ -1037,8 +883,8 @@ func TestFilterGoDowngrades(t *testing.T) {
 				names = append(names, pkg.Name)
 			}
 			assert.Equal(t, tt.expectedNames, names)
-			assert.Equal(t, tt.expectedSkipped, skipped)
-			for _, skippedName := range skipped {
+			assert.ElementsMatch(t, tt.expectedSkipped, goUpdateKeys(skipped))
+			for _, skippedName := range goUpdateKeys(skipped) {
 				assert.NotContains(t, names, skippedName,
 					"skipped downgrade must not appear in the updates that get applied")
 			}
@@ -1160,33 +1006,6 @@ func TestIncompatibleVersionsPassValidation(t *testing.T) {
 	assert.True(t, isValidGoVersion("v28.0.0+incompatible"))
 	assert.NoError(t, validateGoVersion("v28.0.0+incompatible"))
 	assert.Equal(t, "v28.0.0+incompatible", cleanGoVersion("v28.0.0+incompatible"))
-}
-
-// TestBuildBinaryUpdateMap asserts that the binary-rebuild path normalizes the
-// versions it records as module requirements: a missing 'v' prefix is added and
-// pre-module major>=2 dependencies gain the +incompatible build tag, matching
-// the `go get` spec construction used by the in-image module path.
-func TestBuildBinaryUpdateMap(t *testing.T) {
-	updates := unversioned.LangUpdatePackages{
-		{Name: "github.com/docker/docker", FixedVersion: "v28.0.0"},
-		{Name: "github.com/moby/moby", FixedVersion: "28.0.0"},
-		{Name: "github.com/foo/bar/v2", FixedVersion: "v2.1.0"},
-		{Name: "golang.org/x/net", FixedVersion: "v0.23.0"},
-		{Name: "github.com/already/tagged", FixedVersion: "v3.1.0+incompatible"},
-		{Name: "github.com/no/fix", FixedVersion: ""},
-		{Name: "k8s.io/kubernetes", FixedVersion: "v1.30.0"},
-	}
-
-	got := buildBinaryUpdateMap(updates)
-
-	want := map[string]string{
-		"github.com/docker/docker":  "v28.0.0+incompatible",
-		"github.com/moby/moby":      "v28.0.0+incompatible",
-		"github.com/foo/bar/v2":     "v2.1.0",
-		"golang.org/x/net":          "v0.23.0",
-		"github.com/already/tagged": "v3.1.0+incompatible",
-	}
-	assert.Equal(t, want, got)
 }
 
 // TestVerifyGoModUpdates asserts that the post-update go.mod check catches
@@ -1846,7 +1665,7 @@ require golang.org/x/net v0.17.0
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, getPackageNames(got))
+			assert.Equal(t, tt.want, goUpdateKeys(got))
 		})
 	}
 }

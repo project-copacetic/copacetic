@@ -39,9 +39,9 @@ func TestDetermineBaseImage(t *testing.T) {
 			want: "golang:" + golangToolingTag,
 		},
 		{
-			name:      "empty build info",
+			name:      "unknown Go version still has the tooling image",
 			buildInfo: &BuildInfo{},
-			want:      "",
+			want:      "golang:" + golangToolingTag,
 		},
 	}
 
