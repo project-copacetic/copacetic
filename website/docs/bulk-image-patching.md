@@ -228,7 +228,7 @@ A report of a patched image is never used to patch, because it omits the fixes w
 If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture. Otherwise Copa warns and updates all outdated OS packages.
 
 - Library packages (`--pkg-types library`, experimental) can only be patched from a report. An image without reports of its source fails.
-- Scan source images again before each run. A job with an old source report does not install fixes that were published after the scan.
+- Scan source images again before each run. A job with an old source report does not install fixes that were published after the scan. If the report of the latest patched image lists a fixable vulnerability that the source report lacks, Copa does not use the source report.
 - Leave out source reports of native `manifest.wall` images. Copa's pinned Trivy version does not inventory that format, and native Chisel patching rejects reports.
 
 ### Report Directory Setup

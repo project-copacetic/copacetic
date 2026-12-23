@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -408,6 +409,17 @@ func TestBulkReports(t *testing.T) {
 			assert.Equal(t, tt.wantDirectory, job.Report != "" && filepath.Ext(job.Report) == "")
 		})
 	}
+}
+
+func TestSourceReportOlderThanPatchedImageReport(t *testing.T) {
+	dir := t.TempDir()
+	source, same, newer := filepath.Join(dir, "source.json"), filepath.Join(dir, "same.json"), filepath.Join(dir, "newer.json")
+	writeReport(t, source, "nginx:1.0", "amd64")
+	content := writeReport(t, same, "nginx:1.0-patched", "amd64")
+	require.NoError(t, os.WriteFile(newer, []byte(strings.Replace(content, "CVE-1", "CVE-2", 1)), 0o600))
+	opts := &types.Options{Scanner: "trivy", PkgTypes: "os"}
+	require.NoError(t, checkSourceReportsCover([]string{source}, []string{same}, opts))
+	require.ErrorContains(t, checkSourceReportsCover([]string{source}, []string{same, newer}, opts), "does not list CVE-2 in openssl")
 }
 
 func TestChartReportFileAppliesToItsImageOnly(t *testing.T) {

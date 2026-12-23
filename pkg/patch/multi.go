@@ -294,6 +294,7 @@ func patchPreparedMultiPlatformImage(
 	var hasErrors bool
 	var patchedAttempts int
 	var patchedSuccesses int
+	var upToDate int
 
 	for _, p := range platforms {
 		// rebind
@@ -376,6 +377,7 @@ func patchPreparedMultiPlatformImage(
 						Message:  "Already up-to-date",
 					}
 					patchedSuccesses++ // Count up-to-date as success
+					upToDate++
 					return nil
 				}
 
@@ -463,6 +465,12 @@ func patchPreparedMultiPlatformImage(
 		return fmt.Errorf("all platform patches failed")
 	}
 
+	// As for a single-platform image, there is no patched image to push or load
+	// when every examined platform is current. A requested layout is still written.
+	if !hasErrors && upToDate == patchedAttempts && opts.OCIDir == "" {
+		return types.ErrNoUpdatesFound
+	}
+
 	_, resolvedImage, resolvedPatchedTag, err := resolvePatchNames(opts)
 	if err != nil {
 		return err
@@ -541,7 +549,6 @@ func patchPreparedMultiPlatformImage(
 			}
 			fmt.Fprintln(os.Stderr, tui.RenderNextSteps(nextSteps))
 		}
-		// If no patches were needed (all up-to-date), that's fine - don't return an error
 	}
 
 	// OCI layout input has no final manifest digests until the export below,

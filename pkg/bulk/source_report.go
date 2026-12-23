@@ -16,6 +16,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
@@ -32,7 +33,10 @@ var (
 // images, including the job's own earlier output, would leave out updates that
 // the source image needs. Without a report for every platform to patch, OS
 // packages are updated comprehensively, and library packages are refused.
-func bindSourceReports(ctx context.Context, reports *reportIndex, opts *types.Options) (cleanup func(), err error) {
+//
+// latest is the newest existing patched image. Findings in its reports that the
+// source reports lack are newer than the source scan, which would not fix them.
+func bindSourceReports(ctx context.Context, reports *reportIndex, latest imageRef, opts *types.Options) (cleanup func(), err error) {
 	opts.Report = ""
 	cleanup = func() {}
 	if reports == nil {
@@ -40,6 +44,9 @@ func bindSourceReports(ctx context.Context, reports *reportIndex, opts *types.Op
 	}
 
 	bound, singlePlatform, err := sourceReports(ctx, reports.lookup(opts.Image), opts)
+	if err == nil && latest != (imageRef{}) {
+		err = checkSourceReportsCover(bound, reports.lookup(latest.String()), opts)
+	}
 	if err != nil {
 		if strings.Contains(opts.PkgTypes, utils.PkgTypeLibrary) {
 			return nil, fmt.Errorf("library packages cannot be patched without a vulnerability report of the source image in %s: %w", reports.path, err)
@@ -125,7 +132,8 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 			return nil, false, fmt.Errorf("there is no report for platform %s", key)
 		}
 		// Copa leaves the platform of such a report in a directory unpatched.
-		if !singlePlatform && !buildkit.IsSupportedOSType(found.osType) {
+		languageOnly := found.osType == "" && strings.Contains(opts.PkgTypes, utils.PkgTypeLibrary)
+		if !singlePlatform && !languageOnly && !buildkit.IsSupportedOSType(found.osType) {
 			return nil, false, fmt.Errorf("report %s has no supported OS", found.path)
 		}
 		bound = append(bound, found.path)
@@ -134,6 +142,48 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		return nil, false, fmt.Errorf("the image has no platform that can be patched")
 	}
 	return bound, singlePlatform, nil
+}
+
+// checkSourceReportsCover fails if the reports of the latest patched image list a
+// fixable vulnerability that no source report lists.
+func checkSourceReportsCover(sourcePaths, latestPaths []string, opts *types.Options) error {
+	type finding struct{ id, name, pkgType string }
+	known := make(map[finding]struct{})
+	for _, path := range sourcePaths {
+		if err := forEachFinding(path, opts, func(update *unversioned.UpdatePackage) error {
+			known[finding{update.VulnerabilityID, update.Name, update.Type}] = struct{}{}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	for _, path := range latestPaths {
+		if err := forEachFinding(path, opts, func(update *unversioned.UpdatePackage) error {
+			if _, ok := known[finding{update.VulnerabilityID, update.Name, update.Type}]; !ok && update.FixedVersion != "" {
+				return fmt.Errorf("the report of the source image is out of date: it does not list %s in %s, which %s reports; scan the source image again",
+					update.VulnerabilityID, update.Name, path)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func forEachFinding(path string, opts *types.Options, fn func(*unversioned.UpdatePackage) error) error {
+	manifest, err := report.TryParseScanReport(path, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
+	if err != nil {
+		return fmt.Errorf("report %s: %w", path, err)
+	}
+	for _, updates := range [][]unversioned.UpdatePackage{manifest.OSUpdates, manifest.LangUpdates} {
+		for i := range updates {
+			if err := fn(&updates[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func platformName(platform *ocispec.Platform) string {

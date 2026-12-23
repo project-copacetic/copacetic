@@ -584,7 +584,7 @@ func runJob(ctx context.Context, j *patchJob, reports *reportIndex, outputs *job
 	jobOpts.ChiselRelease = j.chiselRelease
 	jobOpts.OCIDir, jobOpts.Output = outputs.paths(j)
 
-	cleanup, err := bindSourceReports(ctx, reports, &jobOpts)
+	cleanup, err := bindSourceReports(ctx, reports, j.latest, &jobOpts)
 	if err != nil {
 		j.fail(err)
 		log.Errorf("Failed to patch %s: %v", j.source, err)

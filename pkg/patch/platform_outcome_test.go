@@ -391,8 +391,20 @@ func TestEmptyPkgTypesMeansOSPackages(t *testing.T) {
 	}
 	opts := outcomeOptions(image.ref)
 	opts.PkgTypes, opts.Report = "", filepath.Dir(originTestReport(t, "amd64"))
-	require.NoError(t, Patch(t.Context(), opts))
+	require.ErrorIs(t, Patch(t.Context(), opts), types.ErrNoUpdatesFound)
 	assert.Positive(t, updates)
+}
+
+func TestCurrentIndexIsNotPushedAgain(t *testing.T) {
+	image := pushOutcomeIndex(t, outcomeAMD64, outcomeARM64)
+	stubPlatformPatcher(t, func(*types.PatchPlatform) error { return types.ErrNoUpdatesFound })
+	opts := outcomeOptions(image.ref)
+	opts.Push = true
+	require.ErrorIs(t, Patch(t.Context(), opts), types.ErrNoUpdatesFound)
+	patched, err := name.ParseReference(image.ref + "-patched")
+	require.NoError(t, err)
+	_, err = remote.Head(patched)
+	require.Error(t, err, "a current image must not get a patched tag")
 }
 
 func TestInvalidOutputTagIsRejected(t *testing.T) {
