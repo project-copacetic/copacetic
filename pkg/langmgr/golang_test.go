@@ -2018,8 +2018,7 @@ require golang.org/x/net v0.23.0
 
 // TestUpgradePackagesWithToolingReportsUnprocessedModules asserts that a failure
 // in the tooling container reports the packages of the modules queued behind it
-// as well. Those modules are never processed, so with --ignore-errors their
-// packages would otherwise reach the validated set and be claimed as patched.
+// as well, because none of the modules is changed then.
 func TestUpgradePackagesWithToolingReportsUnprocessedModules(t *testing.T) {
 	files := map[string][]byte{
 		goModDetectFile: []byte("/app /srv\n"),
@@ -2048,7 +2047,7 @@ require golang.org/x/text v0.21.0
 
 	// The tooling container never runs here, so /workspace/go.mod is missing and
 	// verification of the first module fails before /srv is touched.
-	_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, true)
+	_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, false)
 
 	require.ErrorContains(t, err, "after update at /app")
 	assert.Equal(t, []string{"golang.org/x/net", "golang.org/x/text"}, failed,

@@ -1677,107 +1677,18 @@ func (gm *golangManager) upgradePackagesWithTooling(
 
 	state := *currentState
 
-	// Validate every module path before one of them is interpolated into a shell
-	// command further down.
-	for i := range targets {
-		if strings.ContainsAny(targets[i].dir, shellUnsafeChars) {
-			return currentState, goUpdateKeys(updates), fmt.Errorf("go.mod path contains unsafe characters: %s", targets[i].dir)
-		}
-	}
-
 	updated := make(map[string]*goModuleFiles, len(targets))
 	for i := range targets {
-		target, modPath := &targets[i], targets[i].dir
-		log.Debugf("Updating Go module at %s using tooling container", modPath)
-
-		// Create tooling container state with target platform
-		var toolingState llb.State
-		if gm.config.Platform != nil {
-			toolingState = llb.Image(toolingImage, llb.Platform(*gm.config.Platform))
-		} else {
-			toolingState = llb.Image(toolingImage)
-		}
-		// The image's own environment is not part of the state.
-		toolingState = toolingState.AddEnv("PATH", toolingGoPath)
-
-		// The Go source, if the image has it, says which requirements are in use.
-		toolingState = toolingState.File(
-			llb.Copy(state, modPath, "/workspace", &llb.CopyInfo{
-				CreateDestPath:      true,
-				CopyDirContentsOnly: true,
-				AllowWildcard:       true,
-				AllowEmptyWildcard:  true,
-				IncludePatterns:     []string{"go.mod", "go.sum", "**/*.go"},
-			}),
-		)
-
-		// Build update commands ONLY for this module's accountable updates so
-		// unrelated dependencies are never passed to `go get`.
-		getCommands, err := goGetCommands([]goVerifyTarget{target.goVerifyTarget})
+		newState, files, err := gm.updateGoModuleWithTooling(ctx, &state, &targets[i], toolingImage)
 		if err != nil {
-			return currentState, goUpdateKeys(updates), err
+			log.Errorf("Failed to update module at %s: %v", targets[i].dir, err)
+			if !ignoreErrors {
+				return currentState, goUpdateKeys(updates), err
+			}
+			continue // The module stays as it is.
 		}
-		if len(getCommands) > 0 {
-			// -e tolerates broken upstream go.mod files; see comment in the
-			// primary updateCmd above.
-			updateCmd := buildGoUpdateCmd("/workspace", strings.Join(getCommands, " && "))
-
-			log.Debugf("Executing in tooling container: %s", updateCmd)
-
-			toolingState = toolingState.Dir("/workspace").Run(
-				llb.Shlex(updateCmd),
-				llb.WithProxy(utils.GetProxy()),
-			).Root()
-		}
-
-		// Confirm the bumps survived 'go mod tidy -e' and the go directive was
-		// preserved. Because returning currentState discards all prior module
-		// mutations in this loop, every update in `updates` must be reported as
-		// failed on error.
-		goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, "/workspace/go.mod")
-		if extractErr != nil {
-			return currentState, goUpdateKeys(updates), fmt.Errorf("failed to read go.mod after update at %s: %w", modPath, extractErr)
-		}
-		goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, "/workspace/go.sum")
-		if goSumErr != nil {
-			return currentState, goUpdateKeys(updates), fmt.Errorf("failed to read go.sum after update at %s: %w", modPath, goSumErr)
-		}
-		if dirErr := verifyGoDirectivePreserved(target.beforeGoModData, goModBytes); dirErr != nil {
-			return currentState, goUpdateKeys(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
-		}
-		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, target.workReplaces, target.updates); verifyErr != nil {
-			return currentState, goUpdateKeys(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, verifyErr)
-		}
-		updated[modPath] = &goModuleFiles{goMod: goModBytes, goSum: goSumBytes}
-
-		// Check if vendor exists in original and update if so
-		hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
-		if hasVendor {
-			log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
-			vendorCmd := `sh -c 'cd /workspace && go mod vendor'`
-			toolingState = toolingState.Dir("/workspace").Run(
-				llb.Shlex(vendorCmd),
-				llb.WithProxy(utils.GetProxy()),
-			).Root()
-
-			// Copy vendor directory back
-			state = state.File(
-				llb.Copy(toolingState, "/workspace/vendor", modPath+"/vendor", &llb.CopyInfo{
-					CopyDirContentsOnly: true,
-					CreateDestPath:      true,
-				}),
-			)
-		}
-
-		// Copy updated go.mod and go.sum back to target
-		state = state.File(
-			llb.Copy(toolingState, "/workspace/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
-		)
-		state = state.File(
-			llb.Copy(toolingState, "/workspace/go.sum", modPath+"/go.sum", &llb.CopyInfo{
-				AllowWildcard: true,
-			}),
-		)
+		state = newState
+		updated[targets[i].dir] = files
 	}
 
 	log.Warn("Note: Go binaries are not automatically rebuilt in tooling container strategy. Updated go.mod/go.sum only.")
@@ -1790,6 +1701,106 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		}
 	}
 	return &state, failed, nil
+}
+
+// updateGoModuleWithTooling updates one module in a container of toolingImage. It
+// returns the state with the updated files, and the go.mod and go.sum files themselves.
+func (gm *golangManager) updateGoModuleWithTooling(
+	ctx context.Context, currentState *llb.State, target *goModuleTarget, toolingImage string,
+) (llb.State, *goModuleFiles, error) {
+	state, modPath := *currentState, target.dir
+	// The path is interpolated into a shell command further down.
+	if strings.ContainsAny(modPath, shellUnsafeChars) {
+		return llb.State{}, nil, fmt.Errorf("go.mod path contains unsafe characters: %s", modPath)
+	}
+	log.Debugf("Updating Go module at %s using tooling container", modPath)
+
+	// Create tooling container state with target platform
+	var toolingState llb.State
+	if gm.config.Platform != nil {
+		toolingState = llb.Image(toolingImage, llb.Platform(*gm.config.Platform))
+	} else {
+		toolingState = llb.Image(toolingImage)
+	}
+	// The image's own environment is not part of the state.
+	toolingState = toolingState.AddEnv("PATH", toolingGoPath)
+
+	// The Go source, if the image has it, says which requirements are in use.
+	toolingState = toolingState.File(
+		llb.Copy(state, modPath, "/workspace", &llb.CopyInfo{
+			CreateDestPath:      true,
+			CopyDirContentsOnly: true,
+			AllowWildcard:       true,
+			AllowEmptyWildcard:  true,
+			IncludePatterns:     []string{"go.mod", "go.sum", "**/*.go"},
+		}),
+	)
+
+	// Build update commands ONLY for this module's accountable updates so
+	// unrelated dependencies are never passed to `go get`.
+	getCommands, err := goGetCommands([]goVerifyTarget{target.goVerifyTarget})
+	if err != nil {
+		return llb.State{}, nil, err
+	}
+	if len(getCommands) > 0 {
+		// -e tolerates broken upstream go.mod files; see comment in the
+		// primary updateCmd above.
+		updateCmd := buildGoUpdateCmd("/workspace", strings.Join(getCommands, " && "))
+
+		log.Debugf("Executing in tooling container: %s", updateCmd)
+
+		toolingState = toolingState.Dir("/workspace").Run(
+			llb.Shlex(updateCmd),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
+	}
+
+	// Confirm the bumps survived 'go mod tidy -e' and the go directive was
+	// preserved.
+	goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, "/workspace/go.mod")
+	if extractErr != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to read go.mod after update at %s: %w", modPath, extractErr)
+	}
+	goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, "/workspace/go.sum")
+	if goSumErr != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to read go.sum after update at %s: %w", modPath, goSumErr)
+	}
+	if dirErr := verifyGoDirectivePreserved(target.beforeGoModData, goModBytes); dirErr != nil {
+		return llb.State{}, nil, fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
+	}
+	if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, target.workReplaces, target.updates); verifyErr != nil {
+		return llb.State{}, nil, fmt.Errorf("go module update verification failed at %s: %w", modPath, verifyErr)
+	}
+
+	// Check if vendor exists in original and update if so
+	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
+	if hasVendor {
+		log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
+		vendorCmd := `sh -c 'cd /workspace && go mod vendor'`
+		toolingState = toolingState.Dir("/workspace").Run(
+			llb.Shlex(vendorCmd),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
+
+		// Copy vendor directory back
+		state = state.File(
+			llb.Copy(toolingState, "/workspace/vendor", modPath+"/vendor", &llb.CopyInfo{
+				CopyDirContentsOnly: true,
+				CreateDestPath:      true,
+			}),
+		)
+	}
+
+	// Copy updated go.mod and go.sum back to target
+	state = state.File(
+		llb.Copy(toolingState, "/workspace/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
+	)
+	state = state.File(
+		llb.Copy(toolingState, "/workspace/go.sum", modPath+"/go.sum", &llb.CopyInfo{
+			AllowWildcard: true,
+		}),
+	)
+	return state, &goModuleFiles{goMod: goModBytes, goSum: goSumBytes}, nil
 }
 
 // extractOCISourceLabel reads org.opencontainers.image.source from the image's OCI config labels.

@@ -286,3 +286,34 @@ func TestWorkspaceMembersElsewhere(t *testing.T) {
 		})
 	}
 }
+
+// Without Go in the image, one module that cannot be updated leaves the others.
+func TestIgnoredToolingFailureKeepsOtherModules(t *testing.T) {
+	goMod := func(version, more string) []byte {
+		return []byte("module example.org/m\n\ngo 1.24.0\n\nrequire example.org/lib " + version + "\n" + more)
+	}
+	files := map[string][]byte{
+		"/srv/a/go.mod": goMod("v1.2.3", ""), "/srv/broken/go.mod": goMod("v1.2.4", "replace example.org/lib => ./lib\n"),
+		"/workspace/go.mod": goMod("v1.2.4", ""),
+	}
+	update := func(dir string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "example.org/lib", Type: utils.GoModules, PkgPath: dir + "/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4"}
+	}
+	manifest := &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{update("srv/broken"), update("srv/a")}}
+	files["/srv/go.work"] = []byte("go 1.24.0\nuse ./broken\nreplace example.org/lib => ./lib\n")
+
+	gm := observedTestManager(files)
+	state := llb.Scratch()
+	_, _, err := gm.InstallUpdates(t.Context(), &state, manifest, false)
+	require.ErrorContains(t, err, "contents are unversioned")
+
+	_, _, err = gm.InstallUpdates(t.Context(), &state, manifest, true)
+	require.NoError(t, err)
+	got := map[string]unversioned.TargetOutcomeStatus{}
+	for _, outcome := range gm.LastTargetOutcomes() {
+		got[outcome.PkgPath] = outcome.Status
+	}
+	assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{
+		"srv/broken/go.mod": unversioned.TargetStatusFailed, "srv/a/go.mod": unversioned.TargetStatusVerified,
+	}, got)
+}
