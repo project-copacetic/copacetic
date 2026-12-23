@@ -529,6 +529,22 @@ func TestValidateReportPlatform(t *testing.T) {
 			target: v1.Platform{OS: LINUX, Architecture: "arm", Variant: "v7"},
 		},
 		{
+			name: "report of a Windows image",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "windows", Arch: "amd64"},
+			}},
+			target:        v1.Platform{OS: LINUX, Architecture: "amd64"},
+			expectedError: "describes a windows image",
+		},
+		{
+			name: "report of a Windows image without an architecture",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "Windows"},
+			}},
+			target:        v1.Platform{OS: LINUX, Architecture: "amd64"},
+			expectedError: "describes a windows image",
+		},
+		{
 			name: "normalizes architecture alias",
 			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
 				Config: unversioned.Config{Arch: "x86_64"},

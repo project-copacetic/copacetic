@@ -216,7 +216,11 @@ func validateSourcePolicy(sourcePolicy *sourcepolicy.Policy) error {
 // sourcePolicyDistro returns the unsupported distribution that an image's
 // registry or repository path names, or "" if there is none.
 func sourcePolicyDistro(identifier string) string {
-	repository := strings.TrimPrefix(identifier, "docker-image://")
+	// Other sources, such as an HTTP mirror, do not name a distribution's image.
+	repository, isImage := strings.CutPrefix(identifier, "docker-image://")
+	if !isImage && strings.Contains(identifier, "://") {
+		return ""
+	}
 	repository, _, _ = strings.Cut(repository, "@")
 	if registry, path, found := strings.Cut(repository, "/"); found && strings.ContainsAny(registry, ".:") {
 		if strings.HasSuffix(registry, ".redhat.com") || strings.HasSuffix(registry, ".redhat.io") {

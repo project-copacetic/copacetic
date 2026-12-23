@@ -66,7 +66,7 @@ copa patch -i $IMAGE --pkg-types library --library-patch-level major ...
 
 Please note that the `--library-patch-level` flag requires the `--pkg-types library` option to be set. Default behavior is `patch` level if not specified.
 
-Copa orders versions by the rules of the package's ecosystem: PEP 440 for Python, SemVer for Node.js, Go module versions, and NuGet versions for .NET. It does not patch a package whose installed version is not valid there, and logs a warning. If no reported vulnerability has a fix that the patch level allows, Copa reports the image as up to date and does not create a patched image.
+Copa orders versions by the rules of the package's ecosystem: PEP 440 for Python, SemVer for Node.js, Go module versions, and NuGet versions for .NET. It does not patch a package whose installed version is not valid there, and logs a warning. If no reported vulnerability has a fix that the patch level allows, Copa reports the image as up to date and does not create a patched image. If the report lists fixes and Copa cannot apply any of them, it fails with the reasons and does not create a patched image, with or without `--ignore-errors`.
 
 With a [scanner plugin](./scanner-plugins.md) report, Copa applies the patch level only when you set `--library-patch-level`. Otherwise it installs the fixed versions the plugin reports, and uses `patch` only for a package whose fixed version lists several versions (such as `2.6.1, 2.7.0`).
 

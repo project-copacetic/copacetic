@@ -2,6 +2,8 @@ package patch
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -650,9 +652,9 @@ func resolveSinglePlatformSource(ctx context.Context, image string, ref referenc
 // Origin-integrity failures take precedence; other loader errors remain authoritative.
 func selectPatchWaitError(waitErr, patchBuildErr error) error {
 	// The loader/progress goroutines can observe cancellation before Build
-	// returns the integrity or end-of-life failure that caused it. Preserve
-	// that cause.
-	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) {
+	// returns the integrity, end-of-life or nothing-applied failure that caused
+	// it. Preserve that cause.
+	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) || errors.Is(patchBuildErr, errNothingApplied) {
 		return patchBuildErr
 	}
 	if errors.Is(waitErr, errOriginIntegrity) {
@@ -800,6 +802,10 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 		return nil
 	}
 
+	if os := updates.ForeignOS(); os != "" {
+		return fmt.Errorf("the scan report describes a %s image, and only Linux images can be patched; generate the report for the selected platform", os)
+	}
+
 	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArch == "" {
 		return nil
@@ -896,10 +902,20 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 	}
 
 	log.Debugf("Getting image descriptor for %s...", patchedImageName)
-	patchedDesc, err := utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	var patchedDesc *ispec.Descriptor
+	var err error
+	if pushed {
+		var exported *ispec.Descriptor
+		if patchResult != nil {
+			exported = patchResult.exported
+		}
+		patchedDesc, err = pushedDescriptor(ctx, patchedImageName, exported)
+	} else {
+		patchedDesc, err = utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	}
 	if patchedDesc == nil && err == nil && runtime == imageloader.Docker {
 		var source *buildkit.ImageSource
-		if keeps, storeErr := localStoreKeepsManifests(ctx); !pushed && (storeErr != nil || !keeps) {
+		if keeps, storeErr := localStoreKeepsManifests(ctx); storeErr != nil || !keeps {
 			// A classic Docker store keeps no manifest for the image just loaded
 			// into it, and a same-named registry image is a different object.
 			// Leave the digest unknown; the annotations added below still
@@ -910,7 +926,6 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 			// Older Docker inspection succeeds without exposing a descriptor.
 			// Recover the exported image's exact native archive identity, just as
 			// source capture does, so index assembly retains a real child digest.
-			// A pushed image is identified by its registry manifest.
 			source, err = resolveImageSource(ctx, patchedImageName)
 		}
 		if err == nil && source != nil {
@@ -1112,7 +1127,7 @@ func executePatchBuild(
 		// Execute the core patching logic
 		result, err := executePatchCoreWithSourceAnnotations(patchCtx, patchOpts, sourceAnnotations)
 		if err != nil {
-			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) {
+			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) || errors.Is(err, errNothingApplied) {
 				typedErr = err
 			}
 			return nil, err
@@ -1132,7 +1147,7 @@ func executePatchBuild(
 	// BuildKit can serialize callback errors and lose Go error identity.
 	// Build waits for the callback; retain its typed integrity failure locally
 	// so the caller cannot downgrade it to an ignorable platform failure, and
-	// its end-of-life error so that the user sees that cause.
+	// its end-of-life and nothing-applied errors so that the user sees that cause.
 	if typedErr != nil {
 		return nil, nil, typedErr
 	}
@@ -1140,8 +1155,10 @@ func executePatchBuild(
 	// Currently can only validate updates if updating via scanner
 	var patchedImageDigest string
 	if err == nil && solveResponse != nil {
-		digest := solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
-		patchedImageDigest = digest
+		patchedImageDigest = solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
+		if patchResult != nil {
+			patchResult.exported = exportedDescriptor(solveResponse.ExporterResponse)
+		}
 	}
 	hasValidatedUpdates := validatedManifest != nil &&
 		(len(validatedManifest.OSUpdates) > 0 || len(validatedManifest.LangUpdates) > 0)
@@ -1170,6 +1187,44 @@ func executePatchBuild(
 	}
 
 	return patchResult, platformVEX, err
+}
+
+// exportedDescriptor returns the manifest that BuildKit reports to have exported,
+// or nil if it reports none. The size is 0 if BuildKit reports only the digest.
+func exportedDescriptor(response map[string]string) *ispec.Descriptor {
+	if encoded := response[exptypes.ExporterImageDescriptorKey]; encoded != "" {
+		var desc ispec.Descriptor
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err == nil {
+			err = json.Unmarshal(data, &desc)
+		}
+		if err == nil && desc.Digest.Validate() == nil {
+			// The caller sets the annotations and the platform.
+			return &ispec.Descriptor{MediaType: desc.MediaType, Digest: desc.Digest, Size: desc.Size}
+		}
+		log.Debugf("Ignoring the exporter's image descriptor %q: %v", encoded, err)
+	}
+	if dgst := digest.Digest(response[exptypes.ExporterImageDigestKey]); dgst.Validate() == nil {
+		return &ispec.Descriptor{Digest: dgst}
+	}
+	return nil
+}
+
+// pushedDescriptor returns the descriptor of the image that BuildKit just pushed.
+// A local image of the same name can be an older one, so only the exporter's
+// answer and the registry count.
+func pushedDescriptor(ctx context.Context, patchedImageName string, exported *ispec.Descriptor) (*ispec.Descriptor, error) {
+	if exported == nil {
+		return utils.GetRemoteImageDescriptor(ctx, patchedImageName)
+	}
+	if exported.MediaType != "" && exported.Size > 0 {
+		return exported, nil
+	}
+	named, err := reference.ParseNormalizedNamed(patchedImageName)
+	if err != nil {
+		return nil, fmt.Errorf("parse pushed image name %q: %w", patchedImageName, err)
+	}
+	return utils.GetRemoteImageDescriptor(ctx, reference.TrimNamed(named).Name()+"@"+exported.Digest.String())
 }
 
 // shouldIncludeOSUpdates returns true if OS updates should be included based on package types.
@@ -1201,13 +1256,31 @@ func validatedUpdateManifest(
 // pythonNameSeparators are the characters that PEP 503 treats as one separator.
 var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
 
-// vexPackageName returns the name under which a VEX document identifies a package,
-// so that every spelling of a Python name counts as one package.
-func vexPackageName(pkgType, name string) string {
-	if pkgType == utils.PythonPackages {
-		return strings.ToLower(pythonNameSeparators.ReplaceAllString(name, "-"))
+// supportedLangTypes are the language package types that have a manager.
+var supportedLangTypes = map[string]bool{
+	utils.PythonPackages: true,
+	utils.NodePackages:   true,
+	utils.GoModules:      true,
+	utils.GoBinary:       true,
+	utils.DotNetPackages: true,
+}
+
+// vexComponent is what a VEX document can tell apart: it names a package by its
+// ecosystem, name and version, and not by the file that contains it.
+type vexComponent struct{ ecosystem, name, version string }
+
+// vexComponentOf returns the component of an update, so that every spelling of a
+// Python name, and a Go module in a binary and in a go.mod file, count as one.
+func vexComponentOf(u *unversioned.UpdatePackage) vexComponent {
+	c := vexComponent{u.Type, u.Name, u.InstalledVersion}
+	switch u.Type {
+	case utils.PythonPackages:
+		c.name = strings.ToLower(pythonNameSeparators.ReplaceAllString(u.Name, "-"))
+	case utils.GoModules, utils.GoBinary:
+		c.ecosystem, c.name = "golang", strings.ToLower(u.Name)
+		c.version = strings.TrimPrefix(u.InstalledVersion, "v")
 	}
-	return name
+	return c
 }
 
 // populateValidatedManifest fills validatedManifest with updates that were
@@ -1220,7 +1293,7 @@ func vexPackageName(pkgType, name string) string {
 //     the instance is considered remediated only when Status == TargetStatusVerified
 //     and ObservedVersion satisfies the advisory.
 //   - If an advisory affects multiple paths of the same logical component
-//     (Type, Name, InstalledVersion, VulnerabilityID) and ANY path is unpatched,
+//     (see vexComponentOf) with one VulnerabilityID and ANY path is unpatched,
 //     skipped, or failed, the aggregate VEX fixed claim for that component+advisory
 //     is suppressed so OpenVEX never overstates remediation.
 func populateValidatedManifest(
@@ -1257,18 +1330,10 @@ func populateValidatedManifest(
 		reportedTypes[o.Type] = true
 	}
 
-	// Only known supported language package types can use the legacy
-	// error-list fallback; unsupported plugin package types have no manager and
-	// must NEVER be credited as fixed.
-	supportedLangTypes := map[string]bool{
-		utils.PythonPackages: true,
-		utils.NodePackages:   true,
-		utils.GoModules:      true,
-		utils.GoBinary:       true,
-		utils.DotNetPackages: true,
+	type vexAggKey struct {
+		component vexComponent
+		vulnID    string
 	}
-
-	type vexAggKey struct{ pkgType, name, installed, vulnID string }
 	blockedAgg := make(map[vexAggKey]bool)
 
 	type candidateRow struct {
@@ -1280,7 +1345,7 @@ func populateValidatedManifest(
 
 	for i := range updates.LangUpdates {
 		u := &updates.LangUpdates[i]
-		aggKey := vexAggKey{u.Type, vexPackageName(u.Type, u.Name), u.InstalledVersion, u.VulnerabilityID}
+		aggKey := vexAggKey{vexComponentOf(u), u.VulnerabilityID}
 		rowOK := false
 		outUpdate := *u
 
@@ -1305,6 +1370,8 @@ func populateValidatedManifest(
 				}
 			}
 		case supportedLangTypes[u.Type]:
+			// The legacy error list. Unsupported plugin package types have no
+			// manager and must never be credited as fixed.
 			rowOK = !slices.Contains(langErrored, u.Name)
 		default:
 			// Unsupported language type: no manager ran, so never claim fixed.

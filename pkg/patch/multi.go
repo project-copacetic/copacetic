@@ -293,8 +293,8 @@ func patchPreparedMultiPlatformImage(
 	// Track if any platforms errored, and patch attempt/success stats (exclude preserved)
 	var hasErrors bool
 	var patchedAttempts int
-	var patchedSuccesses int
-	var upToDate int
+	var patched, upToDate int
+	var notApplied []string // platforms with fixes of which none could be applied
 
 	for _, p := range platforms {
 		// rebind
@@ -376,8 +376,24 @@ func patchPreparedMultiPlatformImage(
 						Ref:      sourceDisplayName(opts) + " (original)",
 						Message:  "Already up-to-date",
 					}
-					patchedSuccesses++ // Count up-to-date as success
 					upToDate++
+					return nil
+				}
+				if errors.Is(err, errNothingApplied) {
+					// The image index keeps the platform as it was, and says so.
+					original, preserveErr := originalPlatformResult(gctx, opts, &p, sourceDescriptors[platformKey])
+					if preserveErr != nil {
+						return fmt.Errorf("preserve unpatched platform %s: %w", platformLabel, preserveErr)
+					}
+					patchResults = append(patchResults, *original)
+					markPlatformPreserved(platforms, platformKey)
+					summaryMap[platformKey] = &types.MultiPlatformSummary{
+						Platform: platformLabel,
+						Status:   "Not Patched",
+						Ref:      sourceDisplayName(opts) + " (original reference)",
+						Message:  err.Error(),
+					}
+					notApplied = append(notApplied, platformLabel+": "+strings.TrimPrefix(err.Error(), errNothingApplied.Error()+": "))
 					return nil
 				}
 
@@ -416,7 +432,7 @@ func patchPreparedMultiPlatformImage(
 				Ref:      res.PatchedRef.String(),
 				Message:  "Successfully patched",
 			}
-			patchedSuccesses++
+			patched++
 			return nil
 		})
 	}
@@ -459,16 +475,21 @@ func patchPreparedMultiPlatformImage(
 		return fmt.Errorf("one or more platform patches failed")
 	}
 
-	// When ignoring errors, still fail if every real patch attempt failed.
-	// Only consider real patch attempts (exclude preserved).
-	if hasErrors && patchedAttempts > 0 && patchedSuccesses == 0 {
-		return fmt.Errorf("all platform patches failed")
-	}
-
 	// As for a single-platform image, there is no patched image to push or load
-	// when every examined platform is current. A requested layout is still written.
-	if !hasErrors && upToDate == patchedAttempts && opts.OCIDir == "" {
-		return types.ErrNoUpdatesFound
+	// when no platform was patched. A requested layout is still written if at least
+	// one platform is current.
+	if patched == 0 && (opts.OCIDir == "" || upToDate == 0) {
+		slices.Sort(notApplied)
+		switch {
+		case hasErrors && upToDate == 0 && len(notApplied) == 0:
+			return fmt.Errorf("all platform patches failed")
+		case hasErrors:
+			return fmt.Errorf("no platform was patched: %d of %d failed, and no output was written", patchedAttempts-upToDate-len(notApplied), patchedAttempts)
+		case len(notApplied) > 0:
+			return fmt.Errorf("%w, and no output was written: %s", errNothingApplied, strings.Join(notApplied, "; "))
+		case upToDate == patchedAttempts && opts.OCIDir == "":
+			return types.ErrNoUpdatesFound
+		}
 	}
 
 	_, resolvedImage, resolvedPatchedTag, err := resolvePatchNames(opts)

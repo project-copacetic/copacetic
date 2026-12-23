@@ -50,6 +50,18 @@ var (
 	validPlatformSpecs   = buildValidPlatformSpecs()
 )
 
+// PatchesPlatform reports whether patching a named image patches platform, unless
+// told otherwise. It preserves the others.
+func PatchesPlatform(platform *ispec.Platform) bool {
+	return canPatchPlatform(&types.Options{}, platform)
+}
+
+// ArchTag returns the tag of one platform's image when a multi-platform image is
+// patched as tag.
+func ArchTag(tag string, platform *ispec.Platform) string {
+	return archTag(tag, platform.Architecture, platform.Variant)
+}
+
 func isSupportedPatchPlatform(candidate *ispec.Platform) bool {
 	if candidate == nil {
 		return false

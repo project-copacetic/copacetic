@@ -263,7 +263,7 @@ func placeReports(opts *types.Options) ([]types.PatchPlatform, map[string]bool, 
 			return nil, nil, errors.Wrapf(err, "failed to parse report %s", path)
 		}
 		config := updates.Metadata.Config
-		if osName := strings.TrimSpace(config.OS); osName != "" && osName != osLinux {
+		if updates.ForeignOS() != "" {
 			continue
 		}
 		if family := updates.Metadata.OS.Type; family != "" && !buildkit.IsSupportedOSType(family) {

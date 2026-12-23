@@ -1,6 +1,9 @@
 package unversioned
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
@@ -72,6 +75,15 @@ func HasFixes(updates []UpdatePackage) bool {
 // HasFixes reports whether the report leaves anything to install.
 func (m *UpdateManifest) HasFixes() bool {
 	return HasFixes(m.OSUpdates) || HasFixes(m.LangUpdates)
+}
+
+// ForeignOS returns the operating system that the scanned image declares if it is
+// not Linux, which is the only one Copa patches, and "" otherwise.
+func (m *UpdateManifest) ForeignOS() string {
+	if os := strings.ToLower(strings.TrimSpace(m.Metadata.Config.OS)); os != "linux" {
+		return os
+	}
+	return ""
 }
 
 type UpdatePackages []UpdatePackage

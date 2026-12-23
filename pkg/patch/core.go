@@ -13,6 +13,7 @@ import (
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -86,6 +87,9 @@ type Result struct {
 	// BuildKit state and config (only set if ReturnState is true)
 	PatchedState *llb.State
 	ConfigData   []byte
+
+	// exported is the manifest that BuildKit exported, if it said which.
+	exported *ispec.Descriptor
 }
 
 // Context wraps the context and gateway client for core operations.
@@ -270,6 +274,11 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// Merge OS-level error packages with language-level error packages.
 	errPkgs := utils.DeduplicateStringSlice(append(slices.Clone(osErrPkgs), langErrPkgs...))
 
+	if err := nothingAppliedError(updates, osErrPkgs, langErrPkgs, langTargetOutcomes, langOutcomePackageTypes); err != nil {
+		trySendError(opts.ErrorChannel, err)
+		return nil, err
+	}
+
 	// A re-patch keeps the original's layers and one layer with every patch.
 	squashed, err := buildkit.SafeSquashRepatch(ctx, c, config, patchedImageState)
 	if err != nil {
@@ -362,6 +371,66 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		PatchedState:            preservedState,  // Always preserve for OCI export
 		ConfigData:              preservedConfig, // Always preserve for OCI export
 	}, nil
+}
+
+// errNothingApplied means that the report has fixes to install and that none of
+// them was applied, so that the image is neither patched nor up to date.
+var errNothingApplied = errors.New("none of the reported fixes could be applied")
+
+// nothingAppliedError returns an errNothingApplied that names the reasons if every
+// fix in the report was skipped or failed, and nil otherwise.
+func nothingAppliedError(
+	updates *unversioned.UpdateManifest,
+	osErrored, langErrored []string,
+	outcomes []unversioned.TargetOutcome,
+	outcomePackageTypes []string,
+) error {
+	if updates == nil || !updates.HasFixes() {
+		return nil
+	}
+	var reasons []string
+	for i := range updates.OSUpdates {
+		u := &updates.OSUpdates[i]
+		if u.FixedVersion == "" {
+			continue
+		}
+		if !slices.Contains(osErrored, u.Name) {
+			return nil
+		}
+		reasons = append(reasons, u.Name)
+	}
+	withOutcomes := slices.Clone(outcomePackageTypes)
+	for i := range outcomes {
+		if outcomes[i].Status == unversioned.TargetStatusVerified {
+			return nil
+		}
+		withOutcomes = append(withOutcomes, outcomes[i].Type)
+		reason := outcomes[i].Name
+		if outcomes[i].Reason != "" {
+			reason += " (" + outcomes[i].Reason + ")"
+		}
+		reasons = append(reasons, reason)
+	}
+	for i := range updates.LangUpdates {
+		u := &updates.LangUpdates[i]
+		if u.FixedVersion == "" || slices.Contains(withOutcomes, u.Type) {
+			continue
+		}
+		if !supportedLangTypes[u.Type] {
+			reasons = append(reasons, fmt.Sprintf("%s (Copa cannot patch %s packages)", u.Name, u.Type))
+			continue
+		}
+		if !slices.Contains(langErrored, u.Name) {
+			return nil
+		}
+		reasons = append(reasons, u.Name)
+	}
+	const maxReasons = 5
+	reasons = utils.DeduplicateStringSlice(reasons)
+	if more := len(reasons) - maxReasons; more > 0 {
+		reasons = append(reasons[:maxReasons], fmt.Sprintf("and %d more", more))
+	}
+	return fmt.Errorf("%w: %s", errNothingApplied, strings.Join(reasons, ", "))
 }
 
 var errOriginIntegrity = buildkit.ErrOriginIntegrity

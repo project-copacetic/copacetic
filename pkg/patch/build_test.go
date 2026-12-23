@@ -173,6 +173,7 @@ func TestValidateSourcePolicyMatchesRepository(t *testing.T) {
 		{"organization", mariner, "docker-image://quay.io/almalinuxorg/9-base:9", "AlmaLinux is not supported"},
 		{"mirror", mariner, "docker-image://registry.example.com:5000/mirror/rockylinux:9", "RockyLinux is not supported"},
 		{"Red Hat registry", mariner, "docker-image://registry.access.redhat.com/ubi9/ubi:latest", "RedHat is not supported"},
+		{"source that is no image", "https://example.com/source.tar", "https://mirror.example/redhat/source.tar", ""},
 		{"same distro", "docker-image://docker.io/library/almalinux:9", "docker-image://registry.example.com/almalinux:9", ""},
 		{"one unsupported distro for another", "docker-image://docker.io/library/almalinux:9", "docker-image://docker.io/library/rockylinux:9", "RockyLinux is not supported"},
 	}

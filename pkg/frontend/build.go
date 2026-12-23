@@ -463,6 +463,9 @@ func validateFrontendReportPlatform(updates *unversioned.UpdateManifest, targetP
 	if updates == nil {
 		return nil
 	}
+	if os := updates.ForeignOS(); os != "" {
+		return fmt.Errorf("the scan report describes a %s image, and only Linux images can be patched", os)
+	}
 	reportArchitecture := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArchitecture == "" {
 		return nil

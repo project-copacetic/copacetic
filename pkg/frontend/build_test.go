@@ -253,6 +253,14 @@ func TestValidateFrontendReportPlatform(t *testing.T) {
 			target: &ocispecs.Platform{OS: osLinux, Architecture: "arm64"},
 		},
 		{
+			name: "Windows image",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "windows", Arch: "amd64"},
+			}},
+			target:  &ocispecs.Platform{OS: osLinux, Architecture: "amd64"},
+			wantErr: "describes a windows image",
+		},
+		{
 			name: "mismatched architecture",
 			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
 				Config: unversioned.Config{Arch: "amd64"},

@@ -664,7 +664,7 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 		unsupportedOS := ""
 		if osType := strings.TrimSpace(report.Metadata.OS.Type); osType != "" && !IsSupportedOSType(osType) {
 			unsupportedOS = osType
-		} else if imageOS := strings.TrimSpace(report.Metadata.Config.OS); imageOS != "" && imageOS != linux {
+		} else if imageOS := report.ForeignOS(); imageOS != "" {
 			unsupportedOS = imageOS
 		}
 		if unsupportedOS != "" {

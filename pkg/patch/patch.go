@@ -541,6 +541,12 @@ func getErrorInfo(err error) tui.ErrorInfo {
 			Message: errStr,
 			Hint:    "Check that the image has a supported platform and that a scan report names it",
 		}
+	case errors.Is(err, errNothingApplied):
+		return tui.ErrorInfo{
+			Title:   "Nothing Patched",
+			Message: errStr,
+			Hint:    "The image still has the reported vulnerabilities, and no patched image was written",
+		}
 	case errors.Is(err, errEOLOperatingSystem):
 		return tui.ErrorInfo{
 			Title:   "End of Life OS Detected",
