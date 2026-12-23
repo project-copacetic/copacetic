@@ -1116,6 +1116,24 @@ func TestGetChrootToolImage(t *testing.T) {
 			expected:  "amazonlinux:2023",
 		},
 		{
+			name:      "Amazon Linux 2 as reported by Trivy",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2 (Karoo)",
+			expected:  "amazonlinux:2",
+		},
+		{
+			name:      "Amazon Linux 2023 as reported by Trivy",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2023.6.20241010 (Amazon Linux)",
+			expected:  "amazonlinux:2023",
+		},
+		{
+			name:      "Amazon Linux 1",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2018.03",
+			expected:  "amazonlinux:1",
+		},
+		{
 			name:      "Oracle Linux 8",
 			osType:    utils.OSTypeOracle,
 			osVersion: "8.9",
@@ -1432,6 +1450,26 @@ func TestRPMUpdateAllUpgradesOnTopOfCheck(t *testing.T) {
 				}
 			}
 			assert.Equal(t, checkDigest, diffLower, "the patch should be diffed against the check step")
+		})
+	}
+}
+
+// The mirrors of Amazon Linux 2023 only know dated releases and "latest".
+func TestDNFChrootReleaseVersion(t *testing.T) {
+	for _, tt := range []struct{ osType, osVersion, want string }{
+		{utils.OSTypeRocky, "9.3", "9.3"},
+		{utils.OSTypeFedora, "45", "45"},
+		{utils.OSTypeAmazon, "2 (Karoo)", "2"},
+		{utils.OSTypeAmazon, "2023", "latest"},
+		{utils.OSTypeAmazon, "2023.6.20241010 (Amazon Linux)", "latest"},
+	} {
+		t.Run(tt.osType+" "+tt.osVersion, func(t *testing.T) {
+			client := updateAllClient(testUpdatesAppliedMarker, rpmIgnoredFailureLogPath, "")
+			rm := &rpmManager{config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, osType: tt.osType, osVersion: tt.osVersion}
+			_, _, err := rm.dnfChrootInstallUpdates(t.Context(), nil, "tool:image", testLinuxPlatform(), false)
+			require.NoError(t, err)
+			command := findCommand(t, solvedCommands(t, client), "COPA_CHROOT_DIR")
+			assert.Contains(t, command.Meta.Env, "COPA_RELEASE_VER="+tt.want)
 		})
 	}
 }

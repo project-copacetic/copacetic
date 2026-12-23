@@ -45,7 +45,7 @@ All images being passed into Copa have their versioning data carefully extracted
 
 #### Debian
 
-All debian-based images have their `minor.patch` versioning stripped and `-slim` appended. e.g. if `nginx:1.21.6` is being patched, `ghcr.io/project-copacetic/copacetic/debian:11-slim` is used as the tooling image.
+All debian-based images have their `minor.patch` versioning stripped and `-slim` appended. e.g. if `nginx:1.21.6` is being patched, `ghcr.io/project-copacetic/copacetic/debian:11-slim` is used as the tooling image. Debian testing and unstable have no version number, so their codename is used instead, e.g. `debian:forky-slim`.
 
 For Distroless images with `/var/lib/dpkg/status.d`, Copa uses the tooling image
 to run package maintainer scripts. If the target has no Debconf configuration,
@@ -88,6 +88,10 @@ Azure Linux based images will use `ghcr.io/project-copacetic/copacetic/azurelinu
 #### CBL-Mariner (Azure Linux 1 and 2), CentOS, Oracle Linux, Rocky Linux, Alma Linux, Fedora, and Amazon Linux
 
 These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0`
+
+Amazon Linux images without package-management tools use `amazonlinux:<major version>`.
+For Amazon Linux 2023, Copa installs updates from the `latest` release, because
+the repositories of a dated release never receive any.
 
 Fedora images without package-management tools use `fedora:<version>` for the
 chroot update operation. Copa reads repository definitions from the target

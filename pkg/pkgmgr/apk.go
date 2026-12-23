@@ -244,17 +244,9 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	} else {
 		// if updates is not specified, update all packages
-		installCmd := `output=$(apk upgrade --no-cache 2>&1); if [ $? -ne 0 ]; then echo "$output" >>error_log.txt; fi`
-		apkInstalled = apkUpdated.Run(
-			buildkit.Sh(installCmd),
-			llb.WithProxy(utils.GetProxy()),
-			llb.WithCustomName("Upgrading all packages")).Root()
-
-		// Validate no errors were encountered if updating all
-		if !ignoreErrors {
-			apkInstalled = apkInstalled.Run(
-				buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-				llb.WithCustomName("Validating package updates")).Root()
+		apkInstalled, err = upgradeAll(ctx, am.config.Client, &apkUpdated, "apk upgrade --no-cache", ignoreErrors)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 

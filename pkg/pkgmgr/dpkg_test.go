@@ -434,6 +434,18 @@ func TestGetAPTImageName(t *testing.T) {
 			want:           "ghcr.io/project-copacetic/copacetic/debian:11-slim",
 		},
 		{
+			name:      "Debian unstable from os-release uses its codename",
+			osType:    utils.OSTypeDebian,
+			osVersion: "forky",
+			want:      "debian:forky-slim",
+		},
+		{
+			name:      "Debian unstable from a scan report uses its codename",
+			osType:    utils.OSTypeDebian,
+			osVersion: "forky/sid",
+			want:      "debian:forky-slim",
+		},
+		{
 			name:      "newer Debian uses stable slim",
 			osType:    utils.OSTypeDebian,
 			osVersion: "13",
@@ -446,6 +458,19 @@ func TestGetAPTImageName(t *testing.T) {
 			assert.Equal(t, tt.want, getAPTImageName(tt.osType, tt.osVersion, tt.useCachePrefix))
 		})
 	}
+}
+
+func TestDPKGInstallUpdatesRejectsUnknownRelease(t *testing.T) {
+	ref := new(mocks.MockReference)
+	ref.On("StatFile", mock.Anything, mock.Anything).Return((*fstypes.Stat)(nil), os.ErrNotExist)
+	result := gwclient.NewResult()
+	result.SetRef(ref)
+	client := new(mocks.MockGWClient)
+	client.On("Solve", mock.Anything, mock.Anything).Return(result, nil)
+
+	dm := &dpkgManager{osType: utils.OSTypeDebian, config: &buildkit.Config{Client: client, ImageState: llb.Scratch().Platform(ocispecs.Platform{OS: "linux", Architecture: "amd64"})}}
+	_, _, err := dm.InstallUpdates(t.Context(), nil, false)
+	require.ErrorContains(t, err, "the debian release of the image is unknown")
 }
 
 func TestParseDPKGProbeResult(t *testing.T) {

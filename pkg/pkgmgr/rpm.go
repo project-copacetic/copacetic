@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -44,6 +45,9 @@ const (
 // rpmResultManifestPath is where the tooling container writes the installed
 // package versions, outside the image's filesystem.
 const rpmResultManifestPath = "/tmp/copa-rpm-manifest"
+
+// rpmIgnoredFailureLogPath is the ignored failure log in the tooling container.
+const rpmIgnoredFailureLogPath = "/tmp/" + ignoredFailureLog
 
 type rpmToolPaths map[string]string
 
@@ -167,6 +171,18 @@ func getRPMImageName(manifest *unversioned.UpdateManifest, osType string, osVers
 	return fmt.Sprintf("%s/%s:%s", imagePrefix, image, version)
 }
 
+// amazonLinuxMajorVersion returns the major version from an os-release version
+// such as "2023" or a scanner's, such as "2023.6.20241010 (Amazon Linux)".
+func amazonLinuxMajorVersion(osVersion string) string {
+	version, _, _ := strings.Cut(osVersion, " ")
+	major, _, _ := strings.Cut(version, ".")
+	if major == "2018" {
+		// Amazon Linux 1 is versioned by year and month.
+		return "1"
+	}
+	return major
+}
+
 // getChrootToolImage returns a tooling image suitable for chroot-based patching
 // of RPM images that lack their own package management tools. The tooling image
 // must contain dnf. We use the target image's own repo configuration via
@@ -188,7 +204,7 @@ func getChrootToolImage(osType string, osVersion string) string {
 	case utils.OSTypeAlma, utils.OSTypeAlmaLinux:
 		return fmt.Sprintf("almalinux:%s", majorVersion)
 	case utils.OSTypeAmazon:
-		return fmt.Sprintf("amazonlinux:%s", osVersion)
+		return fmt.Sprintf("amazonlinux:%s", amazonLinuxMajorVersion(osVersion))
 	case utils.OSTypeOracle:
 		return fmt.Sprintf("oraclelinux:%s", majorVersion)
 	default:
@@ -573,8 +589,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			dnfTooling = rm.rpmTools["dnf"]
 		}
 		if updates == nil {
-			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache --refresh -y; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, dnfTooling, checkUpdateTemplate)
+			stateWithCheck, err := rm.checkForUpgrades(ctx, checkUpdatesCmd(dnfTooling, "--refresh -y", rm.rpmTools["tdnf"] != ""))
 			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
@@ -590,8 +605,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		installCmd = fmt.Sprintf(dnfInstallTemplate, dnfTooling, pkgs)
 	case rm.rpmTools["yum"] != "":
 		if updates == nil {
-			checkUpdateTemplate := `sh -c '%[1]s clean all && %[1]s makecache fast; if [ "$(%[1]s -q check-update | wc -l)" -ne 0 ]; then echo >> /updates.txt; fi'`
-			stateWithCheck, err := rm.checkForUpgrades(ctx, rm.rpmTools["yum"], checkUpdateTemplate)
+			stateWithCheck, err := rm.checkForUpgrades(ctx, checkUpdatesCmd(rm.rpmTools["yum"], "fast", false))
 			if err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
@@ -606,10 +620,10 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		installCmd = fmt.Sprintf(yumInstallTemplate, rm.rpmTools["yum"], pkgs)
 	case rm.rpmTools["microdnf"] != "":
 		if updates == nil {
-			checkUpdateTemplate := `sh -c "%[1]s install dnf -y; dnf clean all && dnf makecache --refresh -y;  dnf check-update -y; if [ $? -ne 0 ]; then echo >> /updates.txt; fi;"`
+			checkCmd := rm.rpmTools["microdnf"] + " install dnf -y\n" + checkUpdatesCmd("dnf", "--refresh -y", false)
 			// The check installs dnf, so the upgrade can't run on top of it without
 			// leaving dnf in the patch layer.
-			if _, err := rm.checkForUpgrades(ctx, rm.rpmTools["microdnf"], checkUpdateTemplate); err != nil {
+			if _, err := rm.checkForUpgrades(ctx, checkCmd); err != nil {
 				if !errors.Is(err, types.ErrNoUpdatesFound) {
 					return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
 				}
@@ -672,25 +686,48 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	return &patchMerge, resultBytes, nil
 }
 
+const rpmUpdatesMarker = "/updates.txt"
+
+// dnfStrictRepos makes dnf and yum fail when a repository is unavailable, even
+// if it is configured to be skipped.
+const dnfStrictRepos = `--setopt=skip_if_unavailable=0 --setopt="*.skip_if_unavailable=0"`
+
+// checkUpdatesCmd returns a command that writes rpmUpdatesMarker when tool has
+// updates available and fails when it cannot tell. check-update exits with 100
+// when there are updates, except in tdnf, which exits with 0 and lists them.
+func checkUpdatesCmd(tool, makecacheArgs string, isTDNF bool) string {
+	// A tool that skips an unreachable repository still exits with 0.
+	checkRepos := fmt.Sprintf(`%s -q %s check-update`, tool, dnfStrictRepos)
+	if isTDNF {
+		// tdnf ignores skip_if_unavailable=0 and only reports the failure.
+		checkRepos = `case "$errors" in *"Failed to synchronize cache"*) false ;; esac`
+	}
+	return fmt.Sprintf(`%[1]s clean all && %[1]s makecache %[2]s
+updates=$(%[1]s -q check-update 2>/updates.err)
+status=$?
+errors=$(cat /updates.err)
+echo "$updates"
+echo "$errors" >&2
+if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+if [ "$status" -eq 100 ] || [ -n "$updates" ]; then echo > %[3]s; exit 0; fi
+%[4]s || { echo "cannot tell whether updates are available: a package repository is unavailable" >&2; exit 1; }`,
+		tool, makecacheArgs, rpmUpdatesMarker, checkRepos)
+}
+
 // checkForUpgrades runs the check command and returns its state, which still
 // holds the repository metadata cache and the updates marker.
-func (rm *rpmManager) checkForUpgrades(ctx context.Context, toolPath, checkUpdateTemplate string) (llb.State, error) {
+func (rm *rpmManager) checkForUpgrades(ctx context.Context, checkCmd string) (llb.State, error) {
 	imageStateCurrent := rm.config.ImageState
 	if rm.config.PatchedConfigData != nil {
 		imageStateCurrent = rm.config.PatchedImageState
 	}
 
-	checkUpdate := fmt.Sprintf(checkUpdateTemplate, toolPath)
 	stateWithCheck := imageStateCurrent.Run(
-		llb.Shlex(checkUpdate),
+		buildkit.Sh(checkCmd),
+		llb.WithProxy(utils.GetProxy()),
 		llb.WithCustomName("Checking for available updates")).Root()
 
-	const updatesAvailableMarker = "/updates.txt"
-	_, err := buildkit.TryExtractFileFromState(ctx, rm.config.Client, &stateWithCheck, updatesAvailableMarker)
-	if err != nil {
-		if isMarkerMissingErr(err, updatesAvailableMarker) {
-			return llb.State{}, types.ErrNoUpdatesFound
-		}
+	if err := requireUpdatesMarker(ctx, rm.config.Client, &stateWithCheck, rpmUpdatesMarker); err != nil {
 		return llb.State{}, err
 	}
 
@@ -762,9 +799,12 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
                                 fi
                         `,
 			})).Root()
-		if _, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &busyboxCopied, "/updates.txt"); err != nil {
+		if err := requireUpdatesMarker(ctx, rm.config.Client, &busyboxCopied, rpmUpdatesMarker); err != nil {
+			if !errors.Is(err, types.ErrNoUpdatesFound) {
+				return nil, nil, fmt.Errorf("failed while checking for available rpm updates: %w", err)
+			}
 			log.Info("No upgradable packages found for this image (RPM distroless path).")
-			return nil, nil, types.ErrNoUpdatesFound
+			return nil, nil, err
 		}
 	}
 
@@ -814,14 +854,14 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 		rpm --dbpath=/tmp/rootfs/var/lib/rpm -qa
 
 		for package in $packages; do
-			package="${package%%.*}" # trim anything after the first "."
 			# Convert OS_VERSION from X.Y.Z to X.Y format
 			OS_VERSION_XY=$(echo "$OS_VERSION" | cut -d'.' -f1-2)
 
-			output=$(tdnf install -y --releasever=$OS_VERSION_XY --installroot=/tmp/rootfs ${package} 2>&1)
+			status=0
+			output=$(tdnf install -y --releasever=$OS_VERSION_XY --installroot=/tmp/rootfs ${package} 2>&1) || status=$?
 
-			if [ "$IGNORE_ERRORS" = "false" ] && [ $? -ne 0 ]; then
-				exit $?
+			if [ "$IGNORE_ERRORS" = "false" ] && [ "$status" -ne 0 ]; then
+				exit "$status"
 			fi
 		done
 
@@ -856,11 +896,12 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 
 		rpm --dbpath=/tmp/rootfs/var/lib/rpm -qa
 		for package in $packages; do
-			package="${package%%.*}" # trim anything after the first "."
-			output=$(tdnf install -y --releasever=$OS_VERSION --installroot=/tmp/rootfs ${package} 2>&1)
+			status=0
+			output=$(tdnf install -y --releasever=$OS_VERSION --installroot=/tmp/rootfs ${package} 2>&1) || status=$?
 
-			if [ "$IGNORE_ERRORS" = "false" ] && [ $? -ne 0 ]; then
-				exit $?
+			if [ "$status" -ne 0 ]; then
+				if [ "$IGNORE_ERRORS" = "false" ]; then exit "$status"; fi
+				echo "$output" >> "$IGNORED_FAILURE_LOG"
 			fi
 		done
 
@@ -887,6 +928,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	run := busyboxCopied.Run(
 		llb.AddEnv("OS_VERSION", rm.osVersion),
 		llb.AddEnv("IGNORE_ERRORS", errorValidation),
+		llb.AddEnv("IGNORED_FAILURE_LOG", rpmIgnoredFailureLogPath),
 		buildkit.Sh(downloadCmd),
 		llb.WithProxy(utils.GetProxy()),
 		llb.AddMount("/tmp/rpmdb", rpmdb),
@@ -894,6 +936,11 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	downloaded := run.AddMount("/tmp/rootfs", *suppliedImageState(rm.config))
 
 	toolingRoot := run.Root()
+	if updates == nil && ignoreErrors {
+		if err := warnIgnoredFailure(ctx, rm.config.Client, &toolingRoot, rpmIgnoredFailureLogPath); err != nil {
+			return nil, nil, err
+		}
+	}
 	resultBytes, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, rpmResultManifestPath)
 	if err != nil {
 		return nil, nil, err
@@ -915,6 +962,18 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 
 	return &merged, resultBytes, nil
 }
+
+// chrootUpdateResultScript handles the $status and $output of an update in a
+// chroot: it stops on a failure unless errors are ignored, and writes the
+// updates marker unless there was nothing to do.
+const chrootUpdateResultScript = `
+                if [ "$status" -ne 0 ]; then
+                    if [ "$COPA_IGNORE_ERRORS" != "true" ]; then exit "$status"; fi
+                    printf 'exit status %%s\n%%s\n' "$status" "$output" > "${COPA_IGNORED_FAILURE_LOG}"
+                fi
+                if [ "$status" -ne 0 ] || ! echo "$output" | grep -q "Nothing to do"; then
+                    echo "updates_applied" > "${COPA_UPDATES_MARKER}"
+                fi`
 
 func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, platform *ocispecs.Platform, ignoreErrors bool) (*llb.State, []byte, error) { //nolint:lll
 	if updates != nil {
@@ -958,42 +1017,22 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 		pkgs = strings.Join(pkgStrings, " ")
 	}
 
-	// Build the zypper command with error handling based on ignoreErrors
 	// We capture zypper's output to detect if any packages were actually updated
-	// Zypper outputs "Nothing to do." when no updates are available
+	// Zypper outputs "Nothing to do." when no updates are available. It does so
+	// too when it skipped an unavailable repository, but then exits with 106.
 	updatesMarkerFile := "/tmp/updates_applied.txt"
-	var zypperCmd string
-	if ignoreErrors {
-		zypperCmd = `
-                if ! { [[ -e "${COPA_RPM_DB_DIR}/Packages.db" ]] || [[ -e "${COPA_RPM_DB_DIR}/rpmdb.sqlite" ]] || [[ -e "${COPA_RPM_DB_DIR}/Packages" ]]; }; then echo "RPM DB not found"; exit 1; fi
-                zypper --non-interactive refresh
-                output=$(zypper --non-interactive --installroot "${COPA_CHROOT_DIR}" up --no-recommends %s 2>&1) || true
-                echo "$output"
-                if ! echo "$output" | grep -q "Nothing to do."; then
-                    echo "updates_applied" > "${COPA_UPDATES_MARKER}"
-                fi
-                zypper --installroot "${COPA_CHROOT_DIR}" clean --all
-                rm -rf "${COPA_CHROOT_DIR}"/var/cache/zypp/* "${COPA_CHROOT_DIR}"/var/log/zypp/*
-                rm -rf "${COPA_CHROOT_DIR}"/var/tmp/* "${COPA_CHROOT_DIR}"/usr/share/doc/packages/*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
-	`
-	} else {
-		zypperCmd = `
+	zypperCmd := `
                 if ! { [[ -e "${COPA_RPM_DB_DIR}/Packages.db" ]] || [[ -e "${COPA_RPM_DB_DIR}/rpmdb.sqlite" ]] || [[ -e "${COPA_RPM_DB_DIR}/Packages" ]]; }; then echo "RPM DB not found"; exit 1; fi
                 zypper --non-interactive refresh
                 output=$(zypper --non-interactive --installroot "${COPA_CHROOT_DIR}" up --no-recommends %s 2>&1)
-                zypper_exit=$?
+                status=$?
                 echo "$output"
-                if [ $zypper_exit -ne 0 ]; then exit $zypper_exit; fi
-                if ! echo "$output" | grep -q "Nothing to do."; then
-                    echo "updates_applied" > "${COPA_UPDATES_MARKER}"
-                fi
+` + chrootUpdateResultScript + `
                 zypper --installroot "${COPA_CHROOT_DIR}" clean --all
                 rm -rf "${COPA_CHROOT_DIR}"/var/cache/zypp/* "${COPA_CHROOT_DIR}"/var/log/zypp/*
                 rm -rf "${COPA_CHROOT_DIR}"/var/tmp/* "${COPA_CHROOT_DIR}"/usr/share/doc/packages/*
                 rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
 	`
-	}
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
 
 	run := toolingBase.Run(
@@ -1001,6 +1040,8 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
 		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
+		llb.AddEnv("COPA_IGNORE_ERRORS", strconv.FormatBool(ignoreErrors)),
+		llb.AddEnv("COPA_IGNORED_FAILURE_LOG", rpmIgnoredFailureLogPath),
 		buildkit.Sh(zypperCmd),
 		llb.WithProxy(utils.GetProxy()),
 	)
@@ -1010,10 +1051,17 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 
 	// For no-report mode, check if any updates were actually applied
 	if updates == nil {
-		_, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile)
-		if err != nil {
+		if err := requireUpdatesMarker(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile); err != nil {
+			if !errors.Is(err, types.ErrNoUpdatesFound) {
+				return nil, nil, fmt.Errorf("failed to update packages (zypper path): %w", err)
+			}
 			log.Info("No upgradable packages found for this image (zypper path).")
-			return nil, nil, types.ErrNoUpdatesFound
+			return nil, nil, err
+		}
+		if ignoreErrors {
+			if err := warnIgnoredFailure(ctx, rm.config.Client, &toolingRoot, rpmIgnoredFailureLogPath); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -1084,7 +1132,6 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		pkgs = strings.Join(pkgStrings, " ")
 	}
 
-	// Build the dnf command with error handling based on ignoreErrors.
 	// We use the target image's own repo configuration through --setopt=reposdir
 	// so the tooling image only needs to provide the dnf binary.
 	// --nogpgcheck is required for this chroot flow because dnf executes from the
@@ -1093,46 +1140,39 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	// under /etc/pki in the target) may not resolve correctly in this execution
 	// context, causing signature checks to fail even when repos are valid.
 	updatesMarkerFile := "/tmp/updates_applied.txt"
-	var dnfCmd string
-	if ignoreErrors {
-		dnfCmd = `
-                if ! [[ -d "${COPA_CHROOT_DIR}/var/lib/rpm" ]]; then echo "RPM DB not found"; exit 1; fi
-                output=$(dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_REPOS_DIR}" \
-                    --releasever="${COPA_RELEASE_VER}" \
-                    --nogpgcheck \
-                    upgrade -y %s 2>&1) || true
-                echo "$output"
-                if ! echo "$output" | grep -q "Nothing to do"; then
-                    echo "updates_applied" > "${COPA_UPDATES_MARKER}"
-                fi
-                dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_REPOS_DIR}" \
-                    clean all 2>/dev/null || true
-                rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
-	`
-	} else {
-		dnfCmd = `
-                if ! [[ -d "${COPA_CHROOT_DIR}/var/lib/rpm" ]]; then echo "RPM DB not found"; exit 1; fi
-                output=$(dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_REPOS_DIR}" \
-                    --releasever="${COPA_RELEASE_VER}" \
-                    --nogpgcheck \
-                    upgrade -y %s 2>&1)
-                dnf_exit=$?
-                echo "$output"
-                if [ $dnf_exit -ne 0 ]; then exit $dnf_exit; fi
-                if ! echo "$output" | grep -q "Nothing to do"; then
-                    echo "updates_applied" > "${COPA_UPDATES_MARKER}"
-                fi
-                dnf --installroot="${COPA_CHROOT_DIR}" \
-                    --setopt=reposdir="${COPA_REPOS_DIR}" \
-                    clean all 2>/dev/null || true
-                rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
-                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
-	`
+	checkRepos := ""
+	if updates == nil {
+		// dnf also has nothing to do when it skipped an unavailable repository.
+		// check-update exits with 100 for updates that cannot be installed.
+		checkRepos = `
+                if [ "$status" -eq 0 ] && echo "$output" | grep -q "Nothing to do"; then
+                    check_output=$(target_dnf -q ` + dnfStrictRepos + ` check-update 2>&1)
+                    check_status=$?
+                    if [ "$check_status" -ne 0 ] && [ "$check_status" -ne 100 ]; then
+                        echo "$check_output"
+                        output=$check_output
+                        status=$check_status
+                    fi
+                fi`
 	}
+	dnfCmd := `
+                if ! [[ -d "${COPA_CHROOT_DIR}/var/lib/rpm" ]]; then echo "RPM DB not found"; exit 1; fi
+                target_dnf() {
+                    dnf --installroot="${COPA_CHROOT_DIR}" \
+                        --setopt=reposdir="${COPA_REPOS_DIR}" \
+                        --releasever="${COPA_RELEASE_VER}" \
+                        --nogpgcheck \
+                        "$@"
+                }
+                output=$(target_dnf upgrade -y %s 2>&1)
+                status=$?
+                echo "$output"` + checkRepos + chrootUpdateResultScript + `
+                dnf --installroot="${COPA_CHROOT_DIR}" \
+                    --setopt=reposdir="${COPA_REPOS_DIR}" \
+                    clean all 2>/dev/null || true
+                rm -rf "${COPA_CHROOT_DIR}"/var/cache/dnf/* "${COPA_CHROOT_DIR}"/var/log/dnf.*
+                rpm --dbpath "${COPA_CHROOT_DIR}"/var/lib/rpm -qa --qf="%%{NAME}\t%%{EPOCH}:%%{VERSION}-%%{RELEASE}\t%%{ARCH}\n" %s > "${COPA_MANIFEST_FILE}"
+	`
 	dnfCmd = fmt.Sprintf(dnfCmd, pkgs, pkgs)
 
 	// Derive the release version (major.minor) for dnf --releasever
@@ -1141,6 +1181,14 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	if len(parts) >= 2 {
 		releaseVer = parts[0] + "." + parts[1]
 	}
+	if rm.osType == utils.OSTypeAmazon {
+		// Amazon Linux 2023 pins its repositories to a dated release, which has
+		// no updates; "latest" is the only alias its mirrors accept.
+		releaseVer = amazonLinuxMajorVersion(rm.osVersion)
+		if releaseVer != "1" && releaseVer != "2" {
+			releaseVer = "latest"
+		}
+	}
 
 	run := toolingBase.Run(
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
@@ -1148,6 +1196,8 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
 		llb.AddEnv("COPA_UPDATES_MARKER", updatesMarkerFile),
+		llb.AddEnv("COPA_IGNORE_ERRORS", strconv.FormatBool(ignoreErrors)),
+		llb.AddEnv("COPA_IGNORED_FAILURE_LOG", rpmIgnoredFailureLogPath),
 		buildkit.Sh(dnfCmd),
 		llb.WithProxy(utils.GetProxy()),
 	)
@@ -1157,10 +1207,17 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 
 	// For no-report mode, check if any updates were actually applied
 	if updates == nil {
-		_, err := buildkit.ExtractFileFromState(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile)
-		if err != nil {
+		if err := requireUpdatesMarker(ctx, rm.config.Client, &toolingRoot, updatesMarkerFile); err != nil {
+			if !errors.Is(err, types.ErrNoUpdatesFound) {
+				return nil, nil, fmt.Errorf("failed to update packages (dnf chroot path): %w", err)
+			}
 			log.Info("No upgradable packages found for this image (dnf chroot path).")
-			return nil, nil, types.ErrNoUpdatesFound
+			return nil, nil, err
+		}
+		if ignoreErrors {
+			if err := warnIgnoredFailure(ctx, rm.config.Client, &toolingRoot, rpmIgnoredFailureLogPath); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 

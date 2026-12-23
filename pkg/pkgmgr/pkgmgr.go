@@ -13,6 +13,7 @@ import (
 	"github.com/moby/buildkit/frontend/gateway/client"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -387,6 +388,68 @@ func isMarkerMissingErr(err *buildkit.ReadFileErr, markerPath string) bool {
 	markerBase := strings.ToLower(filepath.Base(markerPath))
 
 	return strings.Contains(errString, markerPath) || strings.Contains(errString, markerBase)
+}
+
+// requireUpdatesMarker returns ErrNoUpdatesFound only when state was built and
+// does not contain marker, the file an update step writes when it finds
+// updates. A step that failed returns its own error.
+func requireUpdatesMarker(ctx context.Context, c client.Client, state *llb.State, marker string) error {
+	_, err := buildkit.TryExtractFileFromState(ctx, c, state, marker)
+	switch {
+	case err == nil:
+		return nil
+	case isMarkerMissingErr(err, marker):
+		return types.ErrNoUpdatesFound
+	default:
+		return err
+	}
+}
+
+// ignoredFailureLog is where an update-all step records the output of a
+// package manager that failed under --ignore-errors.
+const ignoredFailureLog = "copa-ignored-failure.log"
+
+// upgradeAll runs cmd, which upgrades every installed package, on before. A
+// failure fails the build or, under ignoreErrors, is logged as a warning.
+func upgradeAll(ctx context.Context, c client.Client, before *llb.State, cmd string, ignoreErrors bool) (llb.State, error) {
+	opts := []llb.RunOption{
+		llb.WithProxy(utils.GetProxy()),
+		llb.WithCustomName("Upgrading all packages"),
+	}
+	if !ignoreErrors {
+		return before.Run(append(opts, buildkit.Sh(cmd))...).Root(), nil
+	}
+
+	// The log goes to a mount, so it never becomes part of the image.
+	script := fmt.Sprintf(`status=0
+output=$({ %s; } 2>&1) || status=$?
+echo "$output"
+if [ "$status" -ne 0 ]; then printf 'exit status %%s\n%%s\n' "$status" "$output" > %s; fi`,
+		cmd, filepath.Join(resultsPath, ignoredFailureLog))
+	run := before.Run(append(opts, buildkit.Sh(script))...)
+	logs := run.AddMount(resultsPath, llb.Scratch())
+	if err := warnIgnoredFailure(ctx, c, &logs, ignoredFailureLog); err != nil {
+		return llb.State{}, err
+	}
+	return run.Root(), nil
+}
+
+// warnIgnoredFailure logs the package manager output that an update-all step
+// recorded at path when --ignore-errors let its failure pass.
+func warnIgnoredFailure(ctx context.Context, c client.Client, state *llb.State, path string) error {
+	output, err := buildkit.TryExtractFileFromState(ctx, c, state, path)
+	if err != nil {
+		if isMarkerMissingErr(err, path) {
+			return nil
+		}
+		return err
+	}
+	const maxLogged = 4096
+	if len(output) > maxLogged {
+		output = output[len(output)-maxLogged:]
+	}
+	log.Warnf("Updating packages failed and the error was ignored; the image may still contain outdated packages:\n%s", output)
+	return nil
 }
 
 // absentPackage classifies a requested update that is missing from the
