@@ -194,6 +194,20 @@ func TestResolvePatchedImageName(t *testing.T) {
 			errContains: "failed to parse explicit reference",
 		},
 		{
+			name:        "Explicit reference without a tag is not a tag",
+			imageRef:    "nginx:1.25",
+			explicitTag: "example.com/team/app",
+			wantErr:     true,
+			errContains: "is not a valid tag",
+		},
+		{
+			name:        "Invalid suffix",
+			imageRef:    "nginx:1.25",
+			suffix:      "team/app",
+			wantErr:     true,
+			errContains: "is not valid",
+		},
+		{
 			name:        "Explicit reference does not contain a tag",
 			imageRef:    "myimage:v1.0",
 			explicitTag: "localhost:5000/myimage",

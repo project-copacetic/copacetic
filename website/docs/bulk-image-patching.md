@@ -174,7 +174,7 @@ copa patch --config ./copa-bulk-config.yaml --oci-dir ./out
 Restrictions in bulk mode:
 
 - `--config` cannot be combined with `--image`, `--tag`, or the CLI `--chisel-release` flag. Put Chisel release defaults and overrides in the YAML.
-- Global flags like `--push`, `--timeout`, `--ignore-errors`, `--oci-dir`, `--compression`, and `--force-compression` apply to every job defined by the config.
+- Global flags like `--push`, `--timeout`, `--ignore-errors`, `--oci-dir`, `--compression`, and `--force-compression` apply to every job defined by the config. `--push` and `--oci-dir` cannot be used together.
 
 ## Behavior and Output
 
