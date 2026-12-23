@@ -216,7 +216,8 @@ func (gm *golangManager) recordGoBinaryFixes(fixes []*goBinaryFix) {
 			gm.recordOutcome(u, "", unversioned.TargetStatusSkipped, fix.skipped)
 			continue
 		}
-		lowest, reason := "", ""
+		var versions []string
+		reason := ""
 		for _, t := range fix.targets {
 			if t.rebuilt == nil {
 				reason = fmt.Sprintf("%s: %s", t.path, t.failure)
@@ -227,16 +228,14 @@ func (gm *golangManager) recordGoBinaryFixes(fixes []*goBinaryFix) {
 				reason = fmt.Sprintf("rebuilt %s has version %q, not the fix", t.path, seen)
 				break
 			}
-			if lowest == "" || isLessThanGoVersion(seen, lowest) {
-				lowest = seen
-			}
+			versions = append(versions, seen)
 		}
 		if reason != "" {
 			warn(fmt.Sprintf("%s was not fixed: %s", u.Name, reason))
 			gm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
 			continue
 		}
-		gm.recordOutcome(u, lowest, unversioned.TargetStatusVerified, "")
+		gm.recordOutcome(u, weakestGoVersion(u, versions), unversioned.TargetStatusVerified, "")
 	}
 }
 
