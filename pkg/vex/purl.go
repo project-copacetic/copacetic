@@ -18,13 +18,17 @@ const (
 	pkgTypeRPM = "rpm"
 )
 
-const armV7 = "arm/v7"
+const (
+	armV5 = "arm/v5"
+	armV6 = "arm/v6"
+	armV7 = "arm/v7"
+)
 
 // packagePURLArch maps an image architecture, with a variant for 32-bit arm, to
 // the name each package format gives it, where the two differ.
 var packagePURLArch = map[string]map[string]string{
-	pkgTypeAPK: {"amd64": "x86_64", "arm64": "aarch64", "386": "x86", armV7: "armv7", "arm/v6": "armhf"},
-	pkgTypeDeb: {"386": "i386", "arm": "armhf", "ppc64le": "ppc64el"},
+	pkgTypeAPK: {"amd64": "x86_64", "arm64": "aarch64", "386": "x86", armV7: "armv7", armV6: "armhf"},
+	pkgTypeDeb: {"386": "i386", "arm": "armhf", armV5: "armel", armV6: "armel", "ppc64le": "ppc64el"},
 	pkgTypeRPM: {"amd64": "x86_64", "arm64": "aarch64", "386": "i686", armV7: "armv7hl"},
 }
 
