@@ -280,6 +280,7 @@ func TestCheckUpdatesCmd(t *testing.T) {
 	const tdnfSkipped = `echo "Error: Failed to synchronize cache for repo 'base'" >&2; exit 0`
 	tests := []struct {
 		name    string
+		refresh string // what clean or makecache does
 		check   string // what check-update does
 		strict  string // what it does when repositories may not be skipped
 		tdnf    bool
@@ -298,10 +299,12 @@ func TestCheckUpdatesCmd(t *testing.T) {
 		{name: "tdnf repository skipped", check: tdnfSkipped, tdnf: true, fails: true},
 		{name: "tdnf repository skipped, updates in another", check: "echo curl; " + tdnfSkipped, tdnf: true, updates: true},
 		{name: "tdnf failure", check: "exit 243", tdnf: true, fails: true},
+		{name: "clean failure", refresh: `case "$*" in clean*) exit 1;; esac`, check: "exit 0", strict: "exit 0", fails: true},
+		{name: "makecache failure", refresh: `case "$*" in makecache*) exit 1;; esac`, check: "exit 0", strict: "exit 0", fails: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			script := "case \"$*\" in\n*skip_if_unavailable=0*check-update*) " + tt.strict + ";;\n*check-update*) " + tt.check + ";;\nesac"
+			script := tt.refresh + "\ncase \"$*\" in\n*skip_if_unavailable=0*check-update*) " + tt.strict + ";;\n*check-update*) " + tt.check + ";;\nesac"
 			command := &pb.ExecOp{Meta: &pb.Meta{Args: []string{checkUpdatesCmd("/usr/bin/tool", "--refresh -y", tt.tdnf)}}}
 			root := t.TempDir()
 			output, err := runCommand(t, command, root, map[string]string{"tool": script})

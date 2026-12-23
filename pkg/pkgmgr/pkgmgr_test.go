@@ -510,3 +510,22 @@ func TestIsMarkerMissingErr(t *testing.T) {
 		})
 	}
 }
+
+// A report can list a package's fixed finding next to one without a fix.
+func TestFindingsWithoutAFixAreLeftOut(t *testing.T) {
+	cmp := VersionComparer{isValidAPKVersion, isLessThanAPKVersion}
+	updates := unversioned.UpdatePackages{
+		{Name: "curl", InstalledVersion: "8.1-r0", FixedVersion: "8.1-r1", VulnerabilityID: "CVE-1"},
+		{Name: "curl", InstalledVersion: "8.1-r0", VulnerabilityID: "CVE-2"},
+		{Name: "zlib", InstalledVersion: "1.3-r0", VulnerabilityID: "CVE-3"},
+	}
+	got, err := GetUniqueLatestUpdates(updates, cmp, false)
+	require.NoError(t, err)
+	assert.Equal(t, unversioned.UpdatePackages{{Name: "curl", InstalledVersion: "8.1-r0", FixedVersion: "8.1-r1"}}, got)
+	assert.Empty(t, rejectedUpdateNames(updates, cmp))
+
+	updates[2].FixedVersion = "not a version"
+	_, err = GetUniqueLatestUpdates(updates, cmp, false)
+	require.ErrorContains(t, err, "zlib")
+	assert.Equal(t, []string{"zlib"}, rejectedUpdateNames(updates, cmp))
+}

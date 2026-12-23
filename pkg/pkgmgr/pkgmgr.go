@@ -190,12 +190,13 @@ type VersionComparer struct {
 // whose fixed version cmp rejects, such as ones skipped under
 // --ignore-errors. What was installed for such a package was not checked
 // against that update, so it is reported as errored rather than as fixed,
-// even when another update for the same package was applied.
+// even when another update for the same package was applied. A finding without a
+// fixed version requests nothing, so it rejects nothing.
 func rejectedUpdateNames(requested unversioned.UpdatePackages, cmp VersionComparer) []string {
 	var rejected []string
 	seen := map[string]bool{}
 	for _, update := range requested {
-		if !cmp.IsValid(update.FixedVersion) && !seen[update.Name] {
+		if update.FixedVersion != "" && !cmp.IsValid(update.FixedVersion) && !seen[update.Name] {
 			seen[update.Name] = true
 			rejected = append(rejected, update.Name)
 		}
@@ -226,6 +227,9 @@ func repatchMerge(config *buildkit.Config, before, after *llb.State) *llb.State 
 	return &merged
 }
 
+// GetUniqueLatestUpdates returns the highest fixed version of each package.
+// Findings without a fixed version are left out, since a report can list them next
+// to findings of the same package that do have one.
 func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionComparer, ignoreErrors bool) (unversioned.UpdatePackages, error) {
 	if len(updates) == 0 {
 		// Return an empty slice (not nil) to indicate no OS updates.
@@ -240,6 +244,9 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 	installed := make(map[string]string, len(updates))
 	var allErrors *multierror.Error
 	for _, u := range updates {
+		if u.FixedVersion == "" {
+			continue
+		}
 		if cmp.IsValid(u.FixedVersion) {
 			ver, ok := dict[u.Name]
 			if !ok {

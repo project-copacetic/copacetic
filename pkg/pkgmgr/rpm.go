@@ -634,7 +634,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		installCmd = fmt.Sprintf(yumInstallTemplate, rm.rpmTools["yum"], pkgs)
 	case rm.rpmTools["microdnf"] != "":
 		if updates == nil {
-			checkCmd := rm.rpmTools["microdnf"] + " install dnf -y\n" + checkUpdatesCmd("dnf", "--refresh -y", false)
+			checkCmd := rm.rpmTools["microdnf"] + " install dnf -y || exit 1\n" + checkUpdatesCmd("dnf", "--refresh -y", false)
 			// The check installs dnf, so the upgrade can't run on top of it without
 			// leaving dnf in the patch layer.
 			if _, err := rm.checkForUpgrades(ctx, checkCmd); err != nil {
@@ -716,7 +716,8 @@ func checkUpdatesCmd(tool, makecacheArgs string, isTDNF bool) string {
 		// tdnf ignores skip_if_unavailable=0 and only reports the failure.
 		checkRepos = `case "$errors" in *"Failed to synchronize cache"*) false ;; esac`
 	}
-	return fmt.Sprintf(`%[1]s clean all && %[1]s makecache %[2]s
+	// Without fresh metadata, the check would compare against an old state.
+	return fmt.Sprintf(`%[1]s clean all && %[1]s makecache %[2]s || { echo "cannot refresh the package repository metadata" >&2; exit 1; }
 updates=$(%[1]s -q check-update 2>/updates.err)
 status=$?
 errors=$(cat /updates.err)
