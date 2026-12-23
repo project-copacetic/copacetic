@@ -66,6 +66,12 @@ func TestComponentPURL(t *testing.T) {
 			"pkg:deb/debian/zlib1g@1.2.13-1?arch=armel&distro=debian-12.0",
 		},
 		{
+			"deb on arm v5 without the v",
+			unversioned.UpdatePackage{Name: "zlib1g", InstalledVersion: "1.2.13-1"},
+			"deb", metadata("debian", "12.0", "arm", "5"),
+			"pkg:deb/debian/zlib1g@1.2.13-1?arch=armel&distro=debian-12.0",
+		},
+		{
 			"the scanner's own PURL wins",
 			unversioned.UpdatePackage{Name: "tzdata", InstalledVersion: "2023c-5", PURL: "pkg:deb/debian/tzdata@2023c-5?arch=all&distro=debian-12.0"},
 			"deb", metadata("debian", "12.0", "amd64", ""),

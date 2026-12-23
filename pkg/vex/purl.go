@@ -4,7 +4,9 @@ import (
 	"strings"
 
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
+	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/package-url/packageurl-go"
 	log "github.com/sirupsen/logrus"
 
@@ -117,7 +119,9 @@ func componentPURL(u *unversioned.UpdatePackage, pkgType string, metadata *unver
 func packageArch(pkgType string, config *unversioned.Config) string {
 	arch := config.Arch
 	if config.Variant != "" {
-		if name, ok := packagePURLArch[pkgType][arch+"/"+config.Variant]; ok {
+		// Scanners also write arm/v7 as arm/7.
+		platform := platforms.Normalize(ispec.Platform{Architecture: arch, Variant: config.Variant})
+		if name, ok := packagePURLArch[pkgType][platform.Architecture+"/"+platform.Variant]; ok {
 			return name
 		}
 	}
