@@ -192,7 +192,10 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 
-	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
+	reportHasNoUpdates := updates != nil && !updates.HasFixes()
+	if reportHasNoUpdates && len(updates.OSUpdates)+len(updates.LangUpdates) > 0 {
+		log.Warn("None of the reported vulnerabilities has a fix that the patch level allows, so there is nothing to install.")
+	}
 
 	// Create the BuildKit client after report parsing to preserve parse-error
 	// behavior, then run a shell-less native Chisel preflight before handling an
@@ -477,11 +480,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 	if updates != nil {
-		var osErrored, langErrored []string
+		var validated *unversioned.UpdateManifest
 		if patchResult != nil {
-			osErrored, langErrored = patchResult.OSErroredPackages, patchResult.LangErroredPackages
+			validated = patchResult.ValidatedUpdates
 		}
-		result.Summary = updates.CombinedSummaryAfterPatch(osErrored, langErrored)
+		result.Summary = updates.CombinedSummaryAfterPatch(validated)
 	}
 	return result, nil
 }
@@ -1071,23 +1074,6 @@ func executePatchBuild(
 	var typedErr error
 	var patchResult *Result // Store the patch result with preserved states
 
-	if updates != nil {
-		// create a new manifest with the successfully patched packages
-		validatedManifest = &unversioned.UpdateManifest{
-			Metadata: unversioned.Metadata{
-				OS: unversioned.OS{
-					Type:    updates.Metadata.OS.Type,
-					Version: updates.Metadata.OS.Version,
-				},
-				Config: unversioned.Config{
-					Arch: updates.Metadata.Config.Arch,
-				},
-			},
-			OSUpdates:   []unversioned.UpdatePackage{},
-			LangUpdates: []unversioned.UpdatePackage{},
-		}
-	}
-
 	solveResponse, err := bkClient.Build(ctx, buildConfig.SolveOpt, copaProduct, func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
 		// Create patch context and options
 		patchCtx := &Context{
@@ -1107,7 +1093,6 @@ func executePatchBuild(
 			ExpectedSourceDigest: expectedSourceDigest,
 			RequireBaseManifest:  requireBaseManifest,
 			Updates:              updates,
-			ValidatedUpdates:     validatedManifest,
 			WorkingFolder:        workingFolder,
 			IgnoreError:          ignoreError,
 			ReturnState:          false, // Always solve for Docker export
@@ -1133,14 +1118,7 @@ func executePatchBuild(
 		// Update validation data for VEX document generation
 		pkgType = result.PackageType
 
-		// Build validated manifest using positive per-target outcomes when available,
-		// falling back to report-minus-errored-names for managers that don't report
-		// structured outcomes. When multiple paths share an image-level VEX identity
-		// (type, name, installedVersion, vulnerabilityID) and any path failed or
-		// remained unresolved, suppress the aggregate VEX fixed claim for that identity.
-		if validatedManifest != nil && updates != nil {
-			populateValidatedManifest(validatedManifest, updates, result.ErroredPackages, result.LangTargetOutcomes, result.LangOutcomePackageTypes)
-		}
+		validatedManifest = result.ValidatedUpdates
 
 		return result.Result, nil
 	}, buildChannel)
@@ -1193,8 +1171,31 @@ func shouldIncludeOSUpdates(pkgTypes []string) bool {
 	return slices.Contains(pkgTypes, utils.PkgTypeOS)
 }
 
+// validatedUpdateManifest returns the updates in the report that the patch
+// verified, or nil without a report. The VEX document and the patch summary are
+// both made from it.
+func validatedUpdateManifest(
+	updates *unversioned.UpdateManifest,
+	osErrored, langErrored []string,
+	outcomes []unversioned.TargetOutcome,
+	outcomePackageTypes []string,
+) *unversioned.UpdateManifest {
+	if updates == nil {
+		return nil
+	}
+	validated := &unversioned.UpdateManifest{
+		Metadata:    updates.Metadata,
+		OSUpdates:   []unversioned.UpdatePackage{},
+		LangUpdates: []unversioned.UpdatePackage{},
+	}
+	populateValidatedManifest(validated, updates, osErrored, langErrored, outcomes, outcomePackageTypes)
+	return validated
+}
+
 // populateValidatedManifest fills validatedManifest with updates that were
-// positively verified and eligible for image-level VEX reporting.
+// positively verified and eligible for image-level VEX reporting. OS and language
+// package failures are given separately, because a name is unique only within its
+// ecosystem.
 //
 // For language packages:
 //   - If structured TargetOutcomes were reported for a (Type, Name, PkgPath) instance,
@@ -1207,7 +1208,7 @@ func shouldIncludeOSUpdates(pkgTypes []string) bool {
 func populateValidatedManifest(
 	validatedManifest *unversioned.UpdateManifest,
 	updates *unversioned.UpdateManifest,
-	erroredPackages []string,
+	osErrored, langErrored []string,
 	outcomes []unversioned.TargetOutcome,
 	outcomePackageTypes []string,
 ) {
@@ -1215,12 +1216,8 @@ func populateValidatedManifest(
 		return
 	}
 
-	errored := make(map[string]struct{}, len(erroredPackages))
-	for _, e := range erroredPackages {
-		errored[e] = struct{}{}
-	}
 	for _, u := range updates.OSUpdates {
-		if _, bad := errored[u.Name]; !bad {
+		if u.FixedVersion != "" && !slices.Contains(osErrored, u.Name) {
 			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
 		}
 	}
@@ -1275,22 +1272,22 @@ func populateValidatedManifest(
 			rowOK = false
 		case reportedTypes[u.Type]:
 			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, u.InstalledVersion}]
-			if !hasOutcome && u.InstalledVersion != "" {
-				// Fall back to outcomes recorded without InstalledVersion (e.g. synthetic test fixtures).
-				outcome, hasOutcome = outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]
+			// An outcome without an installed version covers every version at the path.
+			if general, ok := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]; ok &&
+				(!hasOutcome || general.Status != unversioned.TargetStatusVerified) {
+				outcome, hasOutcome = general, true
 			}
 			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
 				observed := outcome.ObservedVersion
 				if observed != "" {
 					outUpdate.FixedVersion = observed
-					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, observed) {
+					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, observed) {
 						rowOK = true
 					}
 				}
 			}
 		case supportedLangTypes[u.Type]:
-			_, bad := errored[u.Name]
-			rowOK = !bad
+			rowOK = !slices.Contains(langErrored, u.Name)
 		default:
 			// Unsupported language type: no manager ran, so never claim fixed.
 			rowOK = false

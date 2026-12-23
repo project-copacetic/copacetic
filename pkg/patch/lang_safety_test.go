@@ -2,6 +2,7 @@ package patch
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/openvex/go-vex/pkg/vex"
@@ -103,7 +104,7 @@ func TestStep1Acceptance_PartialPathFixAndDualAdvisory(t *testing.T) {
 	}
 
 	validated := &unversioned.UpdateManifest{Metadata: manifest.Metadata}
-	populateValidatedManifest(validated, manifest, []string{"foo"}, outcomes, []string{utils.PythonPackages})
+	populateValidatedManifest(validated, manifest, nil, []string{"foo"}, outcomes, []string{utils.PythonPackages})
 
 	// Because pathFail failed for CVE-2026-0001, the aggregate image-level VEX
 	// claim for CVE-2026-0001 MUST be suppressed; CVE-2026-0002 was never fixed.
@@ -165,7 +166,7 @@ func TestPopulateValidatedManifest_BothPathsVerifiedEmitsOnlySatisfiedAdvisory(t
 	}
 
 	validated := &unversioned.UpdateManifest{Metadata: manifest.Metadata}
-	populateValidatedManifest(validated, manifest, nil, outcomes, []string{utils.PythonPackages})
+	populateValidatedManifest(validated, manifest, nil, nil, outcomes, []string{utils.PythonPackages})
 
 	require.Len(t, validated.LangUpdates, 2)
 	for _, u := range validated.LangUpdates {
@@ -206,7 +207,7 @@ func TestPopulateValidatedManifest_OutcomeReportingManagerWithZeroOutcomesNeverE
 	}
 
 	validated := &unversioned.UpdateManifest{Metadata: manifest.Metadata}
-	populateValidatedManifest(validated, manifest, nil, nil, []string{utils.NodePackages})
+	populateValidatedManifest(validated, manifest, nil, nil, nil, []string{utils.NodePackages})
 	assert.Empty(t, validated.LangUpdates)
 }
 
@@ -244,7 +245,7 @@ func TestPopulateValidatedManifest_PathlessFailureNotOverwrittenAndUnsupportedTy
 	}
 
 	validated := &unversioned.UpdateManifest{Metadata: manifest.Metadata}
-	populateValidatedManifest(validated, manifest, nil, outcomes, []string{utils.NodePackages})
+	populateValidatedManifest(validated, manifest, nil, nil, outcomes, []string{utils.NodePackages})
 	assert.Empty(t, validated.LangUpdates, "neither failed-then-verified pathless node update nor unsupported gemspec may receive fixed VEX")
 }
 
@@ -264,11 +265,91 @@ func TestDotnetRequiresObservedVersion(t *testing.T) {
 				InstalledVersion: "1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: "1.2.4", VulnerabilityID: "TEST-1",
 			}}}
 			out := &unversioned.UpdateManifest{}
-			populateValidatedManifest(out, in, nil, []unversioned.TargetOutcome{{
+			populateValidatedManifest(out, in, nil, nil, []unversioned.TargetOutcome{{
 				Type: utils.DotNetPackages, Name: "Example", PkgPath: "app/example.deps.json",
 				InstalledVersion: "1.2.3", SelectedVersion: "1.2.4", ObservedVersion: tc.version, Status: unversioned.TargetStatusVerified,
 			}}, []string{utils.DotNetPackages})
 			assert.Len(t, out.LangUpdates, tc.want)
+		})
+	}
+}
+
+// The VEX document and the summary come from the same validated updates, and a
+// failure counts only against its own package instance.
+func TestValidatedUpdatesAndSummaryAgree(t *testing.T) {
+	const envA, envB = "a/site-packages/urllib3/METADATA", "b/site-packages/urllib3/METADATA"
+	update := func(pkgType, name, path, installed, vulnID string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Type: pkgType, Name: name, PkgPath: path, InstalledVersion: installed, FixedVersion: "2.0.0", VulnerabilityID: vulnID}
+	}
+	outcome := func(u *unversioned.UpdatePackage, status unversioned.TargetOutcomeStatus) unversioned.TargetOutcome {
+		return unversioned.TargetOutcome{Type: u.Type, Name: u.Name, PkgPath: u.PkgPath, InstalledVersion: u.InstalledVersion, ObservedVersion: "2.0.0", Status: status}
+	}
+	osNPM := update("debian", "npm", "", "1.0.0", "CVE-1")
+	libNPM := update(utils.NodePackages, "npm", "usr/lib/node_modules/npm/package.json", "1.0.0", "CVE-2")
+	inA := update(utils.PythonPackages, "urllib3", envA, "1.26.4", "CVE-3")
+	inB := update(utils.PythonPackages, "urllib3", envB, "1.26.3", "CVE-3")
+	skipped := update(utils.GoBinary, "k8s.io/kubernetes", "usr/bin/kubectl", "1.0.0", "CVE-4")
+	rebuilt := update(utils.GoBinary, "golang.org/x/net", "usr/bin/kubectl", "1.0.0", "CVE-5")
+
+	tests := []struct {
+		name                   string
+		os, lang               []unversioned.UpdatePackage
+		osErrored, langErrored []string
+		outcomes               []unversioned.TargetOutcome
+		want                   []string // validated vulnerability and path
+	}{
+		{
+			name: "failed npm library keeps the npm OS package",
+			os:   []unversioned.UpdatePackage{osNPM}, lang: []unversioned.UpdatePackage{libNPM},
+			langErrored: []string{"npm"},
+			outcomes:    []unversioned.TargetOutcome{outcome(&libNPM, unversioned.TargetStatusFailed)},
+			want:        []string{"CVE-1 "},
+		},
+		{
+			name: "failed npm OS package keeps the npm library",
+			os:   []unversioned.UpdatePackage{osNPM}, lang: []unversioned.UpdatePackage{libNPM},
+			osErrored: []string{"npm"},
+			outcomes:  []unversioned.TargetOutcome{outcome(&libNPM, unversioned.TargetStatusVerified)},
+			want:      []string{"CVE-2 " + libNPM.PkgPath},
+		},
+		{
+			name:        "one of two environments failed",
+			lang:        []unversioned.UpdatePackage{inA, inB},
+			langErrored: []string{"urllib3"},
+			outcomes:    []unversioned.TargetOutcome{outcome(&inA, unversioned.TargetStatusVerified), outcome(&inB, unversioned.TargetStatusFailed)},
+			want:        []string{"CVE-3 " + envA},
+		},
+		{
+			name:     "module skipped on purpose",
+			lang:     []unversioned.UpdatePackage{skipped, rebuilt},
+			outcomes: []unversioned.TargetOutcome{outcome(&skipped, unversioned.TargetStatusSkipped), outcome(&rebuilt, unversioned.TargetStatusVerified)},
+			want:     []string{"CVE-5 usr/bin/kubectl"},
+		},
+		{
+			name: "failure without an installed version outweighs a verified one",
+			lang: []unversioned.UpdatePackage{inA},
+			outcomes: []unversioned.TargetOutcome{
+				outcome(&inA, unversioned.TargetStatusVerified),
+				{Type: inA.Type, Name: inA.Name, PkgPath: inA.PkgPath, Status: unversioned.TargetStatusFailed},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest := &unversioned.UpdateManifest{
+				OSUpdates: tt.os, LangUpdates: tt.lang,
+				OSSummary:      &unversioned.PatchSummary{Total: len(tt.os), Patched: len(tt.os)},
+				LibrarySummary: &unversioned.PatchSummary{Total: len(tt.lang), Patched: len(tt.lang)},
+			}
+			validated := validatedUpdateManifest(manifest, tt.osErrored, tt.langErrored, tt.outcomes, nil)
+			var got []string
+			for _, u := range append(slices.Clone([]unversioned.UpdatePackage(validated.OSUpdates)), validated.LangUpdates...) {
+				got = append(got, u.VulnerabilityID+" "+u.PkgPath)
+			}
+			assert.Equal(t, tt.want, got)
+			total := len(tt.os) + len(tt.lang)
+			assert.Equal(t, &unversioned.PatchSummary{Total: total, Patched: len(tt.want), Skipped: total - len(tt.want)},
+				manifest.CombinedSummaryAfterPatch(validated))
 		})
 	}
 }

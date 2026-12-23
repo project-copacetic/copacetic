@@ -1,5 +1,7 @@
 package unversioned
 
+import "slices"
+
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
 	Total   int `json:"total"`   // vulns considered (after pkg-type filtering)
@@ -35,40 +37,41 @@ func (m *UpdateManifest) CombinedSummary() *PatchSummary {
 	return s
 }
 
-// CombinedSummaryAfterPatch is CombinedSummary with the vulnerabilities of the
-// packages the patch reported as not patched counted as skipped instead of
-// patched. OS and language package failures are given separately, because a
-// name is unique only within its ecosystem. Returns nil if no summary is
-// available.
-func (m *UpdateManifest) CombinedSummaryAfterPatch(osErrored, langErrored []string) *PatchSummary {
+// CombinedSummaryAfterPatch is CombinedSummary with only the vulnerabilities in
+// validated, the updates the patch verified, counted as patched. The VEX document
+// is written from the same updates, so the two always agree. Returns nil if no
+// summary is available.
+func (m *UpdateManifest) CombinedSummaryAfterPatch(validated *UpdateManifest) *PatchSummary {
 	s := m.CombinedSummary()
 	if s == nil {
 		return s
 	}
 	// The report has one update per vulnerability with a usable fix.
-	skip := func(updates []UpdatePackage, erroredPackages []string) {
-		if len(erroredPackages) == 0 {
-			return
+	patched := 0
+	if validated != nil {
+		if m.OSSummary != nil {
+			patched += len(validated.OSUpdates)
 		}
-		errored := make(map[string]struct{}, len(erroredPackages))
-		for _, name := range erroredPackages {
-			errored[name] = struct{}{}
-		}
-		for i := range updates {
-			u := &updates[i]
-			if _, ok := errored[u.Name]; ok && u.FixedVersion != "" && s.Patched > 0 {
-				s.Patched--
-				s.Skipped++
-			}
+		if m.LibrarySummary != nil {
+			patched += len(validated.LangUpdates)
 		}
 	}
-	if m.OSSummary != nil {
-		skip(m.OSUpdates, osErrored)
-	}
-	if m.LibrarySummary != nil {
-		skip(m.LangUpdates, langErrored)
+	if patched < s.Patched {
+		s.Skipped += s.Patched - patched
+		s.Patched = patched
 	}
 	return s
+}
+
+// HasFixes reports whether any update names a version to install. A finding
+// with no fix, or none the patch level allows, has an empty FixedVersion.
+func HasFixes(updates []UpdatePackage) bool {
+	return slices.ContainsFunc(updates, func(u UpdatePackage) bool { return u.FixedVersion != "" })
+}
+
+// HasFixes reports whether the report leaves anything to install.
+func (m *UpdateManifest) HasFixes() bool {
+	return HasFixes(m.OSUpdates) || HasFixes(m.LangUpdates)
 }
 
 type UpdatePackages []UpdatePackage

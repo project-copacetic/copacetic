@@ -250,13 +250,12 @@ func extractPatchLayer(
 
 			// Setup patch options
 			patchOpts := &patch.Options{
-				ImageName:        image,
-				TargetPlatform:   &patchPlatform,
-				Updates:          updates,
-				ValidatedUpdates: validatedManifest,
-				WorkingFolder:    workingFolder,
-				IgnoreError:      ignoreErrors,
-				ErrorChannel:     ch,
+				ImageName:      image,
+				TargetPlatform: &patchPlatform,
+				Updates:        updates,
+				WorkingFolder:  workingFolder,
+				IgnoreError:    ignoreErrors,
+				ErrorChannel:   ch,
 			}
 
 			// Create patch context
@@ -274,16 +273,7 @@ func extractPatchLayer(
 
 			// Update validation data for VEX document generation
 			pkgType = result.PackageType
-			if validatedManifest != nil && result.ValidatedUpdates != nil {
-				// Filter OS and Language updates from ValidatedUpdates
-				for _, update := range result.ValidatedUpdates {
-					if update.Type == "library" {
-						validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, update)
-					} else {
-						validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, update)
-					}
-				}
-			}
+			validatedManifest = result.ValidatedUpdates
 
 			// Get the patched image state from result
 			config, err := buildkit.InitializeBuildkitConfig(ctx, c, image, &platform)

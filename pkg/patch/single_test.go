@@ -661,6 +661,32 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 	}
 }
 
+// A finding whose only fix the patch level rules out leaves nothing to install.
+func TestPatchSingleArchImageReturnsNoUpdatesFoundWithoutAllowedFix(t *testing.T) {
+	originalBKNewClient := bkNewClient
+	t.Cleanup(func() { bkNewClient = originalBKNewClient })
+	bkNewClient = func(context.Context, buildkit.Opts) (*buildkitclient.Client, error) {
+		return nil, errors.New("unable to construct BuildKit client")
+	}
+	result, err := patchSingleArchImage(
+		t.Context(),
+		&types.Options{
+			Image:             "localhost:65535/test-image:latest",
+			Report:            filepath.Join("..", "report", "testdata", "pkg_types_test.json"),
+			Scanner:           "trivy",
+			PkgTypes:          utils.PkgTypeLibrary,
+			LibraryPatchLevel: utils.PatchTypePatch, // the only fix is a minor update
+		},
+		types.PatchPlatform{Platform: v1.Platform{OS: LINUX, Architecture: "amd64"}},
+		false,
+		nil,
+	)
+	require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+	require.NotNil(t, result)
+	assert.Equal(t, result.OriginalRef.String(), result.PatchedRef.String())
+	assert.Equal(t, &unversioned.PatchSummary{Total: 1, Skipped: 1}, result.Summary)
+}
+
 func TestEmptyReportPreflightUsesNativeSuppliedPatchedImage(t *testing.T) {
 	gateway := &recordedBaseNativePatchedGateway{}
 	bkClient := &testBuildkitBuildClient{gateway: gateway}
