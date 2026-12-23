@@ -195,7 +195,7 @@ Restrictions in bulk mode:
 - Concurrency: Copa runs a worker pool to process many images/tags in parallel without overwhelming the host.
 - Target tags: If `target.tag` is omitted, Copa uses `{{ .SourceTag }}-patched` (e.g., `1.21.6-patched`).
 - Same image: An image listed more than once, in any spelling, is patched once if its settings are equal.
-- Collisions: If several images would be written to the same patched reference, such as `team-a/redis:7.0` and `team-b/redis:7.0` with one `target.registry`, none of them is patched and each is reported as failed. Give each its own `target`.
+- Collisions: If several images would be written to the same patched reference, such as `team-a/redis:7.0` and `team-b/redis:7.0` with one `target.registry`, none of them is patched and each is reported as failed. Give each its own `target`. The same applies to the tags of single platforms: patching a multi-platform image as `redis:7.0` also writes `redis:7.0-amd64`, which no other image may use. An image that already has such a tag and was not made from the same source is not replaced, and the job fails.
 - Summary: At the end, Copa prints a summary table listing each `image:tag`, status, and details. The status is `Patched`, `Up-to-date` (the source image has no updates, so no image was created), `Skipped`, or `Failed`.
 - Failures: A failed image, including one whose tags cannot be listed, does not stop the others. The run then exits with an error, unless `--ignore-errors` is set.
 
@@ -225,7 +225,7 @@ in the supplied report.
 
 A report of a patched image is never used to patch, because it omits the fixes which that image already contains and which the source image still needs. A job without a report of its own updates all outdated OS packages.
 
-If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture. Otherwise Copa warns and updates all outdated OS packages.
+If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture and, if OS packages are patched, have results for them. Otherwise Copa warns and updates all outdated OS packages.
 
 - Library packages (`--pkg-types library`, experimental) can only be patched from a report. An image without reports of its source fails.
 - Scan source images again before each run. A job with an old source report does not install fixes that were published after the scan. If the report of the latest patched image lists a fixable vulnerability that the source report lacks, Copa does not use the source report.
