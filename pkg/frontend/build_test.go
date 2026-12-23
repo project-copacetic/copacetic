@@ -1533,3 +1533,27 @@ func TestVerifySuppliedPlatform(t *testing.T) {
 	require.NoError(t, verify(`{"config":{}}`, armV6), "an undeclared platform is not contradicted")
 	assert.Empty(t, resolved, "a declared variant needs no lookup")
 }
+
+// A report whose only fix is skipped leaves the image unpatched, which must not
+// look like a patched image unless errors are ignored.
+func TestFrontendReportsUnappliedFixes(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"example.com/app:1","Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
+		`"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app","Vulnerabilities":[{"VulnerabilityID":"CVE-1","PkgName":"stdlib","InstalledVersion":"1.24.0","FixedVersion":"1.24.1"}]}]}`), 0o600))
+	for _, ignoreErrors := range []bool{false, true} {
+		result := gwclient.NewResult()
+		result.SetRef(&frontendStatePathReference{
+			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
+		})
+		front := &Frontend{client: &frontendMetadataTestClient{result: result}}
+		_, err := front.buildFromOptions(t.Context(), &types.Options{
+			Image: "example.com/app:1", Report: report, Scanner: "trivy", PkgTypes: utils.PkgTypeLibrary, IgnoreError: ignoreErrors,
+		})
+		if ignoreErrors {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorIs(t, err, common.ErrNothingApplied)
+		require.ErrorContains(t, err, "stdlib (")
+	}
+}

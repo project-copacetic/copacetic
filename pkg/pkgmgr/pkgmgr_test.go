@@ -529,3 +529,10 @@ func TestFindingsWithoutAFixAreLeftOut(t *testing.T) {
 	require.ErrorContains(t, err, "zlib")
 	assert.Equal(t, []string{"zlib"}, rejectedUpdateNames(updates, cmp))
 }
+
+func TestAppliedPackages(t *testing.T) {
+	manager := &apkManager{}
+	assert.Empty(t, AppliedPackages(manager))
+	manager.record(unversioned.UpdatePackages{{Name: "curl"}, {Name: "zlib"}}, []string{"zlib"})
+	assert.Equal(t, []string{"curl"}, AppliedPackages(manager))
+}

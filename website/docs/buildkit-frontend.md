@@ -120,7 +120,7 @@ BuildKit names and stores the patched image, so set its name with the build's `-
 
 | Option           | Description                                                               | Default          | Example          |
 | ---------------- | ------------------------------------------------------------------------- | ---------------- | ---------------- |
-| `ignore-errors`  | Continue patching on non-critical errors                                  | `false`          | `true`           |
+| `ignore-errors`  | Continue patching on non-critical errors, and return the image unpatched if none of the reported fixes can be applied | `false`          | `true`           |
 | `chisel-release` | Native Chisel release name or path in the dedicated `chisel-release` build context | Target inference | `ubuntu-24.04`   |
 
 ### Ubuntu Chiseled images

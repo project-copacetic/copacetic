@@ -13,6 +13,10 @@ type PatchSummary struct {
 }
 
 type UpdateManifest struct {
+	// OSNotExamined means that the report names a distribution but has no results of
+	// a scan of its packages. Not every scanner says so.
+	OSNotExamined bool `json:"-"`
+
 	Metadata       Metadata           `json:"metadata"`
 	OSUpdates      UpdatePackages     `json:"osupdates"`
 	LangUpdates    LangUpdatePackages `json:"langupdates"`
@@ -77,11 +81,15 @@ func (m *UpdateManifest) HasFixes() bool {
 	return HasFixes(m.OSUpdates) || HasFixes(m.LangUpdates)
 }
 
-// ForeignOS returns the operating system that the scanned image declares if it is
-// not Linux, which is the only one Copa patches, and "" otherwise.
+// ForeignOS returns the operating system that the report declares if it is not
+// Linux, which is the only one Copa patches, and "" otherwise. Not every scanner
+// reports the OS of the image config, but some name the OS as the distribution.
 func (m *UpdateManifest) ForeignOS() string {
-	if os := strings.ToLower(strings.TrimSpace(m.Metadata.Config.OS)); os != "linux" {
+	if os := strings.ToLower(strings.TrimSpace(m.Metadata.Config.OS)); os != "" && os != "linux" {
 		return os
+	}
+	if osType := strings.ToLower(strings.TrimSpace(m.Metadata.OS.Type)); slices.Contains([]string{"windows", "darwin", "freebsd"}, osType) {
+		return osType
 	}
 	return ""
 }
@@ -139,12 +147,15 @@ const (
 // TargetOutcome records the positively observed result of attempting to patch a single
 // package instance (identified by Type, Name, and PkgPath).
 type TargetOutcome struct {
-	Type             string              `json:"type"`
-	Name             string              `json:"name"`
-	PkgPath          string              `json:"pkgPath,omitempty"`
-	InstalledVersion string              `json:"installedVersion,omitempty"`
-	SelectedVersion  string              `json:"selectedVersion,omitempty"`
-	ObservedVersion  string              `json:"observedVersion,omitempty"`
-	Status           TargetOutcomeStatus `json:"status"`
-	Reason           string              `json:"reason,omitempty"`
+	Type             string `json:"type"`
+	Name             string `json:"name"`
+	PkgPath          string `json:"pkgPath,omitempty"`
+	InstalledVersion string `json:"installedVersion,omitempty"`
+	// VulnerabilityID limits the outcome to one finding. An empty one covers every
+	// finding of the target.
+	VulnerabilityID string              `json:"vulnerabilityID,omitempty"`
+	SelectedVersion string              `json:"selectedVersion,omitempty"`
+	ObservedVersion string              `json:"observedVersion,omitempty"`
+	Status          TargetOutcomeStatus `json:"status"`
+	Reason          string              `json:"reason,omitempty"`
 }

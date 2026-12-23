@@ -92,6 +92,7 @@ const (
 var requiredDPKGTools = []string{"apt-get", "apt-mark", "dpkg", "sh", "grep", "tee"}
 
 type dpkgManager struct {
+	appliedRecord
 	config                 *buildkit.Config
 	workingFolder          string
 	installationMode       dpkgInstallationMode
@@ -294,6 +295,7 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 		return nil, nil, err
 	}
 
+	dm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 

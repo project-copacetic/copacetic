@@ -205,20 +205,6 @@ func TestIgnoredPlatformFailureKeepsOriginalManifest(t *testing.T) {
 		assert.Contains(t, output, image.ref+"@"+image.digests["linux/arm64"])
 	})
 
-	t.Run("OCI layout", func(t *testing.T) {
-		image := pushOutcomeIndex(t, outcomeAMD64, outcomeARM64)
-		stubPlatformPatcher(t, func(p *types.PatchPlatform) error {
-			if err := failARM64(p); err != nil {
-				return err
-			}
-			return types.ErrNoUpdatesFound
-		})
-		opts := outcomeOptions(image.ref)
-		opts.IgnoreError, opts.OCIDir = true, filepath.Join(t.TempDir(), "layout")
-		require.NoError(t, Patch(t.Context(), opts))
-		assert.Equal(t, image.digests, layoutDigests(t, opts.OCIDir))
-	})
-
 	t.Run("every platform fails", func(t *testing.T) {
 		image := pushOutcomeIndex(t, outcomeAMD64, outcomeARM64)
 		stubPlatformPatcher(t, func(*types.PatchPlatform) error { return errors.New("apt failed") })

@@ -379,7 +379,7 @@ func patchPreparedMultiPlatformImage(
 					upToDate++
 					return nil
 				}
-				if errors.Is(err, errNothingApplied) {
+				if errors.Is(err, common.ErrNothingApplied) {
 					// The image index keeps the platform as it was, and says so.
 					original, preserveErr := originalPlatformResult(gctx, opts, &p, sourceDescriptors[platformKey])
 					if preserveErr != nil {
@@ -393,7 +393,7 @@ func patchPreparedMultiPlatformImage(
 						Ref:      sourceDisplayName(opts) + " (original reference)",
 						Message:  err.Error(),
 					}
-					notApplied = append(notApplied, platformLabel+": "+strings.TrimPrefix(err.Error(), errNothingApplied.Error()+": "))
+					notApplied = append(notApplied, platformLabel+": "+strings.TrimPrefix(err.Error(), common.ErrNothingApplied.Error()+": "))
 					return nil
 				}
 
@@ -476,9 +476,9 @@ func patchPreparedMultiPlatformImage(
 	}
 
 	// As for a single-platform image, there is no patched image to push or load
-	// when no platform was patched. A requested layout is still written if at least
-	// one platform is current.
-	if patched == 0 && (opts.OCIDir == "" || upToDate == 0) {
+	// when no platform was patched. A requested layout is still written if every
+	// platform is current.
+	if patched == 0 {
 		slices.Sort(notApplied)
 		switch {
 		case hasErrors && upToDate == 0 && len(notApplied) == 0:
@@ -486,7 +486,7 @@ func patchPreparedMultiPlatformImage(
 		case hasErrors:
 			return fmt.Errorf("no platform was patched: %d of %d failed, and no output was written", patchedAttempts-upToDate-len(notApplied), patchedAttempts)
 		case len(notApplied) > 0:
-			return fmt.Errorf("%w, and no output was written: %s", errNothingApplied, strings.Join(notApplied, "; "))
+			return fmt.Errorf("%w, and no output was written: %s", common.ErrNothingApplied, strings.Join(notApplied, "; "))
 		case upToDate == patchedAttempts && opts.OCIDir == "":
 			return types.ErrNoUpdatesFound
 		}

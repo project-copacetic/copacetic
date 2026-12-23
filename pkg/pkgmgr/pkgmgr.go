@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -184,6 +185,31 @@ func splitManifestLines(b []byte) []string {
 type VersionComparer struct {
 	IsValid  func(string) bool
 	LessThan func(string, string) bool
+}
+
+// AppliedPackages returns the packages that manager last installed at the requested
+// version. They can include packages that InstallUpdates also returns as errored,
+// because another finding of the same package asked for an invalid version.
+func AppliedPackages(manager PackageManager) []string {
+	if recorder, ok := manager.(interface{ appliedPackages() []string }); ok {
+		return recorder.appliedPackages()
+	}
+	return nil
+}
+
+// appliedRecord is embedded in package managers for AppliedPackages.
+type appliedRecord struct{ names []string }
+
+func (r *appliedRecord) appliedPackages() []string { return r.names }
+
+// record notes the updates whose validation did not report them in errored.
+func (r *appliedRecord) record(updates unversioned.UpdatePackages, errored []string) {
+	r.names = nil
+	for i := range updates {
+		if !slices.Contains(errored, updates[i].Name) {
+			r.names = append(r.names, updates[i].Name)
+		}
+	}
 }
 
 // rejectedUpdateNames returns the names of packages with any requested update

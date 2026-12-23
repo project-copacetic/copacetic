@@ -17,6 +17,7 @@ import (
 )
 
 type pacmanManager struct {
+	appliedRecord
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -139,6 +140,7 @@ func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversion
 		return nil, nil, err
 	}
 
+	pm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 

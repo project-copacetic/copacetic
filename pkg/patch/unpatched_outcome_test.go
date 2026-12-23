@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/project-copacetic/copacetic/mocks"
+	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -81,7 +82,7 @@ func outcomePlatform(p *v1.Platform) specs.Platform {
 // An index in which no platform was patched must not be published as patched.
 func TestIndexWithoutPatchedPlatform(t *testing.T) {
 	failed := errors.New("update failed")
-	skipped := fmt.Errorf("%w: requests (outside site-packages)", errNothingApplied)
+	skipped := fmt.Errorf("%w: requests (outside site-packages)", common.ErrNothingApplied)
 	for _, tc := range []struct {
 		name         string
 		amd64, arm64 error
@@ -91,11 +92,12 @@ func TestIndexWithoutPatchedPlatform(t *testing.T) {
 		published    bool
 	}{
 		{name: "current and failed", amd64: types.ErrNoUpdatesFound, arm64: failed, ignore: true, want: "no platform was patched: 1 of 2 failed"},
-		{name: "current and failed, layout", amd64: types.ErrNoUpdatesFound, arm64: failed, ignore: true, layout: true, published: true},
+		{name: "current and failed, layout", amd64: types.ErrNoUpdatesFound, arm64: failed, ignore: true, layout: true, want: "no platform was patched: 1 of 2 failed"},
 		{name: "both failed", amd64: failed, arm64: failed, ignore: true, want: "all platform patches failed"},
 		{name: "both failed, layout", amd64: failed, arm64: failed, ignore: true, layout: true, want: "all platform patches failed"},
 		{name: "nothing applied", amd64: skipped, arm64: skipped, want: "linux/amd64: requests (outside site-packages); linux/arm64: requests"},
 		{name: "current and nothing applied", amd64: types.ErrNoUpdatesFound, arm64: skipped, want: "none of the reported fixes could be applied"},
+		{name: "current and nothing applied, layout", amd64: types.ErrNoUpdatesFound, arm64: skipped, layout: true, want: "none of the reported fixes could be applied"},
 		{name: "failed and nothing applied", amd64: failed, arm64: skipped, ignore: true, want: "no platform was patched: 1 of 2 failed"},
 		{name: "patched and nothing applied", arm64: skipped, published: true},
 	} {
@@ -116,7 +118,7 @@ func TestIndexWithoutPatchedPlatform(t *testing.T) {
 			}
 			var err error
 			output := captureStderr(t, func() { err = Patch(t.Context(), opts) })
-			if errors.Is(tc.arm64, errNothingApplied) {
+			if errors.Is(tc.arm64, common.ErrNothingApplied) {
 				assert.Contains(t, output, "Not Patched")
 			}
 			if tc.want != "" {
@@ -162,50 +164,8 @@ func TestCoreRefusesToExportAnUnpatchedImage(t *testing.T) {
 			PkgPath: "var/task/requests-2.31.0.dist-info/METADATA", VulnerabilityID: "CVE-1",
 		}}},
 	})
-	require.ErrorIs(t, err, errNothingApplied)
+	require.ErrorIs(t, err, common.ErrNothingApplied)
 	require.ErrorContains(t, err, "requests (")
-}
-
-func TestNothingAppliedError(t *testing.T) {
-	osFix := unversioned.UpdatePackage{Name: "curl", FixedVersion: "2"}
-	osNoFix := unversioned.UpdatePackage{Name: "zlib"}
-	python := unversioned.UpdatePackage{Name: "requests", Type: utils.PythonPackages, FixedVersion: "2"}
-	jar := unversioned.UpdatePackage{Name: "log4j", Type: "jar", FixedVersion: "2"}
-	outcome := func(status unversioned.TargetOutcomeStatus) []unversioned.TargetOutcome {
-		return []unversioned.TargetOutcome{{Name: "requests", Type: utils.PythonPackages, Status: status, Reason: "why"}}
-	}
-	manifest := func(osUpdates []unversioned.UpdatePackage, lang ...unversioned.UpdatePackage) *unversioned.UpdateManifest {
-		return &unversioned.UpdateManifest{OSUpdates: osUpdates, LangUpdates: lang}
-	}
-	for _, tc := range []struct {
-		name                string
-		updates             *unversioned.UpdateManifest
-		osErrs, langErrs    []string
-		outcomes            []unversioned.TargetOutcome
-		outcomePackageTypes []string
-		want                string // "" if something was applied or there was nothing to apply
-	}{
-		{name: "no report"},
-		{name: "no fixes", updates: manifest([]unversioned.UpdatePackage{osNoFix})},
-		{name: "OS package applied", updates: manifest([]unversioned.UpdatePackage{osFix})},
-		{name: "OS package failed", updates: manifest([]unversioned.UpdatePackage{osNoFix, osFix}), osErrs: []string{"curl"}, want: "could be applied: curl"},
-		{name: "OS package failed, library applied", updates: manifest([]unversioned.UpdatePackage{osFix}, python), osErrs: []string{"curl"}, outcomes: outcome(unversioned.TargetStatusVerified)},
-		{name: "library skipped", updates: manifest(nil, python), outcomes: outcome(unversioned.TargetStatusSkipped), want: "requests (why)"},
-		{name: "library without outcome", updates: manifest(nil, python), outcomePackageTypes: []string{utils.PythonPackages}, want: "could be applied"},
-		{name: "error list, applied", updates: manifest(nil, python)},
-		{name: "error list, failed", updates: manifest(nil, python), langErrs: []string{"requests"}, want: "requests"},
-		{name: "type without a manager", updates: manifest(nil, jar), want: "log4j (Copa cannot patch jar packages)"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := nothingAppliedError(tc.updates, tc.osErrs, tc.langErrs, tc.outcomes, tc.outcomePackageTypes)
-			if tc.want == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorIs(t, err, errNothingApplied)
-			require.ErrorContains(t, err, tc.want)
-		})
-	}
 }
 
 // A VEX document names a Go module without the file that contains it, so a fix in

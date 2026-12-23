@@ -17,6 +17,7 @@ import (
 )
 
 type apkManager struct {
+	appliedRecord
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -160,6 +161,7 @@ func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		return nil, nil, err
 	}
 
+	am.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 

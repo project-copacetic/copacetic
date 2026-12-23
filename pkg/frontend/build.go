@@ -513,9 +513,10 @@ func installFrontendUpdates(
 
 	state := currentFrontendImageState(config)
 	osUpdated := false
+	installed := &common.InstallResult{}
 	// Like the CLI, a report with only library updates skips the OS package manager.
 	if manifest == nil || unversioned.HasFixes(manifest.OSUpdates) {
-		patchedState, _, err := pm.InstallUpdates(ctx, manifest, ignoreErrors)
+		patchedState, errPkgs, err := pm.InstallUpdates(ctx, manifest, ignoreErrors)
 		switch {
 		case errors.Is(err, types.ErrNoUpdatesFound):
 			bklog.G(ctx).WithField("component", "copa-frontend").Info("No package updates found, returning current image")
@@ -529,13 +530,18 @@ func installFrontendUpdates(
 			osUpdated = patchedState.Output() != state.Output()
 			state = *patchedState
 		}
+		installed.OSErrored, installed.OSApplied = errPkgs, pkgmgr.AppliedPackages(pm)
 	}
 
 	// Library updates go on top of the OS updates, in the same order as pkg/patch/core.go. The empty
 	// working folder and Go VCS URL are the CLI's defaults; the frontend has no options for them.
 	for _, manager := range langmgr.GetLanguageManagers(config, "", manifest, toolchainPatchLevel, "", image) {
 		newState, errPkgs, err := manager.InstallUpdates(ctx, &state, manifest, ignoreErrors)
-		if outcomes, _ := langmgr.TargetOutcomesFromManager(manager); len(outcomes) > 0 {
+		outcomes, handledTypes := langmgr.TargetOutcomesFromManager(manager)
+		installed.LangErrored = append(installed.LangErrored, errPkgs...)
+		installed.Outcomes = append(installed.Outcomes, outcomes...)
+		installed.OutcomePackageTypes = append(installed.OutcomePackageTypes, handledTypes...)
+		if len(outcomes) > 0 {
 			var verified, failed, skipped int
 			for _, o := range outcomes {
 				switch o.Status {
@@ -571,6 +577,13 @@ func installFrontendUpdates(
 		if newState != nil {
 			state = *newState
 		}
+	}
+
+	if err := installed.CheckApplied(manifest); err != nil {
+		if !ignoreErrors {
+			return llb.State{}, false, err
+		}
+		bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Warn("The image is not patched (ignored)")
 	}
 
 	// A re-patch keeps the original's layers and one layer with every patch.

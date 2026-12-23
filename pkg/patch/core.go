@@ -192,7 +192,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
-	var osErrPkgs, langErrPkgs []string
+	var osErrPkgs, osApplied, langErrPkgs []string
 
 	if langOnlyMode {
 		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
@@ -211,6 +211,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			trySendError(opts.ErrorChannel, installErr)
 			return nil, installErr
 		}
+		osApplied = pkgmgr.AppliedPackages(manager)
 	}
 
 	// For normal Docker export, continue with solving but preserve states
@@ -274,7 +275,11 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// Merge OS-level error packages with language-level error packages.
 	errPkgs := utils.DeduplicateStringSlice(append(slices.Clone(osErrPkgs), langErrPkgs...))
 
-	if err := nothingAppliedError(updates, osErrPkgs, langErrPkgs, langTargetOutcomes, langOutcomePackageTypes); err != nil {
+	installed := &common.InstallResult{
+		OSErrored: osErrPkgs, OSApplied: osApplied, LangErrored: langErrPkgs,
+		Outcomes: langTargetOutcomes, OutcomePackageTypes: langOutcomePackageTypes,
+	}
+	if err := installed.CheckApplied(updates); err != nil {
 		trySendError(opts.ErrorChannel, err)
 		return nil, err
 	}
@@ -371,66 +376,6 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		PatchedState:            preservedState,  // Always preserve for OCI export
 		ConfigData:              preservedConfig, // Always preserve for OCI export
 	}, nil
-}
-
-// errNothingApplied means that the report has fixes to install and that none of
-// them was applied, so that the image is neither patched nor up to date.
-var errNothingApplied = errors.New("none of the reported fixes could be applied")
-
-// nothingAppliedError returns an errNothingApplied that names the reasons if every
-// fix in the report was skipped or failed, and nil otherwise.
-func nothingAppliedError(
-	updates *unversioned.UpdateManifest,
-	osErrored, langErrored []string,
-	outcomes []unversioned.TargetOutcome,
-	outcomePackageTypes []string,
-) error {
-	if updates == nil || !updates.HasFixes() {
-		return nil
-	}
-	var reasons []string
-	for i := range updates.OSUpdates {
-		u := &updates.OSUpdates[i]
-		if u.FixedVersion == "" {
-			continue
-		}
-		if !slices.Contains(osErrored, u.Name) {
-			return nil
-		}
-		reasons = append(reasons, u.Name)
-	}
-	withOutcomes := slices.Clone(outcomePackageTypes)
-	for i := range outcomes {
-		if outcomes[i].Status == unversioned.TargetStatusVerified {
-			return nil
-		}
-		withOutcomes = append(withOutcomes, outcomes[i].Type)
-		reason := outcomes[i].Name
-		if outcomes[i].Reason != "" {
-			reason += " (" + outcomes[i].Reason + ")"
-		}
-		reasons = append(reasons, reason)
-	}
-	for i := range updates.LangUpdates {
-		u := &updates.LangUpdates[i]
-		if u.FixedVersion == "" || slices.Contains(withOutcomes, u.Type) {
-			continue
-		}
-		if !supportedLangTypes[u.Type] {
-			reasons = append(reasons, fmt.Sprintf("%s (Copa cannot patch %s packages)", u.Name, u.Type))
-			continue
-		}
-		if !slices.Contains(langErrored, u.Name) {
-			return nil
-		}
-		reasons = append(reasons, u.Name)
-	}
-	const maxReasons = 5
-	reasons = utils.DeduplicateStringSlice(reasons)
-	if more := len(reasons) - maxReasons; more > 0 {
-		reasons = append(reasons[:maxReasons], fmt.Sprintf("and %d more", more))
-	}
-	return fmt.Errorf("%w: %s", errNothingApplied, strings.Join(reasons, ", "))
 }
 
 var errOriginIntegrity = buildkit.ErrOriginIntegrity

@@ -55,6 +55,7 @@ const rpmIgnoredFailureLogPath = "/tmp/" + ignoredFailureLog
 type rpmToolPaths map[string]string
 
 type rpmManager struct {
+	appliedRecord
 	config         *buildkit.Config
 	workingFolder  string
 	rpmTools       rpmToolPaths
@@ -358,6 +359,7 @@ func (rm *rpmManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		}
 	}
 
+	rm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 

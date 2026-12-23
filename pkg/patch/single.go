@@ -654,7 +654,7 @@ func selectPatchWaitError(waitErr, patchBuildErr error) error {
 	// The loader/progress goroutines can observe cancellation before Build
 	// returns the integrity, end-of-life or nothing-applied failure that caused
 	// it. Preserve that cause.
-	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) || errors.Is(patchBuildErr, errNothingApplied) {
+	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) || errors.Is(patchBuildErr, common.ErrNothingApplied) {
 		return patchBuildErr
 	}
 	if errors.Is(waitErr, errOriginIntegrity) {
@@ -1127,7 +1127,7 @@ func executePatchBuild(
 		// Execute the core patching logic
 		result, err := executePatchCoreWithSourceAnnotations(patchCtx, patchOpts, sourceAnnotations)
 		if err != nil {
-			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) || errors.Is(err, errNothingApplied) {
+			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) || errors.Is(err, common.ErrNothingApplied) {
 				typedErr = err
 			}
 			return nil, err
@@ -1256,15 +1256,6 @@ func validatedUpdateManifest(
 // pythonNameSeparators are the characters that PEP 503 treats as one separator.
 var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
 
-// supportedLangTypes are the language package types that have a manager.
-var supportedLangTypes = map[string]bool{
-	utils.PythonPackages: true,
-	utils.NodePackages:   true,
-	utils.GoModules:      true,
-	utils.GoBinary:       true,
-	utils.DotNetPackages: true,
-}
-
 // vexComponent is what a VEX document can tell apart: it names a package by its
 // ecosystem, name and version, and not by the file that contains it.
 type vexComponent struct{ ecosystem, name, version string }
@@ -1313,22 +1304,7 @@ func populateValidatedManifest(
 		}
 	}
 
-	type targetKey struct{ pkgType, name, pkgPath, installed string }
-	outcomeByTarget := make(map[targetKey]unversioned.TargetOutcome, len(outcomes))
-	reportedTypes := make(map[string]bool, len(outcomePackageTypes))
-	for _, t := range outcomePackageTypes {
-		reportedTypes[t] = true
-	}
-	for _, o := range outcomes {
-		k := targetKey{o.Type, o.Name, o.PkgPath, o.InstalledVersion}
-		// Never let a later verified outcome overwrite a prior failure/skip for
-		// the same (type, name, pkgPath, installed) key (e.g. pathless outcomes across two apps).
-		if existing, exists := outcomeByTarget[k]; exists && existing.Status != unversioned.TargetStatusVerified {
-			continue
-		}
-		outcomeByTarget[k] = o
-		reportedTypes[o.Type] = true
-	}
+	results := common.NewLangResults(langErrored, outcomes, outcomePackageTypes)
 
 	type vexAggKey struct {
 		component vexComponent
@@ -1346,36 +1322,10 @@ func populateValidatedManifest(
 	for i := range updates.LangUpdates {
 		u := &updates.LangUpdates[i]
 		aggKey := vexAggKey{vexComponentOf(u), u.VulnerabilityID}
-		rowOK := false
 		outUpdate := *u
-
-		switch {
-		case u.FixedVersion == "":
-			// Advisory was not satisfied by the selected version (e.g. patch-level cap).
-			rowOK = false
-		case reportedTypes[u.Type]:
-			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, u.InstalledVersion}]
-			// An outcome without an installed version covers every version at the path.
-			if general, ok := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]; ok &&
-				(!hasOutcome || general.Status != unversioned.TargetStatusVerified) {
-				outcome, hasOutcome = general, true
-			}
-			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
-				observed := outcome.ObservedVersion
-				if observed != "" {
-					outUpdate.FixedVersion = observed
-					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, observed) {
-						rowOK = true
-					}
-				}
-			}
-		case supportedLangTypes[u.Type]:
-			// The legacy error list. Unsupported plugin package types have no
-			// manager and must never be credited as fixed.
-			rowOK = !slices.Contains(langErrored, u.Name)
-		default:
-			// Unsupported language type: no manager ran, so never claim fixed.
-			rowOK = false
+		observed, rowOK := results.Fixed(u)
+		if observed != "" {
+			outUpdate.FixedVersion = observed
 		}
 
 		if !rowOK && u.VulnerabilityID != "" {
