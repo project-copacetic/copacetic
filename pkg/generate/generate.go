@@ -60,7 +60,10 @@ func Generate(ctx context.Context, opts *types.Options) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ch := make(chan error)
+	// Buffered, because a failure can be sent more than once and only the first
+	// one is read.
+	const senders = 8
+	ch := make(chan error, senders)
 	go func() {
 		ch <- generateWithContext(timeoutCtx, ch, opts)
 	}()
@@ -563,7 +566,7 @@ func createTarStream(image string, layer *patchLayer, outputPath string) error {
 			// Store only file contents that are actual hardlink targets. The first
 			// pass has already copied every regular file into the output context;
 			// this second pass only needs bytes for materializing hardlinks as files.
-			if _, needed := hardlinkTargets[hdr.Name]; needed && hdr.Typeflag == tar.TypeReg && hdr.Size > 0 {
+			if _, needed := hardlinkTargets[hdr.Name]; needed && hdr.Typeflag == tar.TypeReg {
 				// Limit file size to 1GB to prevent decompression bombs
 				if hdr.Size > maxFileSize {
 					return errors.Errorf("file %s exceeds maximum allowed size of 1GB", hdr.Name)

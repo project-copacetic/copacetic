@@ -31,6 +31,7 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		{"npm fix older than installed", utils.NodePackages, "2.0.0", []string{"2.0.0-rc.1"}, utils.PatchTypeMajor, []string{""}},
 		{"go pseudo-versions", utils.GoBinary, "v0.0.0-20220101000000-aaaaaaaaaaaa", []string{"0.0.0-20230101000000-bbbbbbbbbbbb"}, utils.PatchTypeMajor, []string{"0.0.0-20230101000000-bbbbbbbbbbbb"}},
 		{"go older pseudo-version", utils.GoModules, "v0.0.0-20230101000000-aaaaaaaaaaaa", []string{"0.0.0-20220101000000-bbbbbbbbbbbb"}, utils.PatchTypeMajor, []string{""}},
+		{"go release candidate of the standard library", utils.GoBinary, "v1.26rc1", []string{"1.25.8, 1.26.1"}, utils.PatchTypePatch, []string{"1.26.1"}},
 		{"go incompatible version", utils.GoBinary, "v28.0.0+incompatible", []string{"28.0.4"}, utils.PatchTypePatch, []string{"28.0.4"}},
 		{"nuget four-part version", utils.DotNetPackages, "1.2.3.9", []string{"1.2.3.10"}, utils.PatchTypePatch, []string{"1.2.3.10"}},
 		{"nuget four-part prerelease", utils.DotNetPackages, "1.2.3.4-RC.1", []string{"1.2.3.4"}, utils.PatchTypePatch, []string{"1.2.3.4"}},

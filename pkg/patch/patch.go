@@ -307,7 +307,8 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 				}
 			}
 
-			if patchPlatform.OS != "" && patchPlatform.OS != LINUX {
+			unknown := patchPlatform.OS == LINUX && patchPlatform.Architecture == ""
+			if patchPlatform.OS != "" && !unknown && !canPatchPlatform(opts, &patchPlatform.Platform) {
 				return fmt.Errorf("image %s is for unsupported platform %s; valid platforms: %s",
 					image, buildkit.FormatPlatform(patchPlatform.Platform), strings.Join(validPlatforms, ", "))
 			}

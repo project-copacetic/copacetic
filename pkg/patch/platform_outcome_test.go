@@ -378,6 +378,26 @@ func TestSamePlatformChildrenFailBeforePatching(t *testing.T) {
 	require.ErrorContains(t, Patch(t.Context(), outcomeOptions(image.ref)), "multiple descriptors for platform linux/amd64")
 }
 
+func TestUnsupportedArchitectureOnlyImageIsRejected(t *testing.T) {
+	stubPlatformPatcher(t, func(*types.PatchPlatform) error { return errors.New("must not patch mips64le") })
+	image := pushOutcomeIndex(t, v1.Platform{OS: "linux", Architecture: "mips64le"})
+	require.ErrorContains(t, Patch(t.Context(), outcomeOptions(image.ref)), "unsupported platform linux/mips64le")
+}
+
+func TestLanguageOnlyReportFileWithOSPackages(t *testing.T) {
+	builder := bkNewClient
+	t.Cleanup(func() { bkNewClient = builder })
+	bkNewClient = func(context.Context, buildkit.Opts) (*client.Client, error) { return nil, errors.New("not needed") }
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"app","Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[]}`), 0o600))
+	opts := outcomeOptions(pushOutcomeIndex(t, outcomeAMD64).ref)
+	opts.Report = report
+	opts.PkgTypes = "os"
+	err := Patch(t.Context(), opts)
+	require.ErrorIs(t, err, errNothingExamined)
+	require.NotErrorIs(t, err, types.ErrNoUpdatesFound)
+}
+
 func TestEmptyPkgTypesMeansOSPackages(t *testing.T) {
 	image := pushOutcomeIndex(t, outcomeAMD64, outcomeARM64)
 	var updates int

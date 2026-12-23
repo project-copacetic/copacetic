@@ -1,6 +1,7 @@
 package report
 
 import (
+	goversion "go/version"
 	"strconv"
 	"strings"
 
@@ -71,8 +72,13 @@ func compareSemver(a, b string) (int, bool) {
 
 func compareGo(a, b string) (int, bool) {
 	// Scanners omit the "v" that Go versions need.
-	va, vb := "v"+strings.TrimPrefix(a, "v"), "v"+strings.TrimPrefix(b, "v")
+	a, b = strings.TrimPrefix(a, "v"), strings.TrimPrefix(b, "v")
+	va, vb := "v"+a, "v"+b
 	if !gosemver.IsValid(va) || !gosemver.IsValid(vb) {
+		// The standard library has the version of its Go release, such as 1.26rc1.
+		if goversion.IsValid("go"+a) && goversion.IsValid("go"+b) {
+			return goversion.Compare("go"+a, "go"+b), true
+		}
 		return 0, false
 	}
 	return gosemver.Compare(va, vb), true

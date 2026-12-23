@@ -262,6 +262,30 @@ func TestCreateTarStream_PatchDirectory(t *testing.T) {
 	}
 }
 
+func TestCreateTarStream_HardlinkToEmptyFile(t *testing.T) {
+	layer := &bytes.Buffer{}
+	tw := tar.NewWriter(layer)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "etc/empty", Mode: 0o644, Typeflag: tar.TypeReg}))
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "etc/link", Linkname: "etc/empty", Mode: 0o644, Typeflag: tar.TypeLink}))
+	require.NoError(t, tw.Close())
+	outputPath := filepath.Join(t.TempDir(), "output.tar")
+	require.NoError(t, createTarStream("alpine:3.18", testPatchLayer(layer.Bytes()), outputPath))
+
+	f, err := os.Open(outputPath)
+	require.NoError(t, err)
+	defer f.Close()
+	var names []string
+	for tr := tar.NewReader(f); ; {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		names = append(names, hdr.Name)
+	}
+	assert.Equal(t, []string{"Dockerfile", "patch/etc/empty", "patch/etc/link"}, names)
+}
+
 func TestCreateTarStream_LargeFile(t *testing.T) {
 	// Test is simplified since we can't easily create a 2GB file in tests
 	// The size check happens when reading the tar, not when creating it

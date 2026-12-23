@@ -353,3 +353,19 @@ func TestValidatedUpdatesAndSummaryAgree(t *testing.T) {
 		})
 	}
 }
+
+// Two spellings of a Python name are one package in a VEX document, so one failed
+// environment withholds the claim for both.
+func TestPopulateValidatedManifest_PythonNameSpellings(t *testing.T) {
+	row := func(name, path string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: name, PkgPath: path, InstalledVersion: "4.0.0", FixedVersion: "4.0.1", AdvisoryFixedVersions: "4.0.1", VulnerabilityID: "CVE-1", Type: utils.PythonPackages}
+	}
+	manifest := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{row("Flask_Cors", "a"), row("flask-cors", "b")}}
+	outcomes := []unversioned.TargetOutcome{
+		{Type: utils.PythonPackages, Name: "Flask_Cors", PkgPath: "a", ObservedVersion: "4.0.1", Status: unversioned.TargetStatusVerified},
+		{Type: utils.PythonPackages, Name: "flask-cors", PkgPath: "b", Status: unversioned.TargetStatusFailed},
+	}
+	validated := &unversioned.UpdateManifest{}
+	populateValidatedManifest(validated, manifest, nil, nil, outcomes, []string{utils.PythonPackages})
+	assert.Empty(t, validated.LangUpdates)
+}

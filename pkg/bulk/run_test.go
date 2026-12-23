@@ -177,7 +177,8 @@ func TestBulkOutcomes(t *testing.T) {
 func TestBulkTargetTagMustBeATag(t *testing.T) {
 	run := &fakeRun{}
 	run.install(t)
-	err := runBulk(t, fmt.Sprintf(`images: [{name: app, image: r.io/app, target: {tag: "release@sha256:%s"}, tags: {strategy: list, list: ["1.0"]}}]`, strings.Repeat("a", 64)), &types.Options{Push: true})
+	config := fmt.Sprintf(`images: [{name: app, image: r.io/app, target: {tag: "release@sha256:%s"}, tags: {strategy: list, list: ["1.0"]}}]`, strings.Repeat("a", 64))
+	err := runBulk(t, config, &types.Options{Push: true})
 	require.ErrorContains(t, err, "not a valid tag")
 	assert.Empty(t, run.jobs)
 }

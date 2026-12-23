@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -190,6 +191,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 	updates, err = preparePatchUpdates(opts, &targetPlatform, updates)
 	if err != nil {
 		return nil, err
+	}
+
+	if reportExaminedNothing(updates, opts.PkgTypes) {
+		return nil, fmt.Errorf("%w: the scan report has no OS information, and only OS packages are selected; "+
+			"use --pkg-types library to patch application dependencies", errNothingExamined)
 	}
 
 	reportHasNoUpdates := updates != nil && !updates.HasFixes()
@@ -1192,6 +1198,18 @@ func validatedUpdateManifest(
 	return validated
 }
 
+// pythonNameSeparators are the characters that PEP 503 treats as one separator.
+var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
+
+// vexPackageName returns the name under which a VEX document identifies a package,
+// so that every spelling of a Python name counts as one package.
+func vexPackageName(pkgType, name string) string {
+	if pkgType == utils.PythonPackages {
+		return strings.ToLower(pythonNameSeparators.ReplaceAllString(name, "-"))
+	}
+	return name
+}
+
 // populateValidatedManifest fills validatedManifest with updates that were
 // positively verified and eligible for image-level VEX reporting. OS and language
 // package failures are given separately, because a name is unique only within its
@@ -1262,7 +1280,7 @@ func populateValidatedManifest(
 
 	for i := range updates.LangUpdates {
 		u := &updates.LangUpdates[i]
-		aggKey := vexAggKey{u.Type, u.Name, u.InstalledVersion, u.VulnerabilityID}
+		aggKey := vexAggKey{u.Type, vexPackageName(u.Type, u.Name), u.InstalledVersion, u.VulnerabilityID}
 		rowOK := false
 		outUpdate := *u
 
