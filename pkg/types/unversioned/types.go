@@ -107,6 +107,9 @@ type UpdatePackage struct {
 	// specific advisory before target-version selection, so reporting and VEX attribution
 	// can prove whether an observed installed version actually satisfies this advisory.
 	AdvisoryFixedVersions string `json:"-"`
+	// PURL is the scanner's package URL for the installed package. It keeps the
+	// package's own architecture, epoch and distro, which the other fields lack.
+	PURL string `json:"purl,omitempty"`
 }
 
 // TargetOutcomeStatus describes the observed outcome for a single language package target.

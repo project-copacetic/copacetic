@@ -1,0 +1,59 @@
+package report
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/project-copacetic/copacetic/pkg/utils"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestSelectVersionUsesEcosystemOrder runs each case through a plugin report,
+// which picks versions the same way as a Trivy report.
+func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
+	tests := []struct {
+		name      string
+		pkgType   string
+		installed string
+		fixed     []string // one per advisory
+		level     string
+		want      []string
+	}{
+		{"python prerelease is not downgraded", utils.PythonPackages, "10.0.0rc1", []string{"9.0.1, 10.0.0"}, utils.PatchTypeMajor, []string{"10.0.0"}},
+		{"python prerelease to its release", utils.PythonPackages, "4.0rc1", []string{"4.0"}, utils.PatchTypePatch, []string{"4.0"}},
+		{"python beta to a later patch", utils.PythonPackages, "4.2b1", []string{"4.2.16"}, utils.PatchTypePatch, []string{"4.2.16"}},
+		{"python calendar version to a prerelease", utils.PythonPackages, "9.0.0", []string{"24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1"}},
+		{"python highest prerelease covers both", utils.PythonPackages, "22.10.0", []string{"23.10.0rc1", "24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1", "24.7.0rc1"}},
+		{"python release does not satisfy post release", utils.PythonPackages, "1.2.2", []string{"1.2.3.post1"}, utils.PatchTypePatch, []string{"1.2.3.post1"}},
+		{"python version that is not PEP 440", utils.PythonPackages, "2004d", []string{"2024.1"}, utils.PatchTypeMajor, []string{""}},
+		{"npm prerelease order", utils.NodePackages, "1.2.4-beta.2", []string{"1.2.4-beta.10"}, utils.PatchTypePatch, []string{"1.2.4-beta.10"}},
+		{"npm fix older than installed", utils.NodePackages, "2.0.0", []string{"2.0.0-rc.1"}, utils.PatchTypeMajor, []string{""}},
+		{"go pseudo-versions", utils.GoBinary, "v0.0.0-20220101000000-aaaaaaaaaaaa", []string{"0.0.0-20230101000000-bbbbbbbbbbbb"}, utils.PatchTypeMajor, []string{"0.0.0-20230101000000-bbbbbbbbbbbb"}},
+		{"go older pseudo-version", utils.GoModules, "v0.0.0-20230101000000-aaaaaaaaaaaa", []string{"0.0.0-20220101000000-bbbbbbbbbbbb"}, utils.PatchTypeMajor, []string{""}},
+		{"go incompatible version", utils.GoBinary, "v28.0.0+incompatible", []string{"28.0.4"}, utils.PatchTypePatch, []string{"28.0.4"}},
+		{"nuget four-part version", utils.DotNetPackages, "1.2.3.9", []string{"1.2.3.10"}, utils.PatchTypePatch, []string{"1.2.3.10"}},
+		{"nuget four-part prerelease", utils.DotNetPackages, "1.2.3.4-RC.1", []string{"1.2.3.4"}, utils.PatchTypePatch, []string{"1.2.3.4"}},
+		{"nuget prerelease ignores case", utils.DotNetPackages, "1.2.3-RC", []string{"1.2.3-beta"}, utils.PatchTypeMajor, []string{""}},
+		{"installed version unknown", utils.PythonPackages, "", []string{"1.0.1"}, utils.PatchTypeMajor, []string{"1.0.1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rows := ""
+			for i, fixed := range tt.fixed {
+				if i > 0 {
+					rows += ","
+				}
+				rows += fmt.Sprintf(`{"name": "pkg", "installedVersion": %q, "fixedVersion": %q, "vulnerabilityID": "CVE-%d", "type": %q, "class": "lang-pkgs"}`,
+					tt.installed, fixed, i, tt.pkgType)
+			}
+			manifest, err := TryParseScanReport(writeV1alpha2Report(t, "", rows), "native", utils.PkgTypeLibrary, tt.level)
+			require.NoError(t, err)
+			var got []string
+			for _, u := range manifest.LangUpdates {
+				got = append(got, u.FixedVersion)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
