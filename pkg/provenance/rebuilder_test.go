@@ -1109,15 +1109,18 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 		mains        []string
 		constraint   string // build constraint of the main packages
 		tags         string
+		level        string // GOAMD64
 		want         string
 	}{
-		{"root and command", "app", []string{".", "cmd/worker"}, "", "", ""},
-		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "cmd/worker"},
-		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", ""},
-		{"only one program", "app", []string{"tools/server"}, "", "", "tools/server"},
-		{"none", "app", nil, "", "", ""},
-		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "tools/server"},
-		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", ""},
+		{"root and command", "app", []string{".", "cmd/worker"}, "", "", "", ""},
+		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "", "cmd/worker"},
+		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", "", ""},
+		{"only one program", "app", []string{"tools/server"}, "", "", "", "tools/server"},
+		{"none", "app", nil, "", "", "", ""},
+		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "", "tools/server"},
+		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", "", ""},
+		{"behind the binary's amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v3", "tools/server"},
+		{"behind another amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v1", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1135,8 +1138,14 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 			}
 			prefix := filepath.Join(dir, "prefix")
 			require.NoError(t, os.WriteFile(prefix, []byte("pwd; :"), 0o600))
-			script := strings.ReplaceAll(discoverAndBuildScript, "/tmp/copa_build_prefix", prefix)
-			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".", goBin, tt.tags)
+			info := &BuildInfo{BuildArgs: map[string]string{"GOOS": "linux", "GOARCH": "amd64", "GOAMD64": tt.level}}
+			if tt.tags != "" {
+				info.BuildFlags = []string{tt.tags}
+			}
+			list := filepath.Join(dir, "list")
+			require.NoError(t, os.WriteFile(list, []byte("GOTOOLCHAIN=local "+listCommand(info, goBin)), 0o600))
+			script := strings.NewReplacer("/tmp/copa_build_prefix", prefix, "/tmp/copa_list_prefix", list).Replace(discoverAndBuildScript)
+			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".")
 			cmd.Dir = source
 			cmd.Env = append(os.Environ(), "GOFLAGS=")
 			out, err := cmd.CombinedOutput()
