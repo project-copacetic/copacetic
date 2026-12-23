@@ -201,9 +201,15 @@ func (l *patchLayer) dockerfile(image string) (string, error) {
 			}
 		}
 	}
-	// The files are for one platform only, whatever platform the build targets.
-	return fmt.Sprintf("FROM --platform=%s %s\n%sCOPY patch/ /\n%sLABEL sh.copa.image.patched=%q\n",
-		platforms.Format(l.platform), image, beforeCopy, afterCopy, time.Now().UTC().Format(time.RFC3339)), nil
+	// The files are for one platform only, whatever platform the build targets, and
+	// so is the tool that runs in the image.
+	platform := platforms.Format(l.platform)
+	var toolStage string
+	if l.remove.image != "" && beforeCopy+afterCopy != "" {
+		toolStage = fmt.Sprintf("FROM --platform=%s %s AS %s\n", platform, l.remove.image, removeToolStage)
+	}
+	return fmt.Sprintf("%sFROM --platform=%s %s\n%sCOPY patch/ /\n%sLABEL sh.copa.image.patched=%q\n",
+		toolStage, platform, image, beforeCopy, afterCopy, time.Now().UTC().Format(time.RFC3339)), nil
 }
 
 // baseImage is the image the generated Dockerfile starts from.

@@ -165,7 +165,7 @@ RUN ["/bin/rm", \
 LABEL sh.copa.image.patched="2024-03-20T10:30:00Z"
 ```
 
-The `RUN` instruction is present when the patch removes files, such as those of the old version of a package, because `COPY` can only add and replace files. It runs the image's own `rm`, as root, without a shell. If the image has no `rm`, as with distroless images, the instruction mounts one from `docker.io/library/busybox:stable-musl`. The build then needs access to that image, and needs BuildKit. Nothing of it is left in the patched image. A file that becomes a directory, or the reverse, is removed before the `COPY`.
+The `RUN` instruction is present when the patch removes files, such as those of the old version of a package, because `COPY` can only add and replace files. It runs the image's own `rm`, as root, without a shell. If the image has no `rm`, as with distroless images, the instruction mounts one from `docker.io/library/busybox:stable-musl`, in a build stage for the platform of the patched image. The build then needs access to that image, and needs BuildKit. Nothing of it is left in the patched image. A file that becomes a directory, or the reverse, is removed before the `COPY`.
 
 ## Comparison with `copa patch`
 

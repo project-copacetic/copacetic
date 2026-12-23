@@ -20,6 +20,7 @@ const (
 	// removeToolImage supplies a static rm to images that have none.
 	removeToolImage = "docker.io/library/busybox:stable-musl"
 	removeToolMount = "/.copa-rm"
+	removeToolStage = "copa-rm"
 
 	// maxConcurrentReads bounds the directory reads sent to BuildKit at once.
 	maxConcurrentReads = 32
@@ -124,6 +125,7 @@ func checkEntryName(stat *fstypes.Stat) error {
 
 // removeCommand is how the generated Dockerfile runs rm in the image.
 type removeCommand struct {
+	image   string   // image to mount as removeToolStage, if any
 	options string   // RUN options, if any
 	argv    []string // rm, without the paths
 }
@@ -143,7 +145,8 @@ func findRemoveCommand(ctx context.Context, base, patched gwclient.Reference) re
 		return removeCommand{argv: []string{rm}}
 	}
 	return removeCommand{
-		options: fmt.Sprintf("--mount=type=bind,from=%s,source=/bin,target=%s ", removeToolImage, removeToolMount),
+		image:   removeToolImage,
+		options: fmt.Sprintf("--mount=type=bind,from=%s,source=/bin,target=%s ", removeToolStage, removeToolMount),
 		argv:    []string{removeToolMount + "/busybox", "rm"},
 	}
 }

@@ -137,6 +137,15 @@ func TestPatchLayerDockerfile(t *testing.T) {
 	_, err = layer.dockerfile("example.com/app:1")
 	require.ErrorContains(t, err, "cannot restore the image's user")
 
+	// A tool from another image has the platform of the patched image.
+	layer.imageUser = ""
+	layer.platform = ispec.Platform{OS: "linux", Architecture: "arm64"}
+	layer.remove = findRemoveCommand(t.Context(), treeRef{}, treeRef{})
+	dockerfile, err = layer.dockerfile("example.com/app:1")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(dockerfile, "FROM --platform=linux/arm64 "+removeToolImage+" AS copa-rm\nFROM --platform=linux/arm64 example.com/app:1\n"), dockerfile)
+	layer.platform.Architecture = "amd64"
+
 	// Nothing removed leaves the Dockerfile without a RUN.
 	layer.removed = &removedPaths{}
 	dockerfile, err = layer.dockerfile("example.com/app:1")
@@ -166,7 +175,8 @@ func TestFindRemoveCommand(t *testing.T) {
 	assert.Equal(t, removeCommand{argv: []string{"/usr/bin/rm"}}, findRemoveCommand(t.Context(), with, with))
 	for _, refs := range [][2]treeRef{{without, without}, {with, without}, {without, with}} {
 		command := findRemoveCommand(t.Context(), refs[0], refs[1])
-		assert.Contains(t, command.options, "from="+removeToolImage)
+		assert.Contains(t, command.options, "from="+removeToolStage+",")
+		assert.Equal(t, removeToolImage, command.image)
 		assert.Equal(t, []string{removeToolMount + "/busybox", "rm"}, command.argv)
 	}
 }
