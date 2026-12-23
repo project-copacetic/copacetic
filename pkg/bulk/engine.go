@@ -633,10 +633,6 @@ func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
 // checkExistingPlatformTags fails if the images for single platforms of j would
 // replace existing ones that were not made from the same source image.
 func checkExistingPlatformTags(ctx context.Context, j *patchJob) error {
-	isRevision := revisionCheck(ctx, j)
-	if isRevision == nil {
-		return nil // Only Copa gives an image such a tag.
-	}
 	var targets *patchTargets
 	for _, tag := range j.repoTags {
 		if !mayBePlatformTag(tag, j.output.tag) {
@@ -653,7 +649,7 @@ func checkExistingPlatformTags(ctx context.Context, j *patchJob) error {
 		if targets.single || !slices.ContainsFunc(targets.platforms, func(p ocispec.Platform) bool { return patch.ArchTag(j.output.tag, &p) == tag }) {
 			continue
 		}
-		own, err := isRevision(tag)
+		own, err := madeFromSource(ctx, j, tag)
 		if err != nil {
 			return fmt.Errorf("failed to read the origin of %s: %w", existing, err)
 		}

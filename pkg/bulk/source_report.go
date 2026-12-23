@@ -90,15 +90,15 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 	if len(paths) == 0 {
 		return nil, false, fmt.Errorf("there is no report with ArtifactName %q", opts.Image)
 	}
-	type platformReport struct{ path, osType string }
+	type platformReport struct {
+		path, osType  string
+		osNotExamined bool
+	}
 	byPlatform := make(map[string]platformReport, len(paths))
 	for _, path := range paths {
 		manifest, err := report.TryParseScanReport(path, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
 		if err != nil {
 			return nil, false, fmt.Errorf("report %s: %w", path, err)
-		}
-		if manifest.OSNotExamined {
-			return nil, false, fmt.Errorf("report %s has no result for OS packages, so they were not scanned", path)
 		}
 		key := reportPlatform(manifest)
 		if key == "" {
@@ -107,7 +107,7 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		if other, exists := byPlatform[key]; exists {
 			return nil, false, fmt.Errorf("reports %s and %s both describe %s", other.path, path, key)
 		}
-		byPlatform[key] = platformReport{path: path, osType: manifest.Metadata.OS.Type}
+		byPlatform[key] = platformReport{path: path, osType: manifest.Metadata.OS.Type, osNotExamined: manifest.OSNotExamined}
 	}
 
 	targets, err := findPatchTargets(ctx, opts.Image, opts.Platforms)
@@ -119,6 +119,9 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		found, ok := byPlatform[key]
 		if !ok {
 			return nil, false, fmt.Errorf("there is no report for platform %s", key)
+		}
+		if found.osNotExamined {
+			return nil, false, fmt.Errorf("report %s has no result for OS packages, so they were not scanned", found.path)
 		}
 		// Copa leaves the platform of such a report in a directory unpatched.
 		languageOnly := found.osType == "" && strings.Contains(opts.PkgTypes, utils.PkgTypeLibrary)

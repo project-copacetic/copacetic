@@ -141,20 +141,24 @@ func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) 
 	if err == nil && other != j.base.tag+revision {
 		return nil
 	}
-	return func(tag string) (bool, error) {
-		recorded, err := recordedBaseImages(ctx, imageRef{repo: j.base.repo, tag: tag}.String())
-		if err != nil {
-			return false, err
-		}
-		return slices.ContainsFunc(recorded, func(base string) bool {
-			named, err := reference.ParseNormalizedNamed(base)
-			if err != nil {
-				return false
-			}
-			tagged, ok := named.(reference.Tagged)
-			return ok && imageRef{repo: named.Name(), tag: tagged.Tag()}.key() == j.source.key()
-		}), nil
+	return func(tag string) (bool, error) { return madeFromSource(ctx, j, tag) }
+}
+
+// madeFromSource reports whether the image with tag in the job's target repository
+// records the job's source as the image it was made from.
+func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) {
+	recorded, err := recordedBaseImages(ctx, imageRef{repo: j.base.repo, tag: tag}.String())
+	if err != nil {
+		return false, err
 	}
+	return slices.ContainsFunc(recorded, func(base string) bool {
+		named, err := reference.ParseNormalizedNamed(base)
+		if err != nil {
+			return false
+		}
+		tagged, ok := named.(reference.Tagged)
+		return ok && imageRef{repo: named.Name(), tag: tagged.Tag()}.key() == j.source.key()
+	}), nil
 }
 
 // recordedBaseImages reads the BaseImage labels, in which Copa records the

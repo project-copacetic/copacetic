@@ -107,7 +107,11 @@ images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
 		{name: "from an incomplete run", platforms: both, tags: []string{"7.0-amd64"}, recorded: "docker.io/team-a/redis:7.0"},
 		{name: "single platform", platforms: []string{"amd64"}, tags: []string{"7.0-amd64"}},
 		{name: "another architecture", platforms: both, tags: []string{"7.0-s390x", "7.0-alpine"}},
-		{name: "a suffix only Copa adds", suffix: "-patched", platforms: both, tags: []string{"7.0-patched-amd64"}},
+		{
+			name: "default suffix, other source", suffix: "-patched", platforms: both, tags: []string{"7.0-patched-amd64"}, recorded: "team-b/redis:7.0",
+			wantErr: "would replace ghcr.io/me/redis:7.0-patched-amd64",
+		},
+		{name: "default suffix, from an incomplete run", suffix: "-patched", platforms: both, tags: []string{"7.0-patched-amd64"}, recorded: "team-a/redis:7.0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			run := &fakeRun{
@@ -135,6 +139,19 @@ func TestSourceReportWithoutOSScan(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", i)), fmt.Appendf(nil,
 			`{"SchemaVersion":2,"ArtifactName":%q,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
 				`"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app"}]}`, artifact), 0o600))
+	}
+	// A platform that is not patched needs no such result.
+	for i, arch := range []string{"amd64", "arm64"} {
+		selected := t.TempDir()
+		writeReport(t, filepath.Join(selected, "amd64.json"), "nginx:1.0", "amd64")
+		unscanned, err := os.ReadFile(filepath.Join(dir, "0.json"))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(selected, "arm64.json"), []byte(strings.Replace(string(unscanned), "amd64", "arm64", 1)), 0o600))
+		run := &fakeRun{platforms: map[string][]string{"nginx:1.0": {"amd64", "arm64"}}}
+		run.install(t)
+		err = runBulk(t, fmt.Sprintf(`images: [{name: nginx, image: nginx, platforms: [linux/%s], tags: {strategy: list, list: ["1.0"]}}]`, arch),
+			&types.Options{Push: true, Report: selected, Scanner: "trivy", PkgTypes: "os,library"})
+		assert.Equal(t, i == 0, err == nil, "%s: %v", arch, err)
 	}
 	for pkgTypes, wantErr := range map[string]string{"os": "", "os,library": "they were not scanned"} {
 		run := &fakeRun{tags: map[string][]string{"index.docker.io/library/nginx": {"1.0-patched"}}}
