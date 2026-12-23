@@ -621,17 +621,68 @@ func TestBuildPatchedImageReportPreservesNonNativeSetup(t *testing.T) {
 	result := gwclient.NewResult()
 	result.SetRef(reference)
 	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
-	reportPath := filepath.Join(t.TempDir(), "missing-report.json")
+	platform := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
 
 	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{
 		Image:   "example.com/non-native:latest",
-		Report:  reportPath,
+		Report:  writeFrontendReport(t, "report.json", "os-pkgs", "alpine", "1.0.1"),
 		Scanner: "trivy",
-	}, nil)
+	}, &platform)
 
-	require.ErrorContains(t, err, "failed to parse vulnerability report")
+	require.ErrorContains(t, err, "has no linux/arm64 image", "the platform is checked after setup")
 	assert.GreaterOrEqual(t, reference.statCalls, 1)
 	assert.GreaterOrEqual(t, reference.readFileCalls, 1, "non-native images must continue through normal OS detection")
+}
+
+// writeFrontendReport writes a Trivy report for linux/amd64 with one finding,
+// installed at 1.0.0, and returns its path.
+func writeFrontendReport(t *testing.T, name, class, pkgType, fixedVersion string) string {
+	t.Helper()
+	report := fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":"example.com/app:1","ArtifactType":"container_image",
+		"Metadata":{"OS":{"Family":"alpine","Name":"3.23.0"},"ImageConfig":{"architecture":"amd64","os":"linux"}},
+		"Results":[{"Class":%q,"Type":%q,"Vulnerabilities":[
+			{"VulnerabilityID":"CVE-1","PkgName":"pkg","InstalledVersion":"1.0.0","FixedVersion":%q}]}]}`, class, pkgType, fixedVersion)
+	file := filepath.Join(t.TempDir(), name)
+	require.NoError(t, os.WriteFile(file, []byte(report), 0o600))
+	return file
+}
+
+// A report without OS updates needs no OS package manager, so the image may
+// have no /etc/os-release. A finding that no allowed version fixes leaves
+// nothing to install.
+func TestBuildPatchedImageLibraryReportNeedsNoOSRelease(t *testing.T) {
+	reference := &frontendStatePathReference{
+		statErr: status.Error(codes.NotFound, "missing manifest"),
+		readErr: status.Error(codes.NotFound, "missing os-release"),
+	}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+
+	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{
+		Image:    "example.com/app:1",
+		Report:   writeFrontendReport(t, "report.json", utils.LangPackages, utils.PythonPackages, "2.0.0"),
+		Scanner:  "trivy",
+		PkgTypes: utils.PkgTypeLibrary,
+	}, nil)
+	require.NoError(t, err)
+	assert.Zero(t, reference.readFileCalls)
+}
+
+// Every report in a directory is used for the platform it declares, including
+// a single one whose name says nothing about a platform.
+func TestBuildReportDirectoryWithPlainFileName(t *testing.T) {
+	reference := &frontendStatePathReference{statErr: status.Error(codes.NotFound, "missing manifest")}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	report := writeFrontendReport(t, "report.json", utils.LangPackages, utils.PythonPackages, "2.0.0")
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+
+	got, err := frontend.buildFromOptions(t.Context(), &types.Options{
+		Image: "example.com/app:1", Report: filepath.Dir(report), Scanner: "trivy", PkgTypes: utils.PkgTypeLibrary,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, got.Refs, "linux/amd64")
 }
 
 func TestExplicitNativeChiselOSInfo(t *testing.T) {
@@ -783,6 +834,21 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		emptyReport := &unversioned.UpdateManifest{}
 
 		state, installed, err := installFrontendUpdates(t.Context(), config, manager, emptyReport, "", "", true)
+
+		require.NoError(t, err)
+		assert.False(t, installed)
+		assert.Zero(t, manager.calls)
+		requireFrontendStateEqual(t, &suppliedState, &state)
+	})
+
+	t.Run("findings without an allowed fix install nothing", func(t *testing.T) {
+		manager := &frontendInstallManager{err: fmt.Errorf("must not be called")}
+		unfixable := &unversioned.UpdateManifest{
+			OSUpdates:   unversioned.UpdatePackages{{Name: "libc6"}},
+			LangUpdates: unversioned.LangUpdatePackages{{Name: "requests", Type: utils.PythonPackages}},
+		}
+
+		state, installed, err := installFrontendUpdates(t.Context(), config, manager, unfixable, "", "", false)
 
 		require.NoError(t, err)
 		assert.False(t, installed)

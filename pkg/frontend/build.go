@@ -262,27 +262,6 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 		}
 	}
 
-	var osInfo *common.OSInfo
-	if opts.ChiselRelease != "" {
-		var err error
-		osInfo, err = explicitNativeChiselOSInfo(ctx, f.client, inspectionState, platform, opts.ChiselRelease)
-		if err != nil {
-			return llb.State{}, err
-		}
-	}
-
-	// Create package manager instance. A nil osInfo preserves normal target OS
-	// detection for non-native images and native images without an override.
-	config, pm, err := common.SetupBuildkitConfigAndManagerWithOptions(ctx, f.client, opts.Image, platform, "", osInfo, pkgmgr.PackageManagerOptions{
-		ChiselRelease: opts.ChiselRelease,
-	})
-	if err != nil {
-		return llb.State{}, errors.Wrap(err, "failed to set up buildkit config and package manager")
-	}
-	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
-		return llb.State{}, err
-	}
-
 	// Parse the vulnerability report if provided
 	var um *unversioned.UpdateManifest
 	if opts.Report != "" {
@@ -295,6 +274,39 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 		if err != nil {
 			return llb.State{}, errors.Wrapf(err, "failed to parse vulnerability report from path: %s", opts.Report)
 		}
+	}
+
+	var osInfo *common.OSInfo
+	if opts.ChiselRelease != "" {
+		var err error
+		osInfo, err = explicitNativeChiselOSInfo(ctx, f.client, inspectionState, platform, opts.ChiselRelease)
+		if err != nil {
+			return llb.State{}, err
+		}
+	}
+
+	var config *copabuildkit.Config
+	var pm pkgmgr.PackageManager
+	var err error
+	if um != nil && !unversioned.HasFixes(um.OSUpdates) {
+		// Like the CLI, library updates need no OS package manager, so the image
+		// may have no /etc/os-release.
+		config, err = copabuildkit.InitializeBuildkitConfig(ctx, f.client, opts.Image, platform)
+	} else {
+		// Create package manager instance. A nil osInfo preserves normal target OS
+		// detection for non-native images and native images without an override.
+		config, pm, err = common.SetupBuildkitConfigAndManagerWithOptions(ctx, f.client, opts.Image, platform, "", osInfo, pkgmgr.PackageManagerOptions{
+			ChiselRelease: opts.ChiselRelease,
+		})
+	}
+	if err != nil {
+		return llb.State{}, errors.Wrap(err, "failed to set up buildkit config and package manager")
+	}
+	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
+		return llb.State{}, err
+	}
+
+	if um != nil {
 		targetPlatform := platform
 		if targetPlatform == nil && strings.TrimSpace(um.Metadata.Config.Arch) != "" {
 			resolvedPlatform, err := currentFrontendImageState(config).GetPlatform(ctx)
@@ -491,7 +503,7 @@ func installFrontendUpdates(
 	toolchainPatchLevel, image string,
 	ignoreErrors bool,
 ) (llb.State, bool, error) {
-	if manifest != nil && len(manifest.OSUpdates) == 0 && len(manifest.LangUpdates) == 0 {
+	if manifest != nil && !manifest.HasFixes() {
 		bklog.G(ctx).WithField("component", "copa-frontend").Info("No packages to update, returning current image")
 		return currentFrontendImageState(config), false, nil
 	}
@@ -499,7 +511,7 @@ func installFrontendUpdates(
 	state := currentFrontendImageState(config)
 	osUpdated := false
 	// Like the CLI, a report with only library updates skips the OS package manager.
-	if manifest == nil || len(manifest.OSUpdates) > 0 {
+	if manifest == nil || unversioned.HasFixes(manifest.OSUpdates) {
 		patchedState, _, err := pm.InstallUpdates(ctx, manifest, ignoreErrors)
 		switch {
 		case errors.Is(err, types.ErrNoUpdatesFound):
