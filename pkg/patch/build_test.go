@@ -2,6 +2,7 @@ package patch
 
 import (
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/moby/buildkit/client"
@@ -122,7 +123,7 @@ func TestValidateSourcePolicy(t *testing.T) {
 					},
 				},
 			},
-			wantErr: false, // strings.Contains is case-sensitive, so "REDHAT" != "redhat"
+			wantErr: false, // repository names are lowercase, so "REDHAT" is not one
 		},
 		{
 			name: "partial match - contains redhat in path",
@@ -151,6 +152,45 @@ func TestValidateSourcePolicy(t *testing.T) {
 				}
 			} else {
 				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateSourcePolicyMatchesRepository(t *testing.T) {
+	const mariner = "docker-image://ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0"
+	tests := []struct {
+		name     string
+		selector string
+		update   string
+		wantErr  string
+	}{
+		{"distro name inside another word", mariner, "docker-image://docker.io/palmaria/base:1", ""},
+		{"distro name inside a registry", mariner, "docker-image://almalinux.example.com/tools/base:1", ""},
+		{"distro name in a tag", mariner, "docker-image://registry.example.com:5000/tools/base:almalinux-9", ""},
+		{"digest reference", mariner, "docker-image://docker.io/library/almalinux@sha256:" + strings.Repeat("a", 64), "AlmaLinux is not supported"},
+		{"short reference", mariner, "docker-image://almalinux:9", "AlmaLinux is not supported"},
+		{"organization", mariner, "docker-image://quay.io/almalinuxorg/9-base:9", "AlmaLinux is not supported"},
+		{"mirror", mariner, "docker-image://registry.example.com:5000/mirror/rockylinux:9", "RockyLinux is not supported"},
+		{"Red Hat registry", mariner, "docker-image://registry.access.redhat.com/ubi9/ubi:latest", "RedHat is not supported"},
+		{"same distro", "docker-image://docker.io/library/almalinux:9", "docker-image://registry.example.com/almalinux:9", ""},
+		{"one unsupported distro for another", "docker-image://docker.io/library/almalinux:9", "docker-image://docker.io/library/rockylinux:9", "RockyLinux is not supported"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateSourcePolicy(&sourcepolicy.Policy{Rules: []*sourcepolicy.Rule{
+				nil,
+				{Selector: &sourcepolicy.Selector{Identifier: "docker-image://denied.example/app"}},
+				{Updates: &sourcepolicy.Update{Identifier: "docker-image://docker.io/library/debian:12"}},
+				{
+					Selector: &sourcepolicy.Selector{Identifier: tt.selector},
+					Updates:  &sourcepolicy.Update{Identifier: tt.update},
+				},
+			}})
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
 			}
 		})
 	}

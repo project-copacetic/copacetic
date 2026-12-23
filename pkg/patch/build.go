@@ -2,7 +2,6 @@ package patch
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -190,33 +189,54 @@ func isVersionTagSeparator(character byte) bool {
 	return character == '-' || character == '_' || character == '.' || character == '+'
 }
 
+const sourcePolicyRedHat = "RedHat"
+
 // validateSourcePolicy validates that the source policy doesn't contain unsupported distributions.
 func validateSourcePolicy(sourcePolicy *sourcepolicy.Policy) error {
-	if sourcePolicy == nil || len(sourcePolicy.Rules) == 0 {
-		return nil
-	}
-
-	rule := sourcePolicy.Rules[0]
-	if rule == nil || rule.Updates == nil {
-		return nil
-	}
-	identifier := rule.Updates.Identifier
-
-	switch {
-	case strings.Contains(identifier, "redhat"):
-		return errors.New("RedHat is not supported via source policies due to BusyBox not being in the RHEL repos\n" +
-			"Please use a different RPM-based image")
-
-	case strings.Contains(identifier, "rockylinux"):
-		return errors.New("RockyLinux is not supported via source policies due to BusyBox not being in the RockyLinux repos\n" +
-			"Please use a different RPM-based image")
-
-	case strings.Contains(identifier, "alma"):
-		return errors.New("AlmaLinux is not supported via source policies due to BusyBox not being in the AlmaLinux repos\n" +
-			"Please use a different RPM-based image")
+	for _, rule := range sourcePolicy.GetRules() {
+		if rule == nil || rule.Updates == nil {
+			continue
+		}
+		distro := sourcePolicyDistro(rule.Updates.Identifier)
+		// Mirroring an image of the same distribution replaces nothing.
+		if distro == "" || distro == sourcePolicyDistro(rule.GetSelector().GetIdentifier()) {
+			continue
+		}
+		repos := distro
+		if distro == sourcePolicyRedHat {
+			repos = "RHEL"
+		}
+		return fmt.Errorf("%s is not supported via source policies due to BusyBox not being in the %s repos\n"+
+			"Please use a different RPM-based image", distro, repos)
 	}
 
 	return nil
+}
+
+// sourcePolicyDistro returns the unsupported distribution that an image's
+// registry or repository path names, or "" if there is none.
+func sourcePolicyDistro(identifier string) string {
+	repository := strings.TrimPrefix(identifier, "docker-image://")
+	repository, _, _ = strings.Cut(repository, "@")
+	if registry, path, found := strings.Cut(repository, "/"); found && strings.ContainsAny(registry, ".:") {
+		if strings.HasSuffix(registry, ".redhat.com") || strings.HasSuffix(registry, ".redhat.io") {
+			return sourcePolicyRedHat
+		}
+		repository = path
+	}
+	repository, _, _ = strings.Cut(repository, ":")
+
+	for _, component := range strings.Split(repository, "/") {
+		switch {
+		case strings.HasPrefix(component, "redhat"):
+			return sourcePolicyRedHat
+		case strings.HasPrefix(component, "rockylinux"):
+			return "RockyLinux"
+		case strings.HasPrefix(component, "almalinux"):
+			return "AlmaLinux"
+		}
+	}
+	return ""
 }
 
 // readSourcePolicy reads a BuildKit source policy from the file specified by
