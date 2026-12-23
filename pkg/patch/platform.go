@@ -132,37 +132,79 @@ func normalizeConfigForPlatform(j []byte, p *types.PatchPlatform) ([]byte, error
 	return json.Marshal(m)
 }
 
-// filterPlatforms filters discovered platforms based on user-specified target platforms.
-func filterPlatforms(discoveredPlatforms []types.PatchPlatform, targetPlatforms []string) []types.PatchPlatform {
-	filtered := make([]types.PatchPlatform, 0, len(targetPlatforms))
-	discoveredByPlatform := make(map[string]types.PatchPlatform, len(discoveredPlatforms))
-	for _, discovered := range discoveredPlatforms {
-		key := platformMatchKey(discovered.OS, discovered.Architecture, discovered.Variant)
-		if _, ok := discoveredByPlatform[key]; !ok {
-			discoveredByPlatform[key] = discovered
-		}
+// canPatchPlatform reports whether a run without an explicit target may patch
+// platform. Named images also patch the amd64 microarchitecture levels, such as
+// linux/amd64/v2, that some distributions publish as separate index entries.
+func canPatchPlatform(opts *types.Options, platform *ispec.Platform) bool {
+	if isSupportedPatchPlatform(platform) {
+		return true
 	}
-
-	for _, target := range targetPlatforms {
-		// Validate platform against allowed list
-		targetPlatform, ok := validPlatformSpecs[target]
-		if !ok {
-			log.Warnf("Platform %s is not in the list of valid platforms: %v", target, validPlatforms)
-			continue
-		}
-
-		// Use exact matching instead of platforms.Match to avoid cross-architecture matching.
-		// This prevents matching amd64 with 386 even though they're both x86 family.
-		if discovered, ok := discoveredByPlatform[platformMatchKey(targetPlatform.OS, targetPlatform.Architecture, targetPlatform.Variant)]; ok {
-			filtered = append(filtered, discovered)
-		}
-	}
-
-	return filtered
+	return opts.OCISource == nil && platform.OS == LINUX && platforms.Normalize(*platform).Architecture == "amd64"
 }
 
-func platformMatchKey(os, architecture, variant string) string {
-	return os + "\x00" + architecture + "\x00" + variant
+// parseTargetPlatform parses one --platform value.
+func parseTargetPlatform(target string) (ispec.Platform, error) {
+	parsed, err := platforms.Parse(target)
+	if err != nil {
+		return ispec.Platform{}, fmt.Errorf("parse platform %q: %w", target, err)
+	}
+	parsed = platforms.Normalize(parsed)
+	if !isSupportedPatchPlatform(&parsed) {
+		return ispec.Platform{}, fmt.Errorf("unsupported platform %q; valid platforms: %s", target, strings.Join(validPlatforms, ", "))
+	}
+	return parsed, nil
+}
+
+// matchingPlatforms returns the discovered platforms that constraint selects.
+// Architectures and variants must be equal once normalized, so linux/arm is
+// linux/arm/v7 but never v6, and amd64 never selects 386. The OS version and
+// features narrow the match only when the constraint states them.
+func matchingPlatforms(discovered []types.PatchPlatform, constraint *ispec.Platform) []types.PatchPlatform {
+	want := platforms.Normalize(*constraint)
+	var matches []types.PatchPlatform
+	for _, candidate := range discovered {
+		actual := platforms.Normalize(candidate.Platform)
+		if actual.OS != want.OS || actual.Architecture != want.Architecture || actual.Variant != want.Variant {
+			continue
+		}
+		if want.OSVersion != "" && actual.OSVersion != want.OSVersion {
+			continue
+		}
+		if len(want.OSFeatures) > 0 && !slices.Equal(actual.OSFeatures, want.OSFeatures) {
+			continue
+		}
+		matches = append(matches, candidate)
+	}
+	return matches
+}
+
+// filterPlatforms returns the platforms of a named image that --platform
+// selects. A platform the image does not have is skipped with a warning.
+func filterPlatforms(discoveredPlatforms []types.PatchPlatform, targetPlatforms []string) ([]types.PatchPlatform, error) {
+	filtered := make([]types.PatchPlatform, 0, len(targetPlatforms))
+	seen := make(map[string]struct{}, len(targetPlatforms))
+	for _, target := range targetPlatforms {
+		constraint, err := parseTargetPlatform(target)
+		if err != nil {
+			return nil, err
+		}
+		matches := matchingPlatforms(discoveredPlatforms, &constraint)
+		switch len(matches) {
+		case 0:
+			log.Warnf("Platform %s is not available in the image and is not patched", target)
+			continue
+		case 1:
+		default:
+			return nil, fmt.Errorf("platform %q matches %d platforms in the image", target, len(matches))
+		}
+		key := buildkit.PlatformKey(matches[0].Platform)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		filtered = append(filtered, matches[0])
+	}
+	return filtered, nil
 }
 
 // getPlatformDescriptorFromManifest gets the descriptor for a specific platform
@@ -181,6 +223,7 @@ func getPlatformDescriptorFromManifest(
 	}
 
 	var desc *remote.Descriptor
+	fromDaemon := false
 
 	// Prefer the local image store: when the daemon exposes per-platform manifest
 	// entries (multi-platform image store), we can return the matching platform's
@@ -258,6 +301,7 @@ func getPlatformDescriptorFromManifest(
 			}
 			log.Debugf("Successfully fetched descriptor from remote registry for %s", imageRef)
 		} else {
+			fromDaemon = true
 			log.Debugf("Successfully fetched descriptor from local daemon for %s", imageRef)
 		}
 	}
@@ -280,11 +324,16 @@ func getPlatformDescriptorFromManifest(
 	} else {
 		// Captured platform sources are immutable child manifests. Their
 		// platform is in the config, not in a parent index descriptor.
-		img, err := desc.Image()
+		var img v1.Image
+		if fromDaemon {
+			img, err = buildkit.LocalDaemonImage(ctx, ref)
+		} else {
+			img, err = desc.Image()
+		}
 		if err != nil {
 			return nil, fmt.Errorf("error getting platform image: %w", err)
 		}
-		config, err := img.ConfigFile()
+		config, err := buildkit.ImageConfigFile(img)
 		if err != nil {
 			return nil, fmt.Errorf("error getting platform image config: %w", err)
 		}
@@ -305,19 +354,9 @@ func getPlatformDescriptorFromManifest(
 			continue
 		}
 
-		// Normalize the variant comparison - treat missing variant as empty string
-		manifestVariant := m.Platform.Variant
-		targetVariant := targetPlatform.Variant
-		if m.Platform.Architecture == ARM64 && manifestVariant == "v8" {
-			manifestVariant = ""
-		}
-		if targetPlatform.Architecture == ARM64 && targetVariant == "v8" {
-			targetVariant = ""
-		}
-
-		if m.Platform.OS == targetPlatform.OS &&
-			m.Platform.Architecture == targetPlatform.Architecture &&
-			manifestVariant == targetVariant &&
+		actual := platforms.Normalize(ispec.Platform{OS: m.Platform.OS, Architecture: m.Platform.Architecture, Variant: m.Platform.Variant})
+		want := platforms.Normalize(targetPlatform.Platform)
+		if actual.OS == want.OS && actual.Architecture == want.Architecture && actual.Variant == want.Variant &&
 			m.Platform.OSVersion == targetPlatform.OSVersion {
 			// Convert the descriptor to the expected format
 			ociDesc := &ispec.Descriptor{
@@ -344,27 +383,15 @@ func getPlatformDescriptorFromManifest(
 // complete identity obtained from the source. Unspecified fields never justify
 // choosing the first of multiple source identities.
 func resolveOCIPlatform(discovered []types.PatchPlatform, target *ispec.Platform) (types.PatchPlatform, error) {
-	constraint := platforms.Normalize(*target)
-	var matches []types.PatchPlatform
-	var available []string
-	for _, candidate := range discovered {
-		actual := platforms.Normalize(candidate.Platform)
-		available = append(available, buildkit.FormatPlatform(actual))
-		if actual.OS != constraint.OS || actual.Architecture != constraint.Architecture || actual.Variant != constraint.Variant {
-			continue
-		}
-		if constraint.OSVersion != "" && actual.OSVersion != constraint.OSVersion {
-			continue
-		}
-		if len(constraint.OSFeatures) > 0 && !slices.Equal(actual.OSFeatures, constraint.OSFeatures) {
-			continue
-		}
-		matches = append(matches, candidate)
-	}
+	matches := matchingPlatforms(discovered, target)
 	if len(matches) != 1 {
+		available := make([]string, 0, len(discovered))
+		for _, candidate := range discovered {
+			available = append(available, buildkit.FormatPlatform(candidate.Platform))
+		}
 		return types.PatchPlatform{}, fmt.Errorf(
 			"target platform %s matches %d platforms in the selected OCI image; available platforms: %s",
-			buildkit.FormatPlatform(constraint), len(matches), strings.Join(available, ", "),
+			buildkit.FormatPlatform(*target), len(matches), strings.Join(available, ", "),
 		)
 	}
 	return matches[0], nil
@@ -374,12 +401,9 @@ func filterOCIPlatforms(discovered []types.PatchPlatform, targets []string) ([]t
 	var selected []types.PatchPlatform
 	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
-		parsed, err := platforms.Parse(target)
+		parsed, err := parseTargetPlatform(target)
 		if err != nil {
-			return nil, fmt.Errorf("parse platform %q: %w", target, err)
-		}
-		if !isSupportedPatchPlatform(&parsed) {
-			return nil, fmt.Errorf("unsupported platform %q", target)
+			return nil, err
 		}
 		match, err := resolveOCIPlatform(discovered, &parsed)
 		if err != nil {

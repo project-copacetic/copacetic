@@ -68,7 +68,7 @@ func BenchmarkFilterPlatforms(b *testing.B) {
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		patchPlatformsSink = filterPlatforms(discovered, targets)
+		patchPlatformsSink, _ = filterPlatforms(discovered, targets)
 	}
 }
 

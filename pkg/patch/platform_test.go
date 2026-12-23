@@ -3,12 +3,15 @@ package patch
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	remotev1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	remoteTypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -189,4 +192,33 @@ func TestFilterOCIPlatformsDeduplicatesResolvedIdentity(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []types.PatchPlatform{arm, amd}, selected)
+}
+
+// The local manifest lookup has no registry behind it, so the platform of a
+// single image must come from the daemon.
+func TestGetPlatformDescriptorFromManifest_LocalSingleImage(t *testing.T) {
+	const tag = "example.invalid/app:1.0"
+	image := outcomeConfigImage(t, &remotev1.Platform{OS: "linux", Architecture: "arm64"})
+	ref, err := name.NewTag(tag)
+	require.NoError(t, err)
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.44")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/images/get"):
+			_ = tarball.Write(ref, image, w)
+		case strings.HasSuffix(r.URL.Path, "/info"):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/history"):
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			_, _ = w.Write([]byte(`{"Id":"sha256:` + strings.Repeat("a", 64) + `","RootFS":{"Type":"layers"},"Config":{}}`))
+		}
+	}))
+	defer daemon.Close()
+	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(daemon.URL, "http://"))
+	defer stubLocalPlatformDescriptor(t, func(context.Context, string, *ispec.Platform) (*ispec.Descriptor, bool, error) {
+		return nil, false, errors.New("inspection failed once")
+	})()
+	_, err = getPlatformDescriptorFromManifest(t.Context(), tag, &types.PatchPlatform{Platform: ispec.Platform{OS: "linux", Architecture: "arm64"}})
+	require.NoError(t, err)
 }
