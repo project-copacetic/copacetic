@@ -97,11 +97,10 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		if err != nil {
 			return nil, false, fmt.Errorf("report %s: %w", path, err)
 		}
-		arch := strings.TrimSpace(manifest.Metadata.Config.Arch)
-		if arch == "" {
+		key := reportPlatform(manifest)
+		if key == "" {
 			return nil, false, fmt.Errorf("report %s does not say which platform it describes", path)
 		}
-		key := platformName(&ocispec.Platform{OS: linuxOS, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
 		if other, exists := byPlatform[key]; exists {
 			return nil, false, fmt.Errorf("reports %s and %s both describe %s", other.path, path, key)
 		}
@@ -144,23 +143,40 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 	return bound, singlePlatform, nil
 }
 
+// reportPlatform returns the platform a report describes, or "" if it does not say.
+func reportPlatform(manifest *unversioned.UpdateManifest) string {
+	arch := strings.TrimSpace(manifest.Metadata.Config.Arch)
+	if arch == "" {
+		return ""
+	}
+	return platformName(&ocispec.Platform{OS: linuxOS, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
+}
+
 // checkSourceReportsCover fails if the reports of the latest patched image list a
-// fixable vulnerability that no source report lists.
+// fix that the source reports do not list for the same platform.
 func checkSourceReportsCover(sourcePaths, latestPaths []string, opts *types.Options) error {
-	type finding struct{ id, name, pkgType string }
+	type finding struct{ platform, id, name, pkgType, fix string }
+	key := func(platform string, update *unversioned.UpdatePackage) finding {
+		// The advisory's own versions do not depend on the installed version.
+		fix := update.AdvisoryFixedVersions
+		if fix == "" {
+			fix = update.FixedVersion
+		}
+		return finding{platform, update.VulnerabilityID, update.Name, update.Type, fix}
+	}
 	known := make(map[finding]struct{})
 	for _, path := range sourcePaths {
-		if err := forEachFinding(path, opts, func(update *unversioned.UpdatePackage) error {
-			known[finding{update.VulnerabilityID, update.Name, update.Type}] = struct{}{}
+		if err := forEachFinding(path, opts, func(platform string, update *unversioned.UpdatePackage) error {
+			known[key(platform, update)] = struct{}{}
 			return nil
 		}); err != nil {
 			return err
 		}
 	}
 	for _, path := range latestPaths {
-		if err := forEachFinding(path, opts, func(update *unversioned.UpdatePackage) error {
-			if _, ok := known[finding{update.VulnerabilityID, update.Name, update.Type}]; !ok && update.FixedVersion != "" {
-				return fmt.Errorf("the report of the source image is out of date: it does not list %s in %s, which %s reports; scan the source image again",
+		if err := forEachFinding(path, opts, func(platform string, update *unversioned.UpdatePackage) error {
+			if _, ok := known[key(platform, update)]; !ok && update.FixedVersion != "" {
+				return fmt.Errorf("the report of the source image is out of date: it does not list the fix for %s in %s, which %s reports; scan the source image again",
 					update.VulnerabilityID, update.Name, path)
 			}
 			return nil
@@ -171,14 +187,14 @@ func checkSourceReportsCover(sourcePaths, latestPaths []string, opts *types.Opti
 	return nil
 }
 
-func forEachFinding(path string, opts *types.Options, fn func(*unversioned.UpdatePackage) error) error {
+func forEachFinding(path string, opts *types.Options, fn func(platform string, update *unversioned.UpdatePackage) error) error {
 	manifest, err := report.TryParseScanReport(path, opts.Scanner, opts.PkgTypes, opts.LibraryPatchLevel)
 	if err != nil {
 		return fmt.Errorf("report %s: %w", path, err)
 	}
 	for _, updates := range [][]unversioned.UpdatePackage{manifest.OSUpdates, manifest.LangUpdates} {
 		for i := range updates {
-			if err := fn(&updates[i]); err != nil {
+			if err := fn(reportPlatform(manifest), &updates[i]); err != nil {
 				return err
 			}
 		}

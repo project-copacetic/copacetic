@@ -1,6 +1,7 @@
 package common
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/distribution/reference"
@@ -206,6 +207,13 @@ func TestResolvePatchedImageName(t *testing.T) {
 			suffix:      "team/app",
 			wantErr:     true,
 			errContains: "is not valid",
+		},
+		{
+			name:        "Explicit reference with a digest",
+			imageRef:    "myimage:v1.0",
+			explicitTag: "example.com/app:release@sha256:" + strings.Repeat("a", 64),
+			wantErr:     true,
+			errContains: "has a digest",
 		},
 		{
 			name:        "Explicit reference does not contain a tag",

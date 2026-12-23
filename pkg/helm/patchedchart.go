@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"gopkg.in/yaml.v3"
 )
 
 type ImageMapping struct {
@@ -227,10 +228,14 @@ func BuildPatchedChart(original *Chart, chartSpec ChartSourceSpec, mappings []Im
 	if err != nil {
 		return nil, err
 	}
+	version, err := patchedChartVersion(original, mappings, overrideValues)
+	if err != nil {
+		return nil, err
+	}
 	return &Chart{
 		Metadata: Metadata{
 			APIVersion: "v2", Name: original.Metadata.Name + "-patched",
-			Version:     patchedChartVersion(original.Metadata.Version, mappings),
+			Version:     version,
 			Description: fmt.Sprintf("Copa-patched version of %s %s", original.Metadata.Name, original.Metadata.Version),
 			Type:        "application",
 			Annotations: map[string]string{
@@ -277,10 +282,11 @@ func buildOverrideValues(subchartName string, mappings []ImageMapping, valuePath
 			if !ok {
 				remainder, ok = strings.CutPrefix(CanonicalRepository(patched.PatchedRepo), valuePath.Prefix+"/")
 			}
-			if !ok {
-				return nil, fmt.Errorf("values path %s cannot point to %q because the chart puts %q in front of it", valuePath.RepositoryPath, patched.PatchedRepo, valuePath.Prefix)
+			// Otherwise keep the full name: a chart may add the prefix only to an
+			// unqualified value. Rendering the wrapper shows whether that works.
+			if ok {
+				repository = remainder
 			}
-			repository = remainder
 		}
 		if valuePath.FullReference {
 			setNestedValue(subchartValues, valuePath.RepositoryPath, repository+":"+patched.PatchedTag)
@@ -295,14 +301,22 @@ func buildOverrideValues(subchartName string, mappings []ImageMapping, valuePath
 	return map[string]interface{}{subchartName: subchartValues}, nil
 }
 
-func patchedChartVersion(sourceVersion string, mappings []ImageMapping) string {
+// patchedChartVersion derives the version from everything that differs between
+// wrappers of one chart, so equal versions mean equal wrappers.
+func patchedChartVersion(original *Chart, mappings []ImageMapping, values map[string]interface{}) (string, error) {
 	entries := make([]string, len(mappings))
 	for i, mapping := range mappings {
 		entries[i] = strings.Join([]string{mapping.OriginalRepo, mapping.OriginalTag, mapping.PatchedRepo, mapping.PatchedTag}, "\x00")
 	}
 	sort.Strings(entries)
+	content, err := yaml.Marshal(values)
+	if err != nil {
+		return "", fmt.Errorf("marshal wrapper values: %w", err)
+	}
+	archive := sha256.Sum256(original.Archive)
+	entries = append(entries, string(content), hex.EncodeToString(archive[:]))
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
-	return sourceVersion + "-patched." + hex.EncodeToString(sum[:6])
+	return original.Metadata.Version + "-patched." + hex.EncodeToString(sum[:6]), nil
 }
 
 func sanitizeRepository(repository string) (string, error) {

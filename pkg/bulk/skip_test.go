@@ -353,7 +353,7 @@ func TestCheckReportForVulnerabilities(t *testing.T) {
 		require.NoError(t, os.WriteFile(reportPath, []byte(trivyReport), 0o600))
 
 		for level, want := range map[string]bool{"patch": false, "major": true} {
-			hasVulns, err := checkReportForVulnerabilities(reportPath, "trivy", "os,library", level)
+			hasVulns, _, err := checkReportForVulnerabilities(reportPath, "trivy", "os,library", level)
 			require.NoError(t, err)
 			assert.Equal(t, want, hasVulns, level)
 		}
@@ -370,11 +370,11 @@ func TestCheckReportForVulnerabilities(t *testing.T) {
 		}`
 		require.NoError(t, os.WriteFile(reportPath, []byte(report), 0o600))
 
-		hasVulns, err := checkReportForVulnerabilities(reportPath, "native", "os", "")
+		hasVulns, _, err := checkReportForVulnerabilities(reportPath, "native", "os", "")
 		require.NoError(t, err)
 		assert.False(t, hasVulns)
 
-		hasVulns, err = checkReportForVulnerabilities(reportPath, "native", "os,library", "")
+		hasVulns, _, err = checkReportForVulnerabilities(reportPath, "native", "os,library", "")
 		require.NoError(t, err)
 		assert.True(t, hasVulns)
 	})
@@ -699,17 +699,17 @@ func TestEvaluatePatchAction(t *testing.T) {
 			oldCheck := checkReportForVulnerabilities
 			defer func() { checkReportForVulnerabilities = oldCheck }()
 			checkCalled := false
-			checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (bool, error) {
+			checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (bool, string, error) {
 				checkCalled = true
 				if tt.reportError != nil {
-					return false, tt.reportError
+					return false, "", tt.reportError
 				}
-				return tt.reportResult, nil
+				return tt.reportResult, "linux/amd64", nil
 			}
 
 			existing, err := discoverExistingPatchTags(tt.repo, tt.baseTag, nil)
 			require.NoError(t, err)
-			result := evaluatePatchAction(tt.repo, existing, tt.scanner, tt.reports, "os", "patch")
+			result := evaluatePatchAction(tt.repo, existing, tt.scanner, tt.reports, "os", "patch", nil)
 
 			assert.Equal(t, tt.expectedSkip, result.ShouldSkip, "ShouldSkip mismatch")
 			assert.Equal(t, tt.expectedReason, result.Reason, "Reason mismatch")
@@ -724,6 +724,34 @@ func TestEvaluatePatchAction(t *testing.T) {
 				imageRef := fmt.Sprintf("%s:%s", tt.repo, latestTag)
 				assert.Equal(t, len(tt.reports.lookup(imageRef)) > 0, checkCalled, "Report check call mismatch")
 			}
+		})
+	}
+}
+
+func TestSkipNeedsAReportOfEverySelectedPlatform(t *testing.T) {
+	dir := t.TempDir()
+	clean := func(arch string) string {
+		path := filepath.Join(dir, arch+".json")
+		report := fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1-patched","Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"architecture":%q,"os":"linux"}},"Results":[]}`, arch)
+		require.NoError(t, os.WriteFile(path, []byte(report), 0o600))
+		return path
+	}
+	amd64, arm64 := clean("amd64"), clean("arm64")
+	existing := existingPatchTags{revisions: []string{"1-patched"}, next: "1-patched-1"}
+	for _, tt := range []struct {
+		name     string
+		reports  []string
+		selected []string
+		want     bool
+	}{
+		{"no selection", []string{amd64}, nil, true},
+		{"other platform", []string{amd64}, []string{"linux/arm64"}, false},
+		{"one of two", []string{amd64}, []string{"linux/amd64", "linux/arm64"}, false},
+		{"both", []string{amd64, arm64}, []string{"linux/amd64", "linux/arm64/v8"}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			index := &reportIndex{refs: map[string][]string{"r.io/app:1-patched": tt.reports}}
+			assert.Equal(t, tt.want, evaluatePatchAction("r.io/app", existing, "trivy", index, "os", "patch", tt.selected).ShouldSkip)
 		})
 	}
 }

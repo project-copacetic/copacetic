@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -552,22 +553,24 @@ func (idx *reportIndex) lookup(imageRef string) []string {
 }
 
 // checkReportForVulnerabilities parses a vulnerability report file to check for fixable vulnerabilities.
-// Returns (hasVulns, error) where:
+// Returns (hasVulns, platform, error) where:
 // - hasVulns=true means fixable vulnerabilities were found.
+// - platform is the platform the report describes, or "" if it does not say.
 // - error is set if the report couldn't be parsed.
-var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (bool, error) {
+var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (hasVulns bool, platform string, err error) {
 	// Use existing report parsing from pkg/report
 	updateManifest, err := report.TryParseScanReport(reportPath, scanner, pkgTypes, libraryPatchLevel)
 	if err != nil {
-		return false, fmt.Errorf("failed to parse report: %w", err)
+		return false, "", fmt.Errorf("failed to parse report: %w", err)
 	}
 
-	return updateManifest.HasFixes(), nil
+	return updateManifest.HasFixes(), reportPlatform(updateManifest), nil
 }
 
 // evaluatePatchAction decides from the reports of the latest existing patched
-// image whether a new patch is needed. Without a usable report it is.
-func evaluatePatchAction(repo string, existing existingPatchTags, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string) skipCheckResult {
+// image whether a new patch is needed. Without a usable report it is, also if one
+// of the platforms that the config selects has no report.
+func evaluatePatchAction(repo string, existing existingPatchTags, scanner string, reports *reportIndex, pkgTypes, libraryPatchLevel string, selected []string) skipCheckResult {
 	patchNext := skipCheckResult{ResolvedTag: existing.next}
 
 	latestTag := latestPatchTag(existing.revisions)
@@ -583,15 +586,29 @@ func evaluatePatchAction(repo string, existing existingPatchTags, scanner string
 		return patchNext
 	}
 
+	covered := make(map[string]struct{}, len(reportPaths))
 	for _, reportPath := range reportPaths {
 		log.Debugf("Checking vulnerability report '%s' for image '%s'", reportPath, imageRef)
-		hasVulns, err := checkReportForVulnerabilities(reportPath, scanner, pkgTypes, libraryPatchLevel)
+		hasVulns, platform, err := checkReportForVulnerabilities(reportPath, scanner, pkgTypes, libraryPatchLevel)
 		if err != nil {
 			log.Warnf("Failed to parse report '%s': %v. Proceeding with patch (fail-open).", reportPath, err)
 			return patchNext
 		}
 		if hasVulns {
 			log.Debugf("Fixable vulnerabilities found in report for '%s', re-patching with tag '%s'", imageRef, existing.next)
+			return patchNext
+		}
+		covered[platform] = struct{}{}
+	}
+
+	for _, target := range selected {
+		platform, err := platforms.Parse(target)
+		if err != nil {
+			// Patching reports the invalid platform.
+			return patchNext
+		}
+		if _, ok := covered[platformName(&platform)]; !ok {
+			log.Infof("No report of '%s' covers platform %s, so it is patched again", imageRef, target)
 			return patchNext
 		}
 	}

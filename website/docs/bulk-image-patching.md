@@ -41,8 +41,8 @@ The wrapper embeds the original chart as a dependency, so consumers can install 
 
 Both chart modes behave the same way:
 
-- Existing patched tags are never overwritten. A new patch gets the next [version](#tag-versioning), and the wrapper gets a new version with it.
-- An image without available updates keeps its original tag, even if an older patched tag exists. If this is true for every image, there is no wrapper to publish and the run succeeds.
+- A new patch gets the next [version](#tag-versioning) instead of overwriting an existing patched tag, and the wrapper gets a new version with it. Copa picks the version from the tags that exist when it starts, so do not run it twice at the same time for the same target repository, or make tags immutable in the registry.
+- An image without available updates keeps its original tag, even if an older patched tag exists. If an `overrides` entry selects another tag, the chart uses that tag. If this is true for every image, there is no wrapper to publish and the run succeeds.
 - If any image of a chart fails, its wrapper is not published. With `--ignore-errors` the other images are still patched, but a wrapper that was not published is still an error.
 - Before publishing, Copa renders the wrapper and checks that it deploys exactly the expected images.
 - `--report` works as in bulk mode: a single report file applies only to the image it names in `ArtifactName`.
@@ -326,8 +326,10 @@ If Copa cannot determine whether to skip (e.g., report not found, parse errors),
 
 **Fail-open scenarios:**
 - `-r` not provided → always patches
-- Report file not found → proceeds with patching
+- No report names the patched image, or none covers one of the image's configured `platforms` → proceeds with patching
 - Report parsing fails → proceeds with patching, logs warning
+
+A `-r` path that does not exist is an error.
 
 With `--push`, an image fails if the tags of its target repository cannot be listed, because the push could overwrite an existing patched tag. A target repository that does not exist yet is fine. Without `--push`, Copa warns and uses the unversioned tag.
 

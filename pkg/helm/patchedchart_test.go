@@ -325,10 +325,18 @@ func TestBuildPatchedChart_SanitizesSourceRepository(t *testing.T) {
 }
 
 func TestPatchedChartVersionChangesWithMappings(t *testing.T) {
-	first := patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "1-patched"}})
-	second := patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "2-patched"}})
-	assert.Equal(t, first, patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "1-patched"}}))
-	assert.NotEqual(t, first, second)
+	original := &Chart{Metadata: Metadata{Version: "1.0.0"}, Archive: []byte("chart")}
+	version := func(original *Chart, patchedTag, valuesKey string) string {
+		result, err := patchedChartVersion(original, []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: patchedTag}},
+			map[string]interface{}{valuesKey: patchedTag})
+		require.NoError(t, err)
+		return result
+	}
+	first := version(original, "1-patched", "image")
+	assert.Equal(t, first, version(original, "1-patched", "image"))
+	assert.NotEqual(t, first, version(original, "2-patched", "image"))
+	assert.NotEqual(t, first, version(original, "1-patched", "other"))
+	assert.NotEqual(t, first, version(&Chart{Metadata: original.Metadata, Archive: []byte("rebuilt chart")}, "1-patched", "image"))
 }
 
 // --- Helper function tests ---
@@ -538,7 +546,6 @@ func TestBuildPatchedChart_ValueShapes(t *testing.T) {
 		rendered string
 		patched  string
 		want     values
-		wantErr  string
 	}{
 		{
 			name:   "image with separate tag",
@@ -563,10 +570,10 @@ func TestBuildPatchedChart_ValueShapes(t *testing.T) {
 			want: values{"image": values{"repository": "acme/app", "tag": "1.0-patched"}},
 		},
 		{
-			name:     "registry set elsewhere cannot change",
+			name:     "registry set elsewhere is replaced by a full name",
 			values:   values{"image": values{"repository": "acme/app", "tag": "1.0"}},
 			rendered: "quay.io/acme/app", patched: "ghcr.io/me/app",
-			wantErr: "cannot point to",
+			want: values{"image": values{"repository": "ghcr.io/me/app", "tag": "1.0-patched"}},
 		},
 	}
 	for _, tt := range tests {
@@ -575,10 +582,6 @@ func TestBuildPatchedChart_ValueShapes(t *testing.T) {
 			require.NoError(t, err)
 			chart, err := BuildPatchedChart(&Chart{Metadata: Metadata{Name: "app", Version: "1"}}, ChartSourceSpec{Repository: "oci://example.com/charts"},
 				[]ImageMapping{{OriginalRepo: tt.rendered, OriginalTag: "1.0", PatchedRepo: tt.patched, PatchedTag: "1.0-patched"}}, paths)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				return
-			}
 			require.NoError(t, err)
 			assert.Equal(t, values{"app": tt.want}, chart.Values)
 		})

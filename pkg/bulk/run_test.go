@@ -174,6 +174,27 @@ func TestBulkOutcomes(t *testing.T) {
 	}
 }
 
+func TestBulkTargetTagMustBeATag(t *testing.T) {
+	run := &fakeRun{}
+	run.install(t)
+	err := runBulk(t, fmt.Sprintf(`images: [{name: app, image: r.io/app, target: {tag: "release@sha256:%s"}, tags: {strategy: list, list: ["1.0"]}}]`, strings.Repeat("a", 64)), &types.Options{Push: true})
+	require.ErrorContains(t, err, "not a valid tag")
+	assert.Empty(t, run.jobs)
+}
+
+func TestChartWithTwoSpellingsOfOneImage(t *testing.T) {
+	run := &fakeRun{
+		images: []string{"nginx:1.0", "docker.io/library/nginx:1.0"},
+		values: values{"a": component("nginx", "1.0"), "b": component("docker.io/library/nginx", "1.0")},
+	}
+	run.install(t)
+	require.NoError(t, runChart(&types.Options{}))
+	require.Len(t, run.jobs, 1)
+	require.Len(t, run.pushed, 1)
+	patched := component("nginx", "1.0-patched")
+	assert.Equal(t, values{"app": values{"a": patched, "b": patched}}, run.pushed[0].Values)
+}
+
 func TestBulkTagDiscoveryFailure(t *testing.T) {
 	run := &fakeRun{tags: map[string][]string{"index.docker.io/library/nginx": nil}}
 	run.install(t)
@@ -419,7 +440,10 @@ func TestSourceReportOlderThanPatchedImageReport(t *testing.T) {
 	require.NoError(t, os.WriteFile(newer, []byte(strings.Replace(content, "CVE-1", "CVE-2", 1)), 0o600))
 	opts := &types.Options{Scanner: "trivy", PkgTypes: "os"}
 	require.NoError(t, checkSourceReportsCover([]string{source}, []string{same}, opts))
-	require.ErrorContains(t, checkSourceReportsCover([]string{source}, []string{same, newer}, opts), "does not list CVE-2 in openssl")
+	otherFix := filepath.Join(dir, "other-fix.json")
+	require.NoError(t, os.WriteFile(otherFix, []byte(strings.Replace(content, `"FixedVersion":"2"`, `"FixedVersion":"3"`, 1)), 0o600))
+	require.ErrorContains(t, checkSourceReportsCover([]string{source}, []string{otherFix}, opts), "does not list the fix for CVE-1 in openssl")
+	require.ErrorContains(t, checkSourceReportsCover([]string{source}, []string{same, newer}, opts), "does not list the fix for CVE-2 in openssl")
 }
 
 func TestChartReportFileAppliesToItsImageOnly(t *testing.T) {

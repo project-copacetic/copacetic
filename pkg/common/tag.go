@@ -68,6 +68,10 @@ func ResolvePatchedImageName(imageRef reference.Named, explicitTag, suffix strin
 		return "", "", fmt.Errorf("failed to parse explicit reference %s: %w", explicitTag, err)
 	}
 
+	if _, pinned := explicitRef.(reference.Digested); pinned {
+		return "", "", fmt.Errorf("explicit reference %s has a digest, which is only known after patching", explicitTag)
+	}
+
 	// Extract tag from the full reference
 	if taggedRef, ok := explicitRef.(reference.NamedTagged); ok {
 		return explicitRef.Name(), taggedRef.Tag(), nil

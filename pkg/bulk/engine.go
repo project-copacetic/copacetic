@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"text/template"
 
+	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
 	"github.com/project-copacetic/copacetic/pkg/helm"
@@ -274,6 +275,7 @@ func generateAndPushPatchedCharts(ctx context.Context, resolutions []chartResolu
 func generateAndPushPatchedChart(ctx context.Context, res *chartResolution, registry string, explicitPaths map[string]string) error {
 	var changed, expected []helm.ChartImage
 	var mappings []helm.ImageMapping
+	seen := make(map[string]struct{}, len(res.Images))
 	for _, image := range res.Images {
 		if image.job.status == statusFailed {
 			return fmt.Errorf("not publishing wrapper because one or more image patch jobs failed (%s)", image.source)
@@ -284,6 +286,12 @@ func generateAndPushPatchedChart(ctx context.Context, res *chartResolution, regi
 			log.Infof("Chart '%s' keeps %s, which has no updates", res.Spec.Name, deployed)
 			continue
 		}
+		// A chart can spell one image in several ways.
+		rendered := imageRef{repo: image.rendered.Repository, tag: image.rendered.Tag}.key()
+		if _, duplicate := seen[rendered]; duplicate {
+			continue
+		}
+		seen[rendered] = struct{}{}
 		changed = append(changed, image.rendered)
 		mappings = append(mappings, helm.ImageMapping{
 			OriginalRepo: image.rendered.Repository,
@@ -500,8 +508,21 @@ func newJob(config *PatchConfig, spec *ImageSpec, source imageRef) *patchJob {
 		j.fail(fmt.Errorf("error resolving target tag: %w", err))
 		return j
 	}
+	if err := validateTag(targetRepo, targetTag); err != nil {
+		j.fail(fmt.Errorf("target.tag gives %q, which is not a valid tag: %w", targetTag, err))
+		return j
+	}
 	j.base = imageRef{repo: targetRepo, tag: targetTag}
 	return j
+}
+
+func validateTag(repo, tag string) error {
+	named, err := reference.ParseNormalizedNamed(repo)
+	if err != nil {
+		return err
+	}
+	_, err = reference.WithTag(reference.TrimNamed(named), tag)
+	return err
 }
 
 // sameWork reports whether two jobs for the same source image also have the
@@ -568,7 +589,7 @@ func evaluateJob(ctx context.Context, j *patchJob, reports *reportIndex, opts *t
 		j.output = j.base
 		return
 	}
-	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel)
+	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, j.platforms)
 	if latest := latestPatchTag(existing.revisions); latest != "" {
 		j.latest = imageRef{repo: j.base.repo, tag: latest}
 	}
