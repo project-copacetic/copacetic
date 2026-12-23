@@ -1725,8 +1725,12 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		const updatesAvailableMarker = "/updates.txt"
 		// apt-get update succeeds when a repository is unreachable, so finding
 		// no upgrades only counts if a strict update succeeds too.
-		checkUpgradable := fmt.Sprintf(`if apt-get -s upgrade 2>/dev/null | grep -q "^Inst"; then touch %s; `+
-			`else apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update; fi`, updatesAvailableMarker)
+		checkUpgradable := fmt.Sprintf(`plan=$(apt-get -s upgrade) || exit $?
+if ! echo "$plan" | grep -q "^Inst"; then
+  apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update || exit $?
+  plan=$(apt-get -s upgrade) || exit $?
+fi
+if echo "$plan" | grep -q "^Inst"; then touch %s; fi`, updatesAvailableMarker)
 		aptGetUpdated = aptGetUpdated.Run(
 			buildkit.Sh(checkUpgradable),
 			llb.WithProxy(utils.GetProxy()),

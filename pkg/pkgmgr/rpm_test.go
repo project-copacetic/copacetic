@@ -680,6 +680,17 @@ func TestParseManifestFile(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "Several architectures",
+			input:    "glibc\t2.38-1\t1\t1\tv\t(none)\t1\tx86_64\nglibc\t2.38-1\t1\t1\tv\t(none)\t1\ti686\n",
+			expected: nil,
+			wantErr:  true,
+		},
+		{
+			name:     "Several instances of one architecture",
+			input:    "gpg-pubkey\t1-1\t1\t1\tv\t(none)\t0\t(none)\ngpg-pubkey\t2-1\t1\t1\tv\t(none)\t0\t(none)\n",
+			expected: map[string]string{"gpg-pubkey": "2-1"},
+		},
+		{
 			name:  "Input with extra tabs",
 			input: "package1\t1.0.0.cm2\textra\npackage2\t2.3.4.cm2\n",
 			expected: map[string]string{

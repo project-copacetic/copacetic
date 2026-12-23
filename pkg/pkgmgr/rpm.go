@@ -26,18 +26,21 @@ import (
 )
 
 const (
-	rpmToolsFile        = "rpmTools"
-	rpmDBFile           = "rpmDB"
-	rpmLibPath          = "/var/lib/rpm"
-	rpmSQLLiteDB        = "rpmdb.sqlite"
-	rpmNDB              = "Packages.db"
-	rpmBDB              = "Packages"
-	rpmManifestPath     = "/var/lib/rpmmanifest"
-	rpmManifest1        = "container-manifest-1"
-	rpmManifest2        = "container-manifest-2"
-	rpmManifestWildcard = "container-manifest-*"
-	falseConst          = "false"
-	trueConst           = "true"
+	rpmToolsFile    = "rpmTools"
+	rpmDBFile       = "rpmDB"
+	rpmLibPath      = "/var/lib/rpm"
+	rpmSQLLiteDB    = "rpmdb.sqlite"
+	rpmNDB          = "Packages.db"
+	rpmBDB          = "Packages"
+	rpmManifestPath = "/var/lib/rpmmanifest"
+	rpmManifest1    = "container-manifest-1"
+	rpmManifest2    = "container-manifest-2"
+	// rpmManifestArchColumn is the position of the architecture in container-manifest-2:
+	// name, version-release, install time, build time, vendor, epoch, size, architecture.
+	rpmManifestArchColumn = 7
+	rpmManifestWildcard   = "container-manifest-*"
+	falseConst            = "false"
+	trueConst             = "true"
 
 	resultQueryFormat = "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 )
@@ -531,9 +534,13 @@ func (rm *rpmManager) generateToolInstallCmd(ctx context.Context, toolsListed *l
 	return installCmd, nil
 }
 
+// parseManifestFile returns the version of each package in an rpm manifest. It
+// fails if a package is installed for several architectures, because the
+// result could only describe one of them.
 func parseManifestFile(file string) (map[string]string, error) {
 	file = strings.TrimSuffix(file, "\n")
 	resultMap := make(map[string]string, strings.Count(file, "\n")+1)
+	archs := make(map[string]string, len(resultMap))
 
 	for {
 		line, rest, ok := strings.Cut(file, "\n")
@@ -543,6 +550,13 @@ func parseManifestFile(file string) (map[string]string, error) {
 		}
 		if versionEnd := strings.IndexByte(version, '\t'); versionEnd >= 0 {
 			version = version[:versionEnd]
+		}
+		if columns := strings.Split(line, "\t"); len(columns) > rpmManifestArchColumn {
+			arch := columns[rpmManifestArchColumn]
+			if other, seen := archs[name]; seen && other != arch {
+				return nil, fmt.Errorf("package %s is installed for %s and %s, which is not supported for images without RPM tools", name, other, arch)
+			}
+			archs[name] = arch
 		}
 		resultMap[name] = version
 		if !ok {
@@ -725,6 +739,8 @@ func (rm *rpmManager) checkForUpgrades(ctx context.Context, checkCmd string) (ll
 	stateWithCheck := imageStateCurrent.Run(
 		buildkit.Sh(checkCmd),
 		llb.WithProxy(utils.GetProxy()),
+		// A cached check would miss updates published since.
+		llb.IgnoreCache,
 		llb.WithCustomName("Checking for available updates")).Root()
 
 	if err := requireUpdatesMarker(ctx, rm.config.Client, &stateWithCheck, rpmUpdatesMarker); err != nil {
@@ -777,6 +793,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	if updates == nil {
 		busyboxCopied = busyboxCopied.Run(
 			llb.AddEnv("PACKAGES_PRESENT", string(jsonPackageData)),
+			llb.IgnoreCache,
 			llb.Args([]string{
 				bashName, `-c`, `
                                 json_str=$PACKAGES_PRESENT
@@ -975,6 +992,16 @@ const chrootUpdateResultScript = `
                     echo "updates_applied" > "${COPA_UPDATES_MARKER}"
                 fi`
 
+// runUpdate runs an update on tooling. BuildKit must not reuse an earlier update of
+// all packages, which would miss updates published since. An update for a report
+// is checked against the versions that the report needs.
+func runUpdate(tooling *llb.State, updates unversioned.UpdatePackages, opts ...llb.RunOption) llb.ExecState {
+	if updates == nil {
+		opts = append(opts, llb.IgnoreCache)
+	}
+	return tooling.Run(opts...)
+}
+
 func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates unversioned.UpdatePackages, toolImage string, platform *ocispecs.Platform, ignoreErrors bool) (*llb.State, []byte, error) { //nolint:lll
 	if updates != nil {
 		if err := ValidateOSPackageNames(updates); err != nil {
@@ -1035,7 +1062,7 @@ func (rm *rpmManager) zypperChrootInstallUpdates(ctx context.Context, updates un
 	`
 	zypperCmd = fmt.Sprintf(zypperCmd, pkgs, pkgs)
 
-	run := toolingBase.Run(
+	run := runUpdate(&toolingBase, updates,
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_RPM_DB_DIR", chrootDir+rpmLibPath),
 		llb.AddEnv("COPA_MANIFEST_FILE", rpmResultManifestPath),
@@ -1190,7 +1217,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		}
 	}
 
-	run := toolingBase.Run(
+	run := runUpdate(&toolingBase, updates,
 		llb.AddEnv("COPA_CHROOT_DIR", chrootDir),
 		llb.AddEnv("COPA_REPOS_DIR", reposDir),
 		llb.AddEnv("COPA_RELEASE_VER", releaseVer),
