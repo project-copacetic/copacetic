@@ -1185,7 +1185,7 @@ func sortedKeys(m map[string]string) []string {
 // listCommand returns the command prefix that lists packages with the settings that
 // decide which files the build compiles. constructBuildCommandParts validates them.
 func listCommand(buildInfo *BuildInfo, goBin string) string {
-	parts := append(buildEnvironment(buildInfo), goBin, "list", "-e", "-find", "-mod=mod")
+	parts := append(buildEnvironment(buildInfo), goBin, "list", "-e", "-find")
 	for _, flag := range buildInfo.BuildFlags {
 		if strings.HasPrefix(flag, "-tags=") {
 			parts = append(parts, flag)

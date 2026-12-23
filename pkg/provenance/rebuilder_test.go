@@ -1111,16 +1111,18 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 		tags         string
 		level        string // GOAMD64
 		want         string
+		workspace    bool
 	}{
-		{"root and command", "app", []string{".", "cmd/worker"}, "", "", "", ""},
-		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "", "cmd/worker"},
-		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", "", ""},
-		{"only one program", "app", []string{"tools/server"}, "", "", "", "tools/server"},
-		{"none", "app", nil, "", "", "", ""},
-		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "", "tools/server"},
-		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", "", ""},
-		{"behind the binary's amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v3", "tools/server"},
-		{"behind another amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v1", ""},
+		{"root and command", "app", []string{".", "cmd/worker"}, "", "", "", "", false},
+		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "", "cmd/worker", false},
+		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", "", "", false},
+		{"only one program", "app", []string{"tools/server"}, "", "", "", "tools/server", false},
+		{"none", "app", nil, "", "", "", "", false},
+		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "", "tools/server", false},
+		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", "", "", false},
+		{"behind the binary's amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v3", "tools/server", false},
+		{"behind another amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v1", "", false},
+		{"in a workspace", "app", []string{"tools/server"}, "", "", "", "tools/server", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1131,6 +1133,9 @@ func TestDiscoverUnknownMainPackage(t *testing.T) {
 			header := ""
 			if tt.constraint != "" {
 				header = "//go:build " + tt.constraint + "\n\n"
+			}
+			if tt.workspace {
+				require.NoError(t, os.WriteFile(filepath.Join(source, "go.work"), []byte("go 1.21\n\nuse .\n"), 0o600))
 			}
 			for _, main := range tt.mains {
 				require.NoError(t, os.MkdirAll(filepath.Join(source, main), 0o755))
