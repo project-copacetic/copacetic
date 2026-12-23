@@ -737,9 +737,13 @@ func TestEvaluatePatchAction(t *testing.T) {
 
 func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 	dir := t.TempDir()
-	report := func(name, metadata string) string {
+	report := func(name, metadata string, scannedOS ...string) string {
+		results := `{"Class":"os-pkgs","Type":"debian"}`
+		if len(scannedOS) > 0 {
+			results = scannedOS[0]
+		}
 		path := filepath.Join(dir, name+".json")
-		require.NoError(t, os.WriteFile(path, []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1-patched","Metadata":{`+metadata+`},"Results":[]}`), 0o600))
+		require.NoError(t, os.WriteFile(path, []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1-patched","Metadata":{`+metadata+`},"Results":[`+results+`]}`), 0o600))
 		return path
 	}
 	const debian = `"OS":{"Family":"debian","Name":"12"},`
@@ -747,6 +751,9 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 	arm64 := report("arm64", debian+`"ImageConfig":{"architecture":"arm64","os":"linux"}`)
 	windows := report("windows", `"ImageConfig":{"architecture":"amd64","os":"windows"}`)
 	noOS := report("no-os", `"ImageConfig":{"architecture":"amd64","os":"linux"}`)
+	windowsNoArch := report("windows-no-arch", `"ImageConfig":{"os":"windows"}`)
+	windowsFamily := report("windows-family", `"OS":{"Family":"windows","Name":"10"}`)
+	librariesOnly := report("libraries-only", debian+`"ImageConfig":{"architecture":"amd64","os":"linux"}`, `{"Class":"lang-pkgs","Type":"gobinary","Target":"app"}`)
 	noPlatform := report("no-platform", `"OS":{"Family":"debian","Name":"12"}`)
 
 	platform := func(os, arch string) types.PatchPlatform {
@@ -775,6 +782,10 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 		{name: "preserved platforms need no report", image: append([]types.PatchPlatform{platform("windows", "amd64"), platform("linux", "mips64le")}, one...), reports: []string{amd64}, want: true},
 		{name: "amd64 level", image: append([]types.PatchPlatform{{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64", Variant: "v2"}}}, one...), reports: []string{amd64}},
 		{name: "Windows report", image: two, reports: []string{windows}, selected: []string{"linux/amd64"}, pkgTypes: "library"},
+		{name: "Windows report without an architecture", image: one, reports: []string{windowsNoArch}, pkgTypes: "library"},
+		{name: "Windows as the distribution", image: one, reports: []string{windowsFamily}, pkgTypes: "library"},
+		{name: "OS packages not scanned", image: one, reports: []string{librariesOnly}},
+		{name: "OS packages not scanned but not patched either", image: one, reports: []string{librariesOnly}, pkgTypes: "library", want: true},
 		{name: "no OS packages examined", image: one, reports: []string{noOS}},
 		{name: "language-only image", image: one, reports: []string{noOS}, pkgTypes: "os,library", want: true},
 		{name: "unknown platforms", reports: []string{amd64}},

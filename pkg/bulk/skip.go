@@ -567,6 +567,9 @@ var checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryP
 	if strings.TrimSpace(updateManifest.Metadata.OS.Type) == "" && !strings.Contains(pkgTypes, utils.PkgTypeLibrary) {
 		return false, "", fmt.Errorf("the report has no OS information, so it says nothing about OS packages")
 	}
+	if updateManifest.OSNotExamined {
+		return false, "", fmt.Errorf("the report has no result for OS packages, so they were not scanned")
+	}
 
 	return updateManifest.HasFixes(), reportPlatform(updateManifest), nil
 }

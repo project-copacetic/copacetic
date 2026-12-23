@@ -31,6 +31,8 @@ images:
 		wantErr   string
 	}{
 		{name: "same tag", platforms: []string{"amd64", "arm64"}, other: "7.0-amd64", wantErr: collides + "amd64"},
+		{name: "x86_64", platforms: []string{"x86_64", "aarch64"}, other: "7.0-x86_64", wantErr: collides + "x86_64"},
+		{name: "aarch64", platforms: []string{"x86_64", "aarch64"}, other: "7.0-aarch64", wantErr: collides + "aarch64"},
 		{name: "single platform", platforms: []string{"amd64"}, other: "7.0-amd64", patched: 2},
 		{name: "other architecture", platforms: []string{"amd64", "arm64"}, other: "7.0-s390x", patched: 2},
 		{name: "architecture not selected", platforms: []string{"amd64", "arm64"}, selected: "linux/arm64", other: "7.0-amd64", patched: 2},
@@ -55,7 +57,7 @@ images:
 func TestPlatformTagKeepsSkippedImage(t *testing.T) {
 	report := filepath.Join(t.TempDir(), "report.json")
 	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"ghcr.io/me/redis:7.0-amd64","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
-		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[]}`), 0o600))
+		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
 	run := &fakeRun{
 		platforms: map[string][]string{"team-a/redis:7.0": {"amd64", "arm64"}},
 		tags:      map[string][]string{"ghcr.io/me/redis": {"7.0-amd64"}},
@@ -67,16 +69,34 @@ images:
   - {name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}
   - {name: b, image: team-b/redis, tags: {strategy: list, list: ["7.0-amd64"]}}
 `, &types.Options{Push: true, Report: report, Scanner: "trivy", PkgTypes: "os"})
-	require.ErrorContains(t, err, "which is the patched image of team-b/redis:7.0-amd64")
+	require.ErrorContains(t, err, "which is a patched image of team-b/redis:7.0-amd64")
+	assert.Empty(t, run.jobs)
+
+	// The same holds if that image is due for another patch, which gets a new tag.
+	run = &fakeRun{platforms: run.platforms, tags: run.tags}
+	run.install(t)
+	err = runBulk(t, `
+target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}"}
+images:
+  - {name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}
+  - {name: b, image: team-b/redis, tags: {strategy: list, list: ["7.0-amd64"]}}
+`, &types.Options{Push: true})
+	require.ErrorContains(t, err, "written to ghcr.io/me/redis:7.0-amd64")
 	assert.Empty(t, run.jobs)
 }
 
 func TestOutputNamesFitTheFileSystem(t *testing.T) {
 	repository := "registry.example.com/" + strings.Repeat("long/", 36) + "app"
+	dir := t.TempDir()
+	for _, output := range []string{"vex.json", strings.Repeat("x", 218) + ".json"} {
+		t.Run(output[:3], func(t *testing.T) { testOutputNames(t, repository, dir, output) })
+	}
+}
+
+func testOutputNames(t *testing.T, repository, dir, output string) {
 	run := &fakeRun{}
 	run.install(t)
-	dir := t.TempDir()
-	opts := &types.Options{OCIDir: filepath.Join(dir, "out"), Output: filepath.Join(dir, "vex.json")}
+	opts := &types.Options{OCIDir: filepath.Join(dir, "out"), Output: filepath.Join(dir, output)}
 	tag := strings.Repeat("v", 90)
 	require.NoError(t, runBulk(t, fmt.Sprintf(`images: [{name: app, image: %s, tags: {strategy: list, list: ["%s1", "%s2"]}}]`, repository, tag, tag), opts))
 	require.Len(t, run.jobs, 2)

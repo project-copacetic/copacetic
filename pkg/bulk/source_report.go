@@ -164,14 +164,13 @@ func findPatchTargets(ctx context.Context, image string, selected []string) (pat
 // reportPlatform returns the platform a report describes, or "" if it does not say.
 func reportPlatform(manifest *unversioned.UpdateManifest) string {
 	arch := strings.TrimSpace(manifest.Metadata.Config.Arch)
+	if os := manifest.ForeignOS(); os != "" {
+		return os + "/" + arch // Never a platform to patch, also without an architecture.
+	}
 	if arch == "" {
 		return ""
 	}
-	os := manifest.ForeignOS()
-	if os == "" {
-		os = linuxOS
-	}
-	return platformName(&ocispec.Platform{OS: os, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
+	return platformName(&ocispec.Platform{OS: linuxOS, Architecture: arch, Variant: strings.TrimSpace(manifest.Metadata.Config.Variant)})
 }
 
 // checkSourceReportsCover fails if the reports of the latest patched image list a

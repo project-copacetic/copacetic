@@ -17,10 +17,10 @@ import (
 	"text/tabwriter"
 	"text/template"
 
+	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/go-multierror"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -71,6 +71,8 @@ type patchJob struct {
 	base, output imageRef
 	// latest is the newest existing patched image, or empty if there is none.
 	latest imageRef
+	// existing are the tags of all existing patched images in base's repository.
+	existing []string
 
 	status  jobStatus
 	err     error
@@ -564,10 +566,13 @@ func failCollisions(jobs []*patchJob, destination func(*patchJob) imageRef) {
 
 // failPlatformTagCollisions fails pending jobs that write each other's images
 // through the tags of single platforms: patching a multi-platform image as "7.0"
-// also writes "7.0-amd64" and so on. A pending job must not replace the existing
-// image of a skipped job either.
+// also writes "7.0-amd64" and so on. A pending job must not replace the images that
+// another job made in earlier runs either.
 func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
-	type collision struct{ multi, other *patchJob }
+	type collision struct {
+		multi, other *patchJob
+		written      imageRef
+	}
 	var collisions []collision
 	for _, multi := range jobs {
 		if multi.done() {
@@ -576,35 +581,41 @@ func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
 		repo := helm.CanonicalRepository(multi.output.repo)
 		var targets *patchTargets
 		for _, other := range jobs {
-			written := other.output
-			if other.done() {
-				written = other.latest
+			if other == multi || helm.CanonicalRepository(other.base.repo) != repo {
+				continue
 			}
-			if other == multi || other.status == statusFailed || helm.CanonicalRepository(written.repo) != repo || !mayBePlatformTag(written.tag, multi.output.tag) {
+			tags := other.existing
+			if !other.done() {
+				tags = append(slices.Clone(tags), other.output.tag)
+			}
+			tags = slices.DeleteFunc(slices.Clone(tags), func(tag string) bool { return !mayBePlatformTag(tag, multi.output.tag) })
+			if len(tags) == 0 {
 				continue
 			}
 			// Only now does it matter whether the image has several platforms.
 			if targets == nil {
 				found, err := findPatchTargets(ctx, multi.source.String(), multi.platforms)
 				if err != nil {
-					multi.fail(fmt.Errorf("cannot tell whether %s would be replaced by an image for one platform of %s: %w", written, multi.source, err))
+					multi.fail(fmt.Errorf("cannot tell whether %s:%s would be replaced by an image for one platform of %s: %w",
+						multi.output.repo, tags[0], multi.source, err))
 					break
 				}
 				targets = &found
 			}
-			writes := func(platform ocispec.Platform) bool { return patch.ArchTag(multi.output.tag, &platform) == written.tag }
-			if !targets.single && slices.ContainsFunc(targets.platforms, writes) {
-				collisions = append(collisions, collision{multi, other})
+			if targets.single {
+				break
+			}
+			for i := range targets.platforms {
+				if tag := patch.ArchTag(multi.output.tag, &targets.platforms[i]); slices.Contains(tags, tag) {
+					collisions = append(collisions, collision{multi, other, imageRef{repo: multi.output.repo, tag: tag}})
+					break
+				}
 			}
 		}
 	}
 	for _, c := range collisions {
-		written := c.other.output
-		if c.other.done() && c.other.status != statusFailed {
-			written = c.other.latest
-		}
-		err := fmt.Errorf("%s has several platforms, and the image for one of them would be written to %s, which is the patched image of %s; give each its own target.registry or target.tag",
-			c.multi.source, written, c.other.source)
+		err := fmt.Errorf("%s has several platforms, and the image for one of them would be written to %s, which is a patched image of %s; give each its own target.registry or target.tag",
+			c.multi.source, c.written, c.other.source)
 		c.multi.fail(err)
 		if !c.other.done() {
 			c.other.fail(err)
@@ -613,9 +624,14 @@ func failPlatformTagCollisions(ctx context.Context, jobs []*patchJob) {
 }
 
 // mayBePlatformTag reports whether tag can name one platform of an image patched as
-// base. It includes the amd64 levels, such as "<base>-amd64-v2".
+// base. Such a tag has the platform as the image spells it, such as x86_64.
 func mayBePlatformTag(tag, base string) bool {
-	return isArchSpecificTag(tag, base) || strings.HasPrefix(tag, base+"-amd64-")
+	suffix, ok := strings.CutPrefix(tag, base+"-")
+	if !ok {
+		return false
+	}
+	platform, err := platforms.Parse(linuxOS + "/" + strings.Replace(suffix, "-", "/", 1))
+	return err == nil && patch.PatchesPlatform(&platform)
 }
 
 // forEachPendingJob runs fn for every job that has no outcome yet.
@@ -650,6 +666,7 @@ func evaluateJob(ctx context.Context, j *patchJob, reports *reportIndex, opts *t
 		j.output = j.base
 		return
 	}
+	j.existing = existing.revisions
 	action := evaluatePatchAction(j.base.repo, existing, opts.Scanner, reports, opts.PkgTypes, opts.LibraryPatchLevel, func() (patchTargets, error) {
 		return findPatchTargets(ctx, j.source.String(), j.platforms)
 	})
@@ -702,8 +719,8 @@ type jobOutputs struct {
 }
 
 const (
-	// maxOutputNameLength keeps a name below the 255 bytes that file systems allow,
-	// with room for what is added to it.
+	maxFileNameLength = 255 // of common file systems
+	// maxOutputNameLength leaves room for what is added to a name.
 	maxOutputNameLength = 220
 	minOutputNameLength = 40
 )
@@ -745,7 +762,11 @@ func (o *jobOutputs) paths(j *patchJob) (ociDir, vex string) {
 	}
 	if o.vex != "" {
 		extension := filepath.Ext(o.vex)
-		vex = strings.TrimSuffix(o.vex, extension) + "-" + name + extension
+		stem := strings.TrimSuffix(filepath.Base(o.vex), extension)
+		if room := maxFileNameLength - len(name) - len(extension) - 1; len(stem) > room {
+			stem = stem[:max(room, 0)]
+		}
+		vex = filepath.Join(filepath.Dir(o.vex), stem+"-"+name+extension)
 	}
 	return ociDir, vex
 }

@@ -329,7 +329,7 @@ If Copa cannot determine whether to skip (e.g., report not found, parse errors),
 **Fail-open scenarios:**
 - `-r` not provided → always patches
 - No report names the patched image, or none covers one of the platforms to patch → proceeds with patching. These are the configured `platforms`, or else every platform of the image that Copa can patch
-- A report says nothing about the selected package types, for example because it has no OS information and only OS packages are patched → proceeds with patching
+- A report says nothing about the selected package types, for example because Trivy scanned only libraries (`--pkg-types library`) and OS packages are patched → proceeds with patching
 - Report parsing fails → proceeds with patching, logs warning
 
 A `-r` path that does not exist is an error.
