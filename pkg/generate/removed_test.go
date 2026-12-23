@@ -144,6 +144,9 @@ func TestPatchLayerDockerfile(t *testing.T) {
 	dockerfile, err = layer.dockerfile("example.com/app:1")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(dockerfile, "FROM --platform=linux/arm64 "+removeToolImage+" AS copa-rm\nFROM --platform=linux/arm64 example.com/app:1\n"), dockerfile)
+	dockerfile, err = layer.dockerfile(removeToolStage)
+	require.NoError(t, err)
+	assert.Contains(t, dockerfile, "\nFROM --platform=linux/arm64 copa-rm:latest\n", "the image must not be taken for the stage")
 	layer.platform.Architecture = "amd64"
 
 	// Nothing removed leaves the Dockerfile without a RUN.

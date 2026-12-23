@@ -206,6 +206,9 @@ func (l *patchLayer) dockerfile(image string) (string, error) {
 	platform := platforms.Format(l.platform)
 	var toolStage string
 	if l.remove.image != "" && beforeCopy+afterCopy != "" {
+		if image == removeToolStage {
+			image += ":latest" // A name without a tag would mean the stage.
+		}
 		toolStage = fmt.Sprintf("FROM --platform=%s %s AS %s\n", platform, l.remove.image, removeToolStage)
 	}
 	return fmt.Sprintf("%sFROM --platform=%s %s\n%sCOPY patch/ /\n%sLABEL sh.copa.image.patched=%q\n",
