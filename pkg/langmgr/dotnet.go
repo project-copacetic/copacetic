@@ -233,9 +233,10 @@ func (dnm *dotnetManager) InstallUpdates(
 		return imageState, errPkgsReported, fmt.Errorf("failed to determine unique latest .NET updates: %w", err)
 	}
 
+	errPkgsReported = append(errPkgsReported, invalidUpdateNames(dotnetUpdates, dotnetComparer)...)
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No .NET update packages were specified to apply.")
-		return imageState, []string{}, nil
+		return imageState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 

@@ -377,9 +377,10 @@ func (nm *nodejsManager) InstallUpdates(
 		return currentState, errPkgsReported, fmt.Errorf("failed to determine unique latest Node updates: %w", err)
 	}
 
+	errPkgsReported = append(errPkgsReported, invalidUpdateNames(nodeUpdates, nodeComparer)...)
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Node.js update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	// Validate all package names and versions first. Invalid updates are dropped (and
 	// reported as not patched) under ignore-errors, never passed on: the names and

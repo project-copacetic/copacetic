@@ -196,6 +196,18 @@ func GetUniqueLatestUpdates(
 	return out, nil
 }
 
+// invalidUpdateNames returns the names of updates that GetUniqueLatestUpdates leaves
+// out because their fixed version is invalid, so that callers report them as unpatched.
+func invalidUpdateNames(updates unversioned.LangUpdatePackages, cmp VersionComparer) []string {
+	var names []string
+	for i := range updates {
+		if updates[i].FixedVersion != "" && !cmp.IsValid(updates[i].FixedVersion) {
+			names = append(names, updates[i].Name)
+		}
+	}
+	return names
+}
+
 type UpdatePackageInfo struct {
 	Filename string
 	Version  string
