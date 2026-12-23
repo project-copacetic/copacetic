@@ -71,8 +71,8 @@ func compareSemver(a, b string) (int, bool) {
 }
 
 func compareGo(a, b string) (int, bool) {
-	// Scanners omit the "v" that Go versions need.
-	a, b = strings.TrimPrefix(a, "v"), strings.TrimPrefix(b, "v")
+	// Scanners omit the "v" that Go versions need, or name a Go release go1.26.1.
+	a, b = strings.TrimPrefix(strings.TrimPrefix(a, "go"), "v"), strings.TrimPrefix(strings.TrimPrefix(b, "go"), "v")
 	va, vb := "v"+a, "v"+b
 	if !gosemver.IsValid(va) || !gosemver.IsValid(vb) {
 		// The standard library has the version of its Go release, such as 1.26rc1.
@@ -391,7 +391,7 @@ type versionPartPrefix struct {
 }
 
 func parseVersionPartPrefix(version string) versionPartPrefix {
-	version = strings.TrimPrefix(version, "v")
+	version = strings.TrimPrefix(strings.TrimPrefix(version, "go"), "v")
 	if _, release, hasEpoch := strings.Cut(version, "!"); hasEpoch {
 		version = release // PEP 440 epoch
 	}

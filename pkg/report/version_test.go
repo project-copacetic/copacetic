@@ -58,3 +58,11 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		})
 	}
 }
+
+// Plugins can name a fixed Go release the way the toolchain does.
+func TestAdvisorySatisfiedByGoRelease(t *testing.T) {
+	const advisory = "go1.21.9, go1.22.2"
+	for version, want := range map[string]bool{"1.21.13": true, "go1.21.13": true, "1.21.8": false, "1.22.1": false, "1.22.2": true, "1.23.0": true} {
+		assert.Equal(t, want, AdvisorySatisfied(utils.GoBinary, advisory, version), version)
+	}
+}
