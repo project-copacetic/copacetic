@@ -36,6 +36,11 @@ func (bi *BinaryInfo) MainModule() string {
 	return bi.ModulePath
 }
 
+// NamesMainPackage reports whether the binary records the import path of its main package.
+func (bi *BinaryInfo) NamesMainPackage() bool {
+	return bi.ModulePath != "" && bi.ModulePath != commandLinePackage
+}
+
 // SourceRepo returns the repository that hosts the main module according to its
 // path, or "" if the path does not tell.
 func (bi *BinaryInfo) SourceRepo() string {
@@ -50,7 +55,7 @@ func VerifyReplacement(original, rebuilt *BinaryInfo) error {
 	if original.Main != "" && original.MainModule() != rebuilt.MainModule() {
 		return fmt.Errorf("rebuilt binary is from module %q, the original from %q", rebuilt.MainModule(), original.MainModule())
 	}
-	if original.ModulePath != "" && original.ModulePath != commandLinePackage && original.ModulePath != rebuilt.ModulePath {
+	if original.NamesMainPackage() && original.ModulePath != rebuilt.ModulePath {
 		return fmt.Errorf("rebuilt binary is package %q, the original is %q", rebuilt.ModulePath, original.ModulePath)
 	}
 	for _, name := range sortedKeys(original.Dependencies) {

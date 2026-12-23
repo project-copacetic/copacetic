@@ -17,12 +17,14 @@ import (
 
 // discoverAndBuildScript is a shell script that discovers the main package
 // directory in a cloned Go repository and builds the binary from it.
-// Arguments: $1=binary-name $2=output-path $3=explicit-main-pkg
+// Arguments: $1=binary-name $2=output-path $3=explicit-main-pkg $4=go command, if
+// the original binary does not name its main package
 // Reads the go build command prefix (without main pkg arg) from /tmp/copa_build_prefix.
 const discoverAndBuildScript = `#!/bin/sh
 BINARY_NAME="$1"
 OUTPUT="$2"
 EXPLICIT_PKG="$3"
+UNKNOWN_MAIN_GO="$4"
 BUILD_PREFIX="$(cat /tmp/copa_build_prefix)"
 
 # If the build prefix has no -ldflags and OCI labels are available,
@@ -77,6 +79,22 @@ run_build() {
     echo "Copa: building from $1"
     eval "$BUILD_PREFIX $1"
 }
+
+# Nothing in the original binary could show that a guess is wrong, so build only
+# the one main package there is, or the one named like the binary.
+if [ -n "$UNKNOWN_MAIN_GO" ]; then
+    MAINS=$("$UNKNOWN_MAIN_GO" list -e -find -mod=mod -f '{{if eq .Name "main"}}{{.Dir}}{{end}}' ./... | sort -u)
+    if [ "$(printf '%s\n' "$MAINS" | grep -c .)" -ne 1 ]; then
+        MAINS=$(printf '%s\n' "$MAINS" | grep -E "/$(printf '%s' "$BINARY_NAME" | sed 's/[.+]/\\&/g')\$")
+    fi
+    if [ "$(printf '%s\n' "$MAINS" | grep -c .)" -ne 1 ]; then
+        echo "ERROR: $BINARY_NAME does not record its main package, and the source has no single package it can be"
+        exit 1
+    fi
+    cd "$MAINS" || exit 1
+    run_build "."
+    exit $?
+fi
 
 # Strategy 1: Explicit main package path (from go version -m metadata)
 if [ -n "$EXPLICIT_PKG" ] && [ "$EXPLICIT_PKG" != "." ]; then
@@ -1072,8 +1090,12 @@ fi
 		state = state.File(
 			llb.Mkfile("/tmp/copa_discover_build.sh", 0o755, []byte(discoverAndBuildScript)),
 		)
+		args := []string{"sh", "/tmp/copa_discover_build.sh", binaryName, outputPath, mainPkg}
+		if rebuildCtx != nil && rebuildCtx.UnknownMainPackage {
+			args = append(args, goBin)
+		}
 		state = state.Run(
-			llb.Shlex(fmt.Sprintf("sh /tmp/copa_discover_build.sh %s %s %s", binaryName, outputPath, mainPkg)),
+			llb.Args(args),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 	} else {

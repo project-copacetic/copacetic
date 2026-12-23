@@ -772,14 +772,14 @@ func TestBuildGoUpdateCmd(t *testing.T) {
 			name:      "in-image module path",
 			modPath:   "/app",
 			allGetCmd: "go get golang.org/x/net@v0.23.0",
-			want:      `sh -c 'cd /app && go get golang.org/x/net@v0.23.0 && go mod tidy -e'`,
+			want:      `sh -c 'cd /app && go get golang.org/x/net@v0.23.0 && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`,
 		},
 		{
 			// Site 2: tooling container fallback path.
 			name:      "tooling container workspace",
 			modPath:   "/workspace",
 			allGetCmd: "go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0",
-			want:      `sh -c 'cd /workspace && go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0 && go mod tidy -e'`,
+			want:      `sh -c 'cd /workspace && go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0 && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`,
 		},
 	}
 

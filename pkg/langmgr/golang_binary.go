@@ -134,14 +134,15 @@ func (t *goBinaryTarget) accepts(u *unversioned.UpdatePackage, toolchainPatchLev
 		return true, ""
 	}
 
+	current, linked := t.info.Dependencies[u.Name]
 	mainModule := t.info.MainModule()
-	if mainModule != "" && (u.Name == mainModule || strings.HasPrefix(u.Name, mainModule+"/")) {
+	// A module below the main module's path can be a dependency of its own.
+	if mainModule != "" && !linked && (u.Name == mainModule || strings.HasPrefix(u.Name, mainModule+"/")) {
 		return false, "the main module of the binary itself cannot be updated"
 	}
 	if t.synthetic {
 		return true, ""
 	}
-	current, linked := t.info.Dependencies[u.Name]
 	switch {
 	case !linked:
 		return false, fmt.Sprintf("%s does not contain the module", t.path)
@@ -328,14 +329,19 @@ func sameSource(a, b *provenance.BinaryInfo) bool {
 	return (a.MainModule() != "" && a.MainModule() == b.MainModule()) || sameRepo(a.SourceRepo(), b.SourceRepo())
 }
 
+// tagContradicts reports whether the image tag names another release than the one
+// that b records for itself.
+func (r *goSourceResolver) tagContradicts(b *provenance.BinaryInfo) bool {
+	tag := normalizeGoVersion(imageTag(r.hints.imageRef))
+	_, release, _ := strings.Cut(b.Main, "@")
+	return semver.IsValid(release) && !module.IsPseudoVersion(release) && semver.IsValid(tag) && tag != normalizeGoVersion(release)
+}
+
 // tagBelongs reports whether the image tag, and labels that name no repository, can
 // be about b. They describe one program: the only one in the image, or else the one
 // that the image is named after.
 func (r *goSourceResolver) tagBelongs(b *provenance.BinaryInfo) bool {
-	tag := imageTag(r.hints.imageRef)
-	_, release, _ := strings.Cut(b.Main, "@")
-	if semver.IsValid(release) && !module.IsPseudoVersion(release) && semver.IsValid(normalizeGoVersion(tag)) &&
-		normalizeGoVersion(tag) != normalizeGoVersion(release) {
+	if r.tagContradicts(b) {
 		return false
 	}
 	alone := !slices.ContainsFunc(r.binaries, func(other *provenance.BinaryInfo) bool {
@@ -366,7 +372,9 @@ func (r *goSourceResolver) hintsFor(b *provenance.BinaryInfo) goSourceHints {
 		if ref == "" {
 			ref = imageTag(r.hints.imageRef)
 		}
-		if r.belongs(b, r.hints.sourceLabel, ref) {
+		// A commit in the binary itself decides. The labels and tag describe the image.
+		contradicted := b.VCS["vcs.revision"] == "" && r.tagContradicts(b)
+		if !contradicted && r.belongs(b, r.hints.sourceLabel, ref) {
 			out.labels, out.sourceLabel, out.imageRef = r.hints.labels, r.hints.sourceLabel, r.hints.imageRef
 		}
 	} else if r.tagBelongs(b) {
@@ -529,6 +537,7 @@ func (gm *golangManager) rebuildGoBinary(ctx context.Context, state *llb.State, 
 		GoVCSURL:            hints.vcsURL,
 		ImageSourceLabel:    hints.sourceLabel,
 		ToolchainPatchLevel: gm.toolchainPatchLevel,
+		UnknownMainPackage:  t.synthetic || !t.info.NamesMainPackage(),
 	}, t.modules, gm.config.Platform, state, t.path)
 	if err != nil {
 		return nil, err

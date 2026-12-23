@@ -14,6 +14,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -604,14 +605,27 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	observed := make([]string, len(batch))
 	for i := range batch {
 		u := &batch[i]
-		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, nodePackageDirFromPkgPath(u.PkgPath), u.Name)
+		dir := nodePackageDirFromPkgPath(u.PkgPath)
 		if dropped(u) {
 			// The parent's new version may bundle another version, or none at all.
-			observed[i] = version
-			continue
+			exists, err := common.StateFileExists(ctx, nm.config.Client, &candidate, nm.config.Platform, filepath.Join(dir, "package.json"))
+			if err != nil {
+				return state, err
+			}
+			if !exists {
+				continue
+			}
 		}
+		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, dir, u.Name)
 		if err != nil {
 			return state, err
+		}
+		if dropped(u) {
+			if isValidNodeVersion(version) && isLessThanNodeVersion(version, u.InstalledVersion) {
+				return state, fmt.Errorf("the new version of a parent package lowers %s from %s to %s at %s", u.Name, u.InstalledVersion, version, u.PkgPath)
+			}
+			observed[i] = version
+			continue
 		}
 		if version != u.FixedVersion && version != u.InstalledVersion {
 			return state, fmt.Errorf("unexpected version %s at %s", version, u.PkgPath)
@@ -627,6 +641,8 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "removed along with its replaced parent package")
 		case dropped(u) && isValidNodeVersion(observed[i]) && !isLessThanNodeVersion(observed[i], u.FixedVersion):
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
+		case dropped(u):
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "the replaced parent package bundles a version without the fix")
 		default:
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "installed version unchanged")
 		}

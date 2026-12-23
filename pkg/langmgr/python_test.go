@@ -1076,15 +1076,18 @@ func TestStaleSitePackagesCleanupScriptUsesRecord(t *testing.T) {
 		"site-packages/dotenv/plugin/other_distribution.py":    "",
 		"site-packages/python-dotenv/not_ours.py":              "",
 		"site-packages/six.py":                                 "",
+		"site-packages/dotenv/with,comma.py":                   "",
+		"share/theme.py":                                       "",
 		"bin/dotenv":                                           "",
 		"site-packages/python_dotenv-1.0.1.dist-info/METADATA": "",
 		"site-packages/python_dotenv-1.0.1.dist-info/RECORD": "dotenv/__init__.py,sha256=x,1\ndotenv/removed_upstream.py,,\n" +
-			"../bin/dotenv,,\ndotenv/../six.py,,\n/etc/hostname,,\npython_dotenv-1.0.1.dist-info/RECORD,,",
+			"\"dotenv/with,comma.py\",sha256=x,1\ndotenv/linked/theme.py,,\n../bin/dotenv,,\ndotenv/../six.py,,\n/etc/hostname,,\npython_dotenv-1.0.1.dist-info/RECORD,,",
 	}
 	for name, content := range files {
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), 0o600))
 	}
+	require.NoError(t, os.Symlink(filepath.Join(root, "share"), filepath.Join(sp, "dotenv", "linked")))
 	args := staleSitePackagesCleanupArgs(sp, []string{"python-dotenv==1.2.2"})
 	out, err := exec.Command(args[0], args[1:]...).CombinedOutput() //nolint:gosec // test-controlled args
 	require.NoError(t, err, string(out))
@@ -1098,7 +1101,7 @@ func TestStaleSitePackagesCleanupScriptUsesRecord(t *testing.T) {
 		return err
 	}))
 	assert.ElementsMatch(t, []string{
-		"bin/dotenv", "site-packages/six.py", "site-packages/python-dotenv/not_ours.py",
+		"bin/dotenv", "share/theme.py", "site-packages/dotenv/linked", "site-packages/six.py", "site-packages/python-dotenv/not_ours.py",
 		"site-packages/dotenv/plugin/other_distribution.py",
 	}, remaining)
 }

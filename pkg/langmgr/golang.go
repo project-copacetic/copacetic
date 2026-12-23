@@ -41,6 +41,8 @@ const (
 	// detected from the image. Uses "1" to always get the latest stable Go 1.x.
 	defaultToolingGoTag = "1"
 	toolingGoTemplate   = "docker.io/library/golang:%s"
+	// toolingGoPath is the PATH of that image, which a BuildKit state does not carry.
+	toolingGoPath = "/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 type golangManager struct {
@@ -231,8 +233,10 @@ func appendIncompatibleIfNeeded(modulePath, version string) string {
 // blocked by unrelated upstream go.mod hygiene issues; the subsequent build
 // step still fails loudly if the patched module graph cannot produce a
 // working binary.
+//
+// Without any Go source, tidy would take every requirement for unused.
 func buildGoUpdateCmd(modPath, allGetCmd string) string {
-	return fmt.Sprintf(`sh -c 'cd %s && %s && go mod tidy -e'`, modPath, allGetCmd)
+	return fmt.Sprintf(`sh -c 'cd %s && %s && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd)
 }
 
 // verifyGoModUpdates confirms that the requested version bumps are reflected in
@@ -1282,20 +1286,28 @@ func (gm *golangManager) updateGoModule(
 		return state, nil, nil, nil
 	}
 
-	// Request ONLY updates accountable to at least one member module in
-	// verifyTargets so unrelated dependencies from other modules are never passed
-	// to `go get` here.
-	getCommands, err := goGetCommands(verifyTargets)
-	if err != nil {
-		return state, goUpdateKeys(updates), nil, err
-	}
-	if len(getCommands) > 0 {
+	// Request ONLY updates a module is accountable for, so that unrelated
+	// dependencies are never passed to `go get`. A workspace root need not be a
+	// module, so each member is updated in its own directory.
+	for i := range verifyTargets {
+		target := &verifyTargets[i]
+		dir := path.Dir(target.goModPath)
+		if strings.ContainsAny(dir, shellUnsafeChars) {
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("go.mod path contains unsafe characters: %s", dir)
+		}
+		getCommands, err := goGetCommands([]goVerifyTarget{*target})
+		if err != nil {
+			return state, goUpdateKeys(updates), nil, err
+		}
+		if len(getCommands) == 0 {
+			continue
+		}
 		// Add 'go mod tidy -e' after updates. The -e flag tolerates broken
 		// upstream go.mod files (missing transitive packages, stale module
 		// paths) so a CVE patch is not blocked by unrelated upstream module
 		// hygiene issues. The subsequent `go build` will still fail loudly
 		// if the patched module graph cannot produce a working binary.
-		updateCmd := buildGoUpdateCmd(modPath, strings.Join(getCommands, " && "))
+		updateCmd := buildGoUpdateCmd(dir, strings.Join(getCommands, " && "))
 
 		log.Debugf("Executing Go module updates: %s", updateCmd)
 
@@ -1342,7 +1354,11 @@ func (gm *golangManager) updateGoModule(
 	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
 	if hasVendor {
 		log.Debugf("Vendor directory detected, running 'go mod vendor' at %s", modPath)
-		vendorCmd := fmt.Sprintf(`sh -c 'cd %s && go mod vendor'`, modPath)
+		vendor := "go mod vendor"
+		if isWorkspace {
+			vendor = "go work vendor"
+		}
+		vendorCmd := fmt.Sprintf(`sh -c 'cd %s && %s'`, modPath, vendor)
 		state = state.Run(
 			llb.Shlex(vendorCmd),
 			llb.WithProxy(utils.GetProxy()),
@@ -1418,6 +1434,24 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		}
 	}
 
+	// A go.work file overrides its members' own metadata here too.
+	if workspacePath, _ := gm.detectGoWorkspace(ctx, currentState); workspacePath != "" {
+		goWork, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, currentState, workspacePath+"/go.work")
+		if err != nil {
+			return currentState, goUpdateKeys(updates), fmt.Errorf("failed to read %s/go.work: %w", workspacePath, err)
+		}
+		ws, err := parseGoWorkspace(goWork, workspacePath)
+		if err != nil {
+			return currentState, goUpdateKeys(updates), err
+		}
+		for modPath, target := range accountable {
+			if slices.Contains(ws.memberDirs, path.Clean(modPath)) {
+				target.workReplaces = ws.replacements
+				accountable[modPath] = target
+			}
+		}
+	}
+
 	// Process each module path that actually has accountable updates.
 	for _, modPath := range goModPaths {
 		moduleUpdates := accountable[modPath].updates
@@ -1434,20 +1468,19 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		} else {
 			toolingState = llb.Image(toolingImage)
 		}
+		// The image's own environment is not part of the state.
+		toolingState = toolingState.AddEnv("PATH", toolingGoPath)
 
-		// Copy go.mod, go.sum, and go.work if exists from target to tooling
+		// The Go source, if the image has it, says which requirements are in use.
 		toolingState = toolingState.File(
-			llb.Copy(state, modPath+"/go.mod", "/workspace/go.mod", &llb.CopyInfo{
-				CreateDestPath: true,
+			llb.Copy(state, modPath, "/workspace", &llb.CopyInfo{
+				CreateDestPath:      true,
+				CopyDirContentsOnly: true,
+				AllowWildcard:       true,
+				AllowEmptyWildcard:  true,
+				IncludePatterns:     []string{"go.mod", "go.sum", "**/*.go"},
 			}),
 		)
-
-		// Copy go.sum if it exists
-		copyGoSum := llb.Copy(state, modPath+"/go.sum", "/workspace/go.sum", &llb.CopyInfo{
-			AllowWildcard:  true,
-			CreateDestPath: true,
-		})
-		toolingState = toolingState.File(copyGoSum)
 
 		// Build update commands ONLY for this module's accountable updates so
 		// unrelated dependencies are never passed to `go get`.
@@ -1483,7 +1516,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		if dirErr := verifyGoDirectivePreserved(accountable[modPath].beforeGoModData, goModBytes); dirErr != nil {
 			return currentState, goUpdateKeys(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
 		}
-		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, nil, moduleUpdates); verifyErr != nil {
+		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, accountable[modPath].workReplaces, moduleUpdates); verifyErr != nil {
 			return currentState, goUpdateKeys(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, verifyErr)
 		}
 		for i := range moduleUpdates {

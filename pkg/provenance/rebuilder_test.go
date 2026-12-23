@@ -3,6 +3,8 @@ package provenance
 import (
 	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1092,5 +1094,51 @@ func TestGenerateGoModDeterministicOrder(t *testing.T) {
 
 	for i := 0; i < 20; i++ {
 		assert.Equal(t, want, rebuilder.generateGoMod(buildInfo, updates))
+	}
+}
+
+// A binary that does not record its main package must not be replaced by whichever
+// program the source happens to contain.
+func TestDiscoverUnknownMainPackage(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not available")
+	}
+	for _, tt := range []struct {
+		name, binary string
+		mains        []string
+		want         string
+	}{
+		{"root and command", "app", []string{".", "cmd/worker"}, ""},
+		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "cmd/worker"},
+		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, ""},
+		{"only one program", "app", []string{"tools/server"}, "tools/server"},
+		{"none", "app", nil, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "src")
+			require.NoError(t, os.MkdirAll(filepath.Join(source, "lib"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, "go.mod"), []byte("module example.com/app\n\ngo 1.21\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(source, "lib", "lib.go"), []byte("package lib\n"), 0o600))
+			for _, main := range tt.mains {
+				require.NoError(t, os.MkdirAll(filepath.Join(source, main), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(source, main, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600))
+			}
+			prefix := filepath.Join(dir, "prefix")
+			require.NoError(t, os.WriteFile(prefix, []byte("pwd; :"), 0o600))
+			script := strings.ReplaceAll(discoverAndBuildScript, "/tmp/copa_build_prefix", prefix)
+			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".", goBin)
+			cmd.Dir = source
+			cmd.Env = append(os.Environ(), "GOFLAGS=")
+			out, err := cmd.CombinedOutput()
+			if tt.want == "" {
+				require.Error(t, err, string(out))
+				assert.Contains(t, string(out), "does not record its main package")
+				return
+			}
+			require.NoError(t, err, string(out))
+			assert.Contains(t, string(out), "/src/"+tt.want+"\n")
+		})
 	}
 }

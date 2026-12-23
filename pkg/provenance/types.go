@@ -76,6 +76,9 @@ type RebuildContext struct {
 	// ToolchainPatchLevel is the --toolchain-patch-level value. Empty keeps the Go
 	// version of the original binary unless the updated dependencies need a newer one.
 	ToolchainPatchLevel string
+	// UnknownMainPackage means that the original binary does not say which package it
+	// is, so the rebuild fails unless the source leaves only one choice.
+	UnknownMainPackage bool
 }
 
 // RebuildResult contains the outcome of a rebuild attempt.

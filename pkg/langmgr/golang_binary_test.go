@@ -180,6 +180,7 @@ func TestGoSourceHints(t *testing.T) {
 		{name: "unidentified binary next to the url's own", hints: goSourceHints{vcsURL: appURL}, binaries: binaries{unknown, server}},
 
 		{name: "label names the binary's repository", hints: labeled, binaries: binaries{server, gosu}, wantImage: true},
+		{name: "label with a tag of another release", hints: goSourceHints{sourceLabel: "https://github.com/tianon/gosu", imageRef: "gosu:1.17.0"}, binaries: binaries{released}},
 		{name: "label is about another binary", hints: labeled, binaries: binaries{plainGosu, server}},
 
 		{name: "tag of an image with one program", hints: goSourceHints{imageRef: "docker.io/x/y:1.0.0"}, binaries: binaries{server}, wantImage: true},
@@ -456,4 +457,17 @@ func TestGoGetCommands(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"go get example.com/lib@v1.2.4"}, got, "neither a second update nor a newer module may be lowered")
+}
+
+// A nested module is the main module's own code only if it is not linked separately.
+func TestNestedModuleCanBeADependency(t *testing.T) {
+	target := &goBinaryTarget{path: "/app", info: &provenance.BinaryInfo{
+		Main: "example.com/service@(devel)", ModulePath: "example.com/service",
+		Dependencies: map[string]string{"example.com/service/sdk": "v1.0.0"},
+	}}
+	for name, want := range map[string]bool{"example.com/service": false, "example.com/service/sdk": true, "example.com/service/other": false} {
+		row := goBinaryRow("CVE-1", "app", name, "v1.0.0", "1.0.1")
+		got, _ := target.accepts(&row, "")
+		assert.Equal(t, want, got, name)
+	}
 }

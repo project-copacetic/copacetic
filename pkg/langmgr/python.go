@@ -139,6 +139,9 @@ var pythonMinorVersionPattern = regexp.MustCompile(`python(\d+\.\d+)`)
 // The files to remove are those that the dist-info RECORD lists. Only without a
 // RECORD is a top-level directory with the package's name taken to be the package.
 const staleSitePackagesCleanupScript = `sp="$1"; shift
+real=$(cd "$sp" && pwd -P) || exit 0
+# inside succeeds if the directory $1, with symlinks resolved, is in site-packages.
+inside() { case "$(cd "$1" 2>/dev/null && pwd -P)/" in "$real"/*) return 0 ;; esac; return 1; }
 while [ "$#" -ge 2 ]; do
   p="$1"; g="$2"; shift 2; recorded=
   for d in "$sp"/$g-[0-9]*.dist-info; do
@@ -146,10 +149,16 @@ while [ "$#" -ge 2 ]; do
     if [ -f "$d/RECORD" ]; then
       recorded=1
       while IFS= read -r line || [ -n "$line" ]; do
-        f="${line%%,*}"
-        case "$f" in ""|/*|\"*|..|../*|*/..|*/../*) continue ;; esac
+        # RECORD is CSV: a name with a comma or a quote is quoted, with quotes doubled.
+        case "$line" in
+          \"*\"\"*) continue ;;
+          \"*) f="${line#?}"; f="${f%%\"*}" ;;
+          *) f="${line%%,*}" ;;
+        esac
+        case "$f" in ""|/*|..|../*|*/..|*/../*) continue ;; */*) dir="$sp/${f%/*}" ;; *) dir="$sp" ;; esac
+        inside "$dir" || continue
         rm -f "$sp/$f" 2>/dev/null || true
-        case "$f" in */*.py) if [ -d "$sp/${f%/*}/__pycache__" ]; then rm -rf "$sp/${f%/*}/__pycache__"; fi ;; esac
+        case "$f" in */*.py) if [ -d "$dir/__pycache__" ] && inside "$dir/__pycache__"; then rm -rf "$dir/__pycache__"; fi ;; esac
       done < "$d/RECORD"
     fi
     rm -rf "$d" || true

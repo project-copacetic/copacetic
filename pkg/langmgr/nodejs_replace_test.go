@@ -655,7 +655,8 @@ func TestNpmTargetDroppedWithParent(t *testing.T) {
 	}{
 		{"removed", "", unversioned.TargetStatusSkipped},
 		{"replaced by a fixed version", "1.2.0", unversioned.TargetStatusVerified},
-		{"replaced by an older version", "0.9.0", unversioned.TargetStatusSkipped},
+		{"replaced by the installed version", "1.0.0", unversioned.TargetStatusSkipped},
+		{"replaced by an older version", "0.9.0", ""},
 	} {
 		for _, inImage := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s inImage=%t", tt.name, inImage), func(t *testing.T) {
@@ -675,6 +676,10 @@ func TestNpmTargetDroppedWithParent(t *testing.T) {
 				nm := &nodejsManager{config: &buildkit.Config{Client: &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}
 				state := llb.Image("app")
 				_, unpatched, err := nm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: rows}, false)
+				if tt.want == "" {
+					require.ErrorContains(t, err, "lowers child from 1.0.0 to 0.9.0")
+					return
+				}
 				require.NoError(t, err)
 				got := make(map[string]unversioned.TargetOutcomeStatus)
 				for _, o := range nm.LastTargetOutcomes() {
