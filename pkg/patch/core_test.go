@@ -531,6 +531,7 @@ func TestSetupPackageManagerExitOnEOLWithLocalChiselRelease(t *testing.T) {
 		ExitOnEOL:     true,
 	})
 	require.ErrorContains(t, err, "exiting due to EOL operating system: ubuntu 20.04")
+	require.ErrorIs(t, err, errEOLOperatingSystem)
 	client.AssertExpectations(t)
 	ref.AssertExpectations(t)
 }

@@ -3,6 +3,7 @@ package patch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/moby/buildkit/client"
@@ -63,6 +64,9 @@ func TestOriginIntegrityWinsConcurrentErrors(t *testing.T) {
 		got = selectPatchWaitError(integrity, other)
 		require.ErrorIs(t, got, errOriginIntegrity)
 	}
+	// The loader can fail first on the empty export of a stopped patch.
+	eol := fmt.Errorf("%w: debian 8", errEOLOperatingSystem)
+	require.ErrorIs(t, selectPatchWaitError(errors.New("loader stream failed"), eol), errEOLOperatingSystem)
 	ordinary := errors.New("package update failed")
 	require.Same(t, ordinary, selectPatchWaitError(ordinary, nil))
 }

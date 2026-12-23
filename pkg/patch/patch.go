@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	buildkitclient "github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -505,41 +509,60 @@ func displaySingleArchPlan(opts *types.Options, platform *types.PatchPlatform) {
 	fmt.Fprintln(os.Stderr, tui.RenderPatchingPlan(plan))
 }
 
-// getErrorInfo maps common errors to styled error info.
+// errEOLOperatingSystem means that --exit-on-eol stopped the patch.
+var errEOLOperatingSystem = errors.New("exiting due to EOL operating system")
+
+// getErrorInfo maps common errors to styled error info. It matches typed causes
+// first. Message text decides only for errors that BuildKit reports as text, and
+// never for a failed command, whose text says nothing about the image.
 func getErrorInfo(err error) tui.ErrorInfo {
 	errStr := err.Error()
+	var registryErr *transport.Error
+	registryStatus := 0
+	if errors.As(err, &registryErr) {
+		registryStatus = registryErr.StatusCode
+	}
+	buildkitText := errStr
+	if strings.Contains(errStr, "did not complete successfully: exit code") {
+		buildkitText = ""
+	}
 
-	// Check for common error patterns and provide helpful hints
 	switch {
-	case containsIgnoreCase(errStr, "no updates found"):
+	case errors.Is(err, types.ErrNoUpdatesFound):
 		return tui.ErrorInfo{
 			Title:   "No Updates Available",
 			Message: "No package updates were found for the specified vulnerabilities",
 			Hint:    "The image may already be up-to-date or the vulnerabilities may not have fixes available",
 		}
-	case containsIgnoreCase(errStr, "failed to connect") || containsIgnoreCase(errStr, "connection refused"):
+	case errors.Is(err, errNothingExamined):
+		return tui.ErrorInfo{
+			Title:   "No Platform Patched",
+			Message: errStr,
+			Hint:    "Check that the image has a supported platform and that a scan report names it",
+		}
+	case errors.Is(err, errEOLOperatingSystem):
+		return tui.ErrorInfo{
+			Title:   "End of Life OS Detected",
+			Message: errStr,
+			Hint:    "Consider upgrading to a supported OS version",
+		}
+	case errors.Is(err, syscall.ECONNREFUSED) || containsIgnoreCase(buildkitText, "failed to connect") || containsIgnoreCase(buildkitText, "connection refused"):
 		return tui.ErrorInfo{
 			Title:   "Connection Failed",
 			Message: errStr,
 			Hint:    "Check that BuildKit is running (docker buildx create --use) and accessible",
 		}
-	case containsIgnoreCase(errStr, "not found") || containsHTTPStatus(errStr, "404"):
+	case registryStatus == http.StatusNotFound || containsHTTPStatus(buildkitText, "404") || imageNotFoundText.MatchString(buildkitText):
 		return tui.ErrorInfo{
 			Title:   "Resource Not Found",
 			Message: errStr,
 			Hint:    "Check that the image name is correct and accessible",
 		}
-	case containsIgnoreCase(errStr, "unauthorized") || containsHTTPStatus(errStr, "401"):
+	case registryStatus == http.StatusUnauthorized || containsIgnoreCase(buildkitText, "unauthorized") || containsHTTPStatus(buildkitText, "401"):
 		return tui.ErrorInfo{
 			Title:   "Authentication Failed",
 			Message: errStr,
 			Hint:    "Try logging in with 'docker login' first",
-		}
-	case containsIgnoreCase(errStr, "EOL") || containsIgnoreCase(errStr, "end of life"):
-		return tui.ErrorInfo{
-			Title:   "End of Life OS Detected",
-			Message: errStr,
-			Hint:    "Consider upgrading to a supported OS version",
 		}
 	default:
 		return tui.ErrorInfo{
@@ -549,6 +572,10 @@ func getErrorInfo(err error) tui.ErrorInfo {
 		}
 	}
 }
+
+// imageNotFoundText is BuildKit's error for an image that its registry or image
+// store does not have, such as "failed to solve: example.com/app:1.0: not found".
+var imageNotFoundText = regexp.MustCompile(`(?i)manifest unknown|failed to (solve|resolve source metadata for \S+): \S+: not found`)
 
 // containsHTTPStatus reports whether s mentions the HTTP status code as its own
 // token. A plain substring match would also hit digests and other hex strings

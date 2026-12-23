@@ -641,8 +641,9 @@ func resolveSinglePlatformSource(ctx context.Context, image string, ref referenc
 // Origin-integrity failures take precedence; other loader errors remain authoritative.
 func selectPatchWaitError(waitErr, patchBuildErr error) error {
 	// The loader/progress goroutines can observe cancellation before Build
-	// returns the integrity failure that caused it. Preserve that cause.
-	if errors.Is(patchBuildErr, errOriginIntegrity) {
+	// returns the integrity or end-of-life failure that caused it. Preserve
+	// that cause.
+	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) {
 		return patchBuildErr
 	}
 	if errors.Is(waitErr, errOriginIntegrity) {
@@ -1067,7 +1068,7 @@ func executePatchBuild(
 ) (*Result, *types.PlatformVEX, error) {
 	var pkgType string
 	var validatedManifest *unversioned.UpdateManifest
-	var originErr error
+	var typedErr error
 	var patchResult *Result // Store the patch result with preserved states
 
 	if updates != nil {
@@ -1120,8 +1121,8 @@ func executePatchBuild(
 		// Execute the core patching logic
 		result, err := executePatchCoreWithSourceAnnotations(patchCtx, patchOpts, sourceAnnotations)
 		if err != nil {
-			if errors.Is(err, errOriginIntegrity) {
-				originErr = err
+			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) {
+				typedErr = err
 			}
 			return nil, err
 		}
@@ -1146,9 +1147,10 @@ func executePatchBuild(
 
 	// BuildKit can serialize callback errors and lose Go error identity.
 	// Build waits for the callback; retain its typed integrity failure locally
-	// so the caller cannot downgrade it to an ignorable platform failure.
-	if originErr != nil {
-		return nil, nil, originErr
+	// so the caller cannot downgrade it to an ignorable platform failure, and
+	// its end-of-life error so that the user sees that cause.
+	if typedErr != nil {
+		return nil, nil, typedErr
 	}
 
 	// Currently can only validate updates if updating via scanner

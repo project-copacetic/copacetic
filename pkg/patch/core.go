@@ -609,7 +609,7 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 
 				if opts.ExitOnEOL {
 					log.Error(eolMsg)
-					return nil, fmt.Errorf("exiting due to EOL operating system: %s %s", osType, osVersion)
+					return nil, fmt.Errorf("%w: %s %s", errEOLOperatingSystem, osType, osVersion)
 				}
 				log.Warn(eolMsg)
 			}
