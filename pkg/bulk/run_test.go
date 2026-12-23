@@ -477,7 +477,7 @@ func TestChartRuns(t *testing.T) {
 				return run
 			}(),
 			want:       map[string]string{"redis:7.0": "redis:7.0-patched-1", "nginx:1.0": "nginx:1.0-patched"},
-			wantValues: values{"r": component("redis", "7.0-patched"), "n": component("nginx", "1.0-patched")},
+			wantValues: values{"n": component("nginx", "1.0-patched")},
 		},
 		{
 			name: "all current",

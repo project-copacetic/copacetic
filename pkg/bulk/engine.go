@@ -79,11 +79,13 @@ func (j *patchJob) fail(err error) {
 }
 
 // deployed is the image that a chart should use after the job. It always exists.
+// A current source is used itself: an earlier patched image, if any, was made
+// from an older build of the source tag.
 func (j *patchJob) deployed() imageRef {
-	switch {
-	case j.status == statusPatched:
+	switch j.status {
+	case statusPatched:
 		return j.output
-	case j.latest != imageRef{}:
+	case statusSkipped:
 		return j.latest
 	default:
 		return j.source
@@ -92,8 +94,11 @@ func (j *patchJob) deployed() imageRef {
 
 func (j *patchJob) summary() patchJobStatus {
 	target := j.output
-	if j.status == statusSkipped || j.status == statusCurrent {
+	switch j.status {
+	case statusSkipped:
 		target = j.latest
+	case statusCurrent:
+		target = imageRef{}
 	}
 	targetName := "N/A"
 	if target != (imageRef{}) {

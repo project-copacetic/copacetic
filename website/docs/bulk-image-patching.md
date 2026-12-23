@@ -42,7 +42,7 @@ The wrapper embeds the original chart as a dependency, so consumers can install 
 Both chart modes behave the same way:
 
 - Existing patched tags are never overwritten. A new patch gets the next [version](#tag-versioning), and the wrapper gets a new version with it.
-- An image without available updates keeps the reference that the chart already uses, or its latest existing patched tag. If this is true for every image, there is no wrapper to publish and the run succeeds.
+- An image without available updates keeps its original tag, even if an older patched tag exists. If this is true for every image, there is no wrapper to publish and the run succeeds.
 - If any image of a chart fails, its wrapper is not published. With `--ignore-errors` the other images are still patched, but a wrapper that was not published is still an error.
 - Before publishing, Copa renders the wrapper and checks that it deploys exactly the expected images.
 - `--report` works as in bulk mode: a single report file applies only to the image it names in `ArtifactName`.
