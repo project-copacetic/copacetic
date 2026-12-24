@@ -1358,17 +1358,17 @@ func (gm *golangManager) upgradePackages(
 
 	// Update each workspace from its root, and every other module on its own.
 	state := *currentState
-	done := make(map[string]bool)
+	done := make(map[string]bool) // whether the update of a module or workspace succeeded
 	for i := range targets {
 		dir := targets[i].dir
 		root := workspaces.of[dir]
 		if root != "" {
 			dir = root
 		}
-		if done[dir] {
+		if _, tried := done[dir]; tried {
 			continue
 		}
-		done[dir] = true
+		done[dir] = false
 		log.Debugf("Updating Go module or workspace at %s", dir)
 		newState, failed, _, err := gm.updateGoModule(ctx, &state, dir, updates, root != "", ignoreErrors)
 		if err != nil {
@@ -1379,6 +1379,36 @@ func (gm *golangManager) upgradePackages(
 			continue // The rejected state must not be adopted.
 		}
 		state = newState
+		done[dir] = true
+	}
+
+	// Another workspace that uses an updated module has its own vendor directory.
+	others := &goWorkspaces{byDir: workspaces.byDir}
+	updated := make(map[string]*goModuleFiles)
+	for i := range targets {
+		dir := targets[i].dir
+		if !done[workspaces.of[dir]] {
+			continue
+		}
+		for _, root := range workspaces.order {
+			if root != workspaces.of[dir] && slices.Contains(workspaces.byDir[root].memberDirs, dir) {
+				updated[dir] = &goModuleFiles{}
+				if !slices.Contains(others.order, root) {
+					others.order = append(others.order, root)
+				}
+			}
+		}
+	}
+	if len(others.order) > 0 {
+		vendored, err := gm.vendorGoWorkspaces(ctx, &state, others, updated, fmt.Sprintf(toolingGoTemplate, gm.detectGoVersion(ctx, currentState)))
+		if err != nil {
+			log.Error(err)
+			if !ignoreErrors {
+				return currentState, goUpdateKeys(updates), err
+			}
+			return currentState, goUpdateKeys(updates), nil
+		}
+		state = vendored
 	}
 
 	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, nil)

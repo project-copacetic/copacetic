@@ -329,16 +329,22 @@ func TestIgnoredToolingFailureKeepsOtherModules(t *testing.T) {
 }
 
 // The vendored sources of a workspace are next to its go.work file.
-func TestToolingUpdatesWorkspaceVendorDirectory(t *testing.T) {
+func TestWorkspaceVendorDirectoryIsUpdated(t *testing.T) {
 	goMod := func(version string) []byte {
 		return []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib " + version + "\n")
 	}
-	for _, vendored := range []bool{true, false} {
+	for _, tt := range []struct{ vendored, inImage bool }{{vendored: true}, {}, {vendored: true, inImage: true}, {inImage: true}} {
+		vendored := tt.vendored
 		files := map[string][]byte{
 			"/app/go.work": []byte("go 1.24.0\nuse ./svc\n"), "/app/svc/go.mod": goMod("v1.2.3"), "/workspace/go.mod": goMod("v1.2.4"),
 		}
 		if vendored {
 			files["/app/vendor/modules.txt"] = []byte("## workspace\n")
+		}
+		if tt.inImage {
+			// Go updates the module through its nearest workspace, and /app is another one.
+			files[goCheckFile], files[goWorkDetectFile] = []byte("ok"), []byte("/app")
+			files["/app/svc/go.work"], files["/app/svc/go.mod"] = []byte("go 1.24.0\nuse .\n"), goMod("v1.2.4")
 		}
 		gm := observedTestManager(files)
 		image := llb.Image("app")
