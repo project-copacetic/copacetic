@@ -197,3 +197,20 @@ func TestVEXWithholdsGoModuleStillInBinary(t *testing.T) {
 		assert.Equal(t, claimed, strings.Contains(document, "CVE-1"), status)
 	}
 }
+
+// The registry can have another image than the daemon that the user meant.
+func TestMissingDockerContextStopsBeforeTheRegistry(t *testing.T) {
+	image := pushOutcomeIndex(t, outcomeAMD64, outcomeARM64)
+	attempts := make(chan string, 2)
+	stubPlatformPatcher(t, func(p *types.PatchPlatform) error {
+		attempts <- p.Architecture
+		return nil
+	})
+	t.Setenv("DOCKER_HOST", "")
+	t.Setenv("DOCKER_CONTEXT", "missing")
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	opts := outcomeOptions(image.ref)
+	opts.Push = true
+	require.ErrorContains(t, Patch(t.Context(), opts), `docker context "missing"`)
+	assert.Empty(t, attempts)
+}

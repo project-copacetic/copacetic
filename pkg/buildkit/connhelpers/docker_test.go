@@ -90,6 +90,8 @@ func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 			fmt.Appendf(nil, `{"Name":%q,"Metadata":{},"Endpoints":{"docker":{"Host":%q}}}`, name, host), 0o600))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(config, "config.json"), []byte(`{"currentContext":"current"}`), 0o600))
+	copied := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(copied, "config.json"), []byte(`{"currentContext":"desktop-linux"}`), 0o600))
 	for _, tc := range []struct{ name, host, context, config, path, want, wantErr string }{
 		{name: "current context", config: config, path: os.Getenv("PATH"), want: "tcp://current:2375"},
 		{name: "DOCKER_CONTEXT", context: "selected", config: config, path: os.Getenv("PATH"), want: "tcp://selected:2375"},
@@ -98,6 +100,7 @@ func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 		{name: "no docker CLI", config: config, path: t.TempDir(), want: "tcp://current:2375"},
 		{name: "SSH context", context: "remote", config: config, path: os.Getenv("PATH"), want: "http://docker.example.com"},
 		{name: "default context by name", context: "default", config: config, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
+		{name: "missing current context", config: copied, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
 		{name: "missing context", context: "missing", config: config, path: os.Getenv("PATH"), wantErr: `docker context "missing"`},
 		{name: "DOCKER_HOST with a missing context", host: "tcp://host:2375", context: "missing", config: config, path: os.Getenv("PATH"), want: "tcp://host:2375"},
 	} {
@@ -107,6 +110,7 @@ func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 			t.Setenv("DOCKER_CONFIG", tc.config)
 			t.Setenv("PATH", tc.path)
 			cli, err := NewDockerClient()
+			assert.Equal(t, err == nil, CheckDockerContext() == nil)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

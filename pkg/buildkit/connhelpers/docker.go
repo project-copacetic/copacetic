@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/containerd/errdefs"
 	"github.com/cpuguy83/go-docker/transport"
 	"github.com/cpuguy83/go-docker/version"
 	dockerconfig "github.com/docker/cli/cli/config"
@@ -91,10 +92,21 @@ func NewDockerClient() (*dockerclient.Client, error) {
 	return dockerclient.New(dockerclient.FromEnv)
 }
 
+// CheckDockerContext returns an error if the selected docker context cannot be used.
+// It does not connect to the daemon, which need not run for an image in a registry.
+func CheckDockerContext() error {
+	if os.Getenv(dockerclient.EnvOverrideHost) != "" {
+		return nil
+	}
+	_, err := dockerContextOpts()
+	return err
+}
+
 // dockerContextOpts returns the client options of the selected docker context, with
 // its TLS certificates or SSH connection, or nil for the default context. Another
 // daemon can have a different image of the same name, so a context that cannot be
-// used is an error, as for the docker CLI.
+// used is an error. The exception is a current context that does not exist: its name
+// often comes with a config.json that was copied for its registry credentials.
 func dockerContextOpts() ([]dockerclient.Opt, error) {
 	dir := os.Getenv(dockerconfig.EnvOverrideConfigDir)
 	if dir == "" {
@@ -106,7 +118,8 @@ func dockerContextOpts() ([]dockerclient.Opt, error) {
 		dir = filepath.Join(home, ".docker")
 	}
 	name := os.Getenv("DOCKER_CONTEXT")
-	if name == "" {
+	explicit := name != ""
+	if !explicit {
 		config, err := dockerconfig.Load(dir)
 		if err != nil {
 			log.WithError(err).Warn("Cannot read the docker configuration, using the default docker endpoint")
@@ -123,6 +136,10 @@ func dockerContextOpts() ([]dockerclient.Opt, error) {
 		store.EndpointTypeGetter(dockercontext.DockerEndpoint, func() any { return &dockercontext.EndpointMeta{} }),
 	))
 	metadata, err := contexts.GetMetadata(name)
+	if errdefs.IsNotFound(err) && !explicit {
+		log.WithError(err).Warnf("The current docker context %q does not exist, using the default docker endpoint", name)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("docker context %q: %w", name, err)
 	}
