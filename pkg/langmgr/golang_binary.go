@@ -39,6 +39,8 @@ type goBinaryFix struct {
 	update  unversioned.UpdatePackage
 	targets []*goBinaryTarget
 	skipped string // why no binary is rebuilt for this row
+	// remaining is why the row stays unfixed in a further binary, if it does.
+	remaining string
 }
 
 // absImagePath normalizes a path from a scanner report, which may lack the leading slash.
@@ -98,6 +100,9 @@ func planGoBinaryFixes(updates unversioned.LangUpdatePackages, targets []*goBina
 				fix.targets = append(fix.targets, t)
 			} else if why != "" {
 				fix.skipped = why
+				if u.PkgPath == "" && t.vulnerableTo(&u) {
+					fix.remaining = why
+				}
 			}
 		}
 		if !found && u.PkgPath != "" {
@@ -152,6 +157,24 @@ func (t *goBinaryTarget) accepts(u *unversioned.UpdatePackage, toolchainPatchLev
 		return false, fmt.Sprintf("%s already contains %s", t.path, current)
 	}
 	return true, ""
+}
+
+// vulnerableTo reports whether t, for which accepts gave a reason not to apply u, has
+// or may have the vulnerable version.
+func (t *goBinaryTarget) vulnerableTo(u *unversioned.UpdatePackage) bool {
+	if u.Name == goStdlibPackage {
+		current := provenance.ParseGoRelease(t.info.GoVersion)
+		return current == "" || version.Compare(current, provenance.ParseGoRelease(u.FixedVersion)) < 0
+	}
+	if _, linked := t.info.Dependencies[u.Name]; linked || u.Name != t.info.MainModule() {
+		return false
+	}
+	// A local build has no version, such as "(devel)".
+	_, built, _ := strings.Cut(t.info.Main, "@")
+	if !semver.IsValid(built) {
+		return true
+	}
+	return isLessThanGoVersion(built, u.FixedVersion) && (u.InstalledVersion == "" || normalizeGoVersion(built) == normalizeGoVersion(u.InstalledVersion))
 }
 
 // normalizeGoVersion makes module versions from different sources comparable as strings.
@@ -229,6 +252,9 @@ func (gm *golangManager) recordGoBinaryFixes(fixes []*goBinaryFix) {
 				break
 			}
 			versions = append(versions, seen)
+		}
+		if reason == "" && fix.remaining != "" {
+			reason = "another binary still has it: " + fix.remaining
 		}
 		if reason != "" {
 			warn(fmt.Sprintf("%s was not fixed: %s", u.Name, reason))

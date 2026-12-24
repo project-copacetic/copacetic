@@ -474,3 +474,50 @@ func TestNestedModuleCanBeADependency(t *testing.T) {
 		assert.Equal(t, want, got, name)
 	}
 }
+
+// A finding without a path is fixed only if every binary that has it is.
+func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
+	const lib = "github.com/some/lib"
+	target := func(path, goVersion, main string, deps map[string]string) *goBinaryTarget {
+		result := testTarget(path, goVersion, "", deps)
+		module, _, _ := strings.Cut(main, "@")
+		result.info.ModulePath, result.info.Main = module, main
+		return result
+	}
+	dependent := func() *goBinaryTarget {
+		return target("/a", "go1.21.5", "github.com/org/a@v1.0.0", map[string]string{lib: "v1.2.3"})
+	}
+	module := goBinaryRow("CVE-1", "", lib, "v1.2.3", "1.2.4")
+	stdlib := goBinaryRow("CVE-2", "", "stdlib", "", "1.21.9")
+	for name, tt := range map[string]struct {
+		row   unversioned.UpdatePackage
+		other *goBinaryTarget
+		want  string // why the finding remains
+	}{
+		"main module":                        {module, target("/lib", "go1.21.5", lib+"@v1.2.3", nil), "main module"},
+		"main module without a version":      {module, target("/lib", "go1.21.5", lib+"@(devel)", nil), "main module"},
+		"main module with another version":   {module, target("/lib", "go1.21.5", lib+"@v1.1.0", nil), ""},
+		"main module with the fix":           {module, target("/lib", "go1.21.5", lib+"@v1.2.4", nil), ""},
+		"main module above the module":       {module, target("/some", "go1.21.5", "github.com/some@v1.2.3", nil), ""},
+		"unrelated binary":                   {module, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", nil), ""},
+		"compiler outside the minor version": {stdlib, target("/b", "go1.20.1", "github.com/org/b@v1.0.0", nil), "outside the minor version"},
+		"unknown compiler":                   {stdlib, target("/b", "devel", "github.com/org/b@v1.0.0", nil), "is unknown"},
+		"compiler with the fix":              {stdlib, target("/b", "go1.22.5", "github.com/org/b@v1.0.0", nil), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixes := planGoBinaryFixes(unversioned.LangUpdatePackages{tt.row}, []*goBinaryTarget{tt.other, dependent()}, utils.PatchTypePatch)
+			require.Len(t, fixes, 1)
+			require.Len(t, fixes[0].targets, 1, "the other binary is rebuilt anyway")
+			fixes[0].targets[0].rebuilt = &provenance.BinaryInfo{GoVersion: "go1.21.9", Dependencies: map[string]string{lib: "v1.2.4"}}
+			gm := &golangManager{}
+			gm.recordGoBinaryFixes(fixes)
+			outcome := gm.LastTargetOutcomes()[0]
+			if tt.want == "" {
+				assert.Equal(t, unversioned.TargetStatusVerified, outcome.Status, outcome.Reason)
+				return
+			}
+			assert.Equal(t, unversioned.TargetStatusFailed, outcome.Status)
+			assert.Contains(t, outcome.Reason, tt.want)
+		})
+	}
+}
