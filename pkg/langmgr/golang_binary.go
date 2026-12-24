@@ -240,8 +240,10 @@ func (gm *golangManager) recordGoBinaryFixes(fixes []*goBinaryFix) {
 }
 
 // buildSyntheticBinaryInfo describes the reported binaries from the report and
-// --go-vcs-url alone, for when none of them could be inspected.
-func buildSyntheticBinaryInfo(updates unversioned.LangUpdatePackages, goVCSURL string) []*provenance.BinaryInfo {
+// --go-vcs-url alone, for when none of them could be inspected. updates are the ones
+// to apply. reported can have further findings, which still tell the Go version that
+// a binary was built with.
+func buildSyntheticBinaryInfo(updates, reported unversioned.LangUpdatePackages, goVCSURL string) []*provenance.BinaryInfo {
 	// Derive module path from VCS URL (e.g., "https://github.com/org/repo@ref" -> "github.com/org/repo")
 	modulePath := ""
 	if i := strings.LastIndex(goVCSURL, "@"); i > 0 {
@@ -251,9 +253,9 @@ func buildSyntheticBinaryInfo(updates unversioned.LangUpdatePackages, goVCSURL s
 	var binaries []*provenance.BinaryInfo
 	for _, p := range reportedGoBinaryPaths(updates) {
 		goVersion := ""
-		for _, u := range updates {
-			if u.Name == goStdlibPackage && u.PkgPath != "" && absImagePath(u.PkgPath) == p {
-				goVersion = strings.TrimPrefix(u.InstalledVersion, "v")
+		for _, u := range reported {
+			if u.Type == utils.GoBinary && u.Name == goStdlibPackage && u.InstalledVersion != "" && u.PkgPath != "" && absImagePath(u.PkgPath) == p {
+				goVersion = strings.TrimPrefix(strings.TrimPrefix(u.InstalledVersion, "go"), "v")
 				break
 			}
 		}
@@ -438,7 +440,7 @@ func (gm *golangManager) patchGoBinaries(
 	synthetic := len(binaries) == 0 && gm.goVCSURL != ""
 	if synthetic {
 		log.Info("No Go binary could be inspected, falling back to the report and --go-vcs-url")
-		binaries = buildSyntheticBinaryInfo(updates, gm.goVCSURL)
+		binaries = buildSyntheticBinaryInfo(updates, gm.reported, gm.goVCSURL)
 	}
 
 	targets := make([]*goBinaryTarget, 0, len(binaries))

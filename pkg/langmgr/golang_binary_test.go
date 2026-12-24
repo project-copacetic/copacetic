@@ -364,10 +364,13 @@ func TestGoBinaryFallsBackToReportOnlyForOneBinary(t *testing.T) {
 		goBinaryRow("CVE-A", "manager", lib, "v1.2.3", "1.2.4"),
 		goBinaryRow("CVE-STD", "manager", "stdlib", "v1.21.5", "1.21.9"),
 	}
-	info := buildSyntheticBinaryInfo(one, "https://github.com/org/a@v1.0.0")
-	require.Len(t, info, 1)
-	assert.Equal(t, "/manager", info[0].Path)
-	assert.Equal(t, "1.21.5", info[0].GoVersion)
+	// The compiler's version is known also if its findings are not to be fixed.
+	for _, applied := range []unversioned.LangUpdatePackages{one, one[:1]} {
+		info := buildSyntheticBinaryInfo(applied, one, "https://github.com/org/a@v1.0.0")
+		require.Len(t, info, 1)
+		assert.Equal(t, "/manager", info[0].Path)
+		assert.Equal(t, "1.21.5", info[0].GoVersion)
+	}
 
 	install := func(rows unversioned.LangUpdatePackages) map[string]string {
 		client := &fakeGoBuildClient{rebuilt: map[string]string{

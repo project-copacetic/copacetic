@@ -53,6 +53,7 @@ type golangManager struct {
 	toolchainPatchLevel string
 	goVCSURL            string
 	imageRef            string
+	reported            unversioned.LangUpdatePackages // all findings of the report, also those without a usable fix
 	targetOutcomes      []unversioned.TargetOutcome
 	observedModules     map[string][]string // module versions in use after the update, by goUpdateKey
 }
@@ -744,7 +745,7 @@ func (gm *golangManager) InstallUpdates(
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
-	gm.targetOutcomes = nil
+	gm.targetOutcomes, gm.reported = nil, manifest.LangUpdates
 
 	goUpdates := filterGoPackages(manifest.LangUpdates)
 	if len(goUpdates) == 0 {
