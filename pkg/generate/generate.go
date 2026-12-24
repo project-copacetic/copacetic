@@ -239,7 +239,7 @@ func readBaseImage(ctx context.Context, c gwclient.Client, image string, platfor
 	if err := json.Unmarshal(configData, &imageConfig); err != nil {
 		return nil, errors.Wrap(err, "failed to parse image config")
 	}
-	if err := checkImagePlatform(image, &imageConfig.Platform, platform); err != nil {
+	if err := buildkit.VerifySuppliedPlatform(ctx, c, config, platform, image); err != nil {
 		return nil, err
 	}
 	base.user = imageConfig.Config.User
@@ -257,19 +257,6 @@ func readBaseImage(ctx context.Context, c gwclient.Client, image string, platfor
 		return nil, errors.Wrap(err, "failed to get single ref from image")
 	}
 	return base, nil
-}
-
-// checkImagePlatform rejects a single-platform image for another platform,
-// which BuildKit returns for any platform requested.
-func checkImagePlatform(image string, declared, wanted *ispec.Platform) error {
-	if declared.OS == "" || declared.Architecture == "" {
-		return nil
-	}
-	got, want := platforms.Normalize(*declared), platforms.Normalize(*wanted)
-	if got.OS != want.OS || got.Architecture != want.Architecture || (declared.Variant != "" && got.Variant != want.Variant) {
-		return errors.Errorf("image %s is for %s, not %s; choose its platform with --platform", image, platforms.Format(got), platforms.Format(want))
-	}
-	return nil
 }
 
 func extractPatchLayer(

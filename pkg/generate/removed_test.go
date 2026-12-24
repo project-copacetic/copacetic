@@ -216,10 +216,3 @@ func TestGenerateValidatesRequest(t *testing.T) {
 		})
 	}
 }
-
-func TestCheckImagePlatform(t *testing.T) {
-	arm64 := &ispec.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
-	assert.NoError(t, checkImagePlatform("app", &ispec.Platform{OS: "linux", Architecture: "arm64"}, arm64))
-	assert.NoError(t, checkImagePlatform("app", &ispec.Platform{}, arm64))
-	assert.ErrorContains(t, checkImagePlatform("app", &ispec.Platform{OS: "linux", Architecture: "amd64"}, arm64), "is for linux/amd64, not linux/arm64")
-}
