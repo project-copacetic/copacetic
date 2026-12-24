@@ -1,9 +1,11 @@
 package langmgr
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/solver/pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -324,4 +326,40 @@ func TestIgnoredToolingFailureKeepsOtherModules(t *testing.T) {
 	assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{
 		"srv/broken/go.mod": unversioned.TargetStatusFailed, "srv/a/go.mod": unversioned.TargetStatusVerified,
 	}, got)
+}
+
+// The vendored sources of a workspace are next to its go.work file.
+func TestToolingUpdatesWorkspaceVendorDirectory(t *testing.T) {
+	goMod := func(version string) []byte {
+		return []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib " + version + "\n")
+	}
+	for _, vendored := range []bool{true, false} {
+		files := map[string][]byte{
+			"/app/go.work": []byte("go 1.24.0\nuse ./svc\n"), "/app/svc/go.mod": goMod("v1.2.3"), "/workspace/go.mod": goMod("v1.2.4"),
+		}
+		if vendored {
+			files["/app/vendor/modules.txt"] = []byte("## workspace\n")
+		}
+		gm := observedTestManager(files)
+		image := llb.Image("app")
+		state, _, err := gm.InstallUpdates(t.Context(), &image, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+			Name: "example.org/lib", Type: utils.GoModules, PkgPath: "app/svc/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4",
+		}}}, false)
+		require.NoError(t, err)
+		definition, err := state.Marshal(t.Context())
+		require.NoError(t, err)
+		commands, removed := "", false
+		for _, encoded := range definition.Def {
+			var op pb.Op
+			require.NoError(t, op.UnmarshalVT(encoded))
+			if exec := op.GetExec(); exec != nil {
+				commands += exec.Meta.Cwd + ": " + strings.Join(exec.Meta.Args, " ") + "\n"
+			}
+			for _, action := range op.GetFile().GetActions() {
+				removed = removed || action.GetRm().GetPath() == "/app/vendor"
+			}
+		}
+		assert.Equal(t, vendored, strings.Contains(commands, "/app: go work vendor"), commands)
+		assert.Equal(t, vendored, removed)
+	}
 }

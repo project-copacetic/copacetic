@@ -1716,6 +1716,17 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		updated[targets[i].dir] = files
 	}
 
+	vendored, err := gm.vendorGoWorkspaces(ctx, &state, workspaces, updated, toolingImage)
+	if err != nil {
+		// The members do not match the vendored sources, so none of them can be kept.
+		log.Error(err)
+		if !ignoreErrors {
+			return currentState, goUpdateKeys(updates), err
+		}
+		return currentState, goUpdateKeys(updates), nil
+	}
+	state = vendored
+
 	log.Warn("Note: Go binaries are not automatically rebuilt in tooling container strategy. Updated go.mod/go.sum only.")
 
 	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, updated)
@@ -1726,6 +1737,50 @@ func (gm *golangManager) upgradePackagesWithTooling(
 		}
 	}
 	return &state, failed, nil
+}
+
+// vendorGoWorkspaces replaces the vendor directory next to each go.work file whose
+// members were updated. The go command refuses one that does not match them.
+func (gm *golangManager) vendorGoWorkspaces(
+	ctx context.Context, currentState *llb.State, workspaces *goWorkspaces, updated map[string]*goModuleFiles, toolingImage string,
+) (llb.State, error) {
+	state := *currentState
+	for _, root := range workspaces.order {
+		members := workspaces.byDir[root].memberDirs
+		if !slices.ContainsFunc(members, func(dir string) bool { return updated[dir] != nil }) {
+			continue
+		}
+		vendorDir := path.Join(root, "vendor")
+		modulesFile := path.Join(vendorDir, "modules.txt")
+		exists, err := common.StateFileExists(ctx, gm.config.Client, &state, gm.config.Platform, modulesFile)
+		if err != nil {
+			return llb.State{}, fmt.Errorf("failed to look for %s: %w", modulesFile, err)
+		}
+		if !exists {
+			continue
+		}
+		log.Debugf("Updating the vendor directory of the workspace at %s using tooling container", root)
+		opts := []llb.ImageOption{}
+		if gm.config.Platform != nil {
+			opts = append(opts, llb.Platform(*gm.config.Platform))
+		}
+		// The paths in go.work can be relative, so everything stays where it is.
+		tooling := llb.Image(toolingImage, opts...).AddEnv("PATH", toolingGoPath).File(
+			llb.Copy(state, path.Join(root, "go.work*"), root+"/", &llb.CopyInfo{CreateDestPath: true, AllowWildcard: true}),
+		)
+		for _, dir := range members {
+			tooling = tooling.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+		}
+		tooling = tooling.Dir(root).Run(
+			llb.Args([]string{"go", "work", "vendor"}),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
+		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, modulesFile); err != nil {
+			return llb.State{}, fmt.Errorf("failed to update the vendor directory of the workspace at %s: %w", root, err)
+		}
+		state = state.File(llb.Rm(vendorDir).Copy(tooling, vendorDir, vendorDir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+	}
+	return state, nil
 }
 
 // updateGoModuleWithTooling updates one module in a container of toolingImage. It
