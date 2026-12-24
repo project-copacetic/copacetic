@@ -645,7 +645,7 @@ func preserveReason(opts *types.Options, p *types.PatchPlatform) string {
 	case !canPatchPlatform(opts, &p.Platform):
 		return "Unsupported patch platform"
 	case opts.Report != "" && p.ReportFile != "":
-		return "Scan report has no OS information"
+		return "Scan report has no results for OS packages"
 	case opts.Report != "":
 		return "No scan report for platform"
 	default:

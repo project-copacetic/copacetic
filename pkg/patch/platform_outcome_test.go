@@ -309,6 +309,7 @@ func TestReportDirectoryOutcomes(t *testing.T) {
 		languageNoArch = `{}`
 		alpineARM64    = `{"OS":{"Family":"alpine","Name":"3.20"},"ImageConfig":{"os":"linux","architecture":"arm64"}}`
 		alpineAMD64    = `{"OS":{"Family":"alpine","Name":"3.20"},"ImageConfig":{"os":"linux","architecture":"amd64"}}`
+		debianAMD64    = `{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":"amd64"}}` // without a result for its packages
 		windowsAMD64   = `{"ImageConfig":{"os":"windows","architecture":"amd64"}}`
 	)
 	index := []v1.Platform{outcomeAMD64, outcomeARM64}
@@ -324,7 +325,8 @@ func TestReportDirectoryOutcomes(t *testing.T) {
 		{name: "report for another platform", platforms: []v1.Platform{outcomeAMD64}, reports: []string{alpineARM64}, pkgTypes: "os", wantErr: "linux/amd64 (No scan report for platform)"},
 		{name: "report for Windows", platforms: index, reports: []string{windowsAMD64}, pkgTypes: "library", wantErr: "linux/amd64 (No scan report for platform)"},
 		{name: "language-only report", platforms: index, reports: []string{languageAMD64}, pkgTypes: "os,library", examined: true},
-		{name: "language-only report for OS packages", platforms: index, reports: []string{languageAMD64}, pkgTypes: "os", wantErr: "linux/amd64 (Scan report has no OS information)"},
+		{name: "language-only report for OS packages", platforms: index, reports: []string{languageAMD64}, pkgTypes: "os", wantErr: "linux/amd64 (Scan report has no results for OS packages)"},
+		{name: "OS packages not scanned", platforms: index, reports: []string{debianAMD64}, pkgTypes: "os", wantErr: "linux/amd64 (Scan report has no results for OS packages)"},
 		{name: "unplaced report", platforms: index, reports: []string{languageNoArch}, pkgTypes: "library", wantErr: "does not state its architecture"},
 		{name: "unplaced report for a single platform", platforms: []v1.Platform{outcomeAMD64}, reports: []string{languageNoArch}, pkgTypes: "library", examined: true},
 		{name: "current image", platforms: index, reports: []string{alpineAMD64}, pkgTypes: "os", examined: true},
