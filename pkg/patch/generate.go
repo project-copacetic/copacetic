@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
@@ -38,6 +39,9 @@ func PrepareSinglePlatform(opts *types.Options) (*types.PatchPlatform, *unversio
 	updates, err = preparePatchUpdates(opts, &platform, updates)
 	if err != nil {
 		return nil, nil, err
+	}
+	if common.ReportExaminedNothing(updates, opts.PkgTypes) {
+		return nil, nil, fmt.Errorf("%w: %s", errNothingExamined, common.NoOSResults)
 	}
 	return &platform, updates, nil
 }

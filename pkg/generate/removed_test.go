@@ -206,12 +206,16 @@ func TestGenerateValidatesRequest(t *testing.T) {
 		{"report for the platform", types.Options{Platforms: []string{"linux/arm64"}, Report: report}, assert.AnError.Error()},
 		{"library without a report", types.Options{PkgTypes: utils.PkgTypeLibrary}, "require a scanner report"},
 		{"misspelled package type", types.Options{PkgTypes: "Library", Report: report}, "invalid package type 'Library'"},
+		{"OS packages not scanned", types.Options{Scanner: "trivy", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json")}, "no results for OS packages"},
 		{"default package types", types.Options{}, assert.AnError.Error()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := tt.opts
-			opts.Image, opts.Scanner = "alpine:3.20", "native"
+			opts.Image = "alpine:3.20"
+			if opts.Scanner == "" {
+				opts.Scanner = "native"
+			}
 			require.ErrorContains(t, generateWithContext(t.Context(), make(chan error, 1), &opts), tt.wantError)
 		})
 	}

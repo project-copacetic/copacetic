@@ -1466,7 +1466,7 @@ func TestBuildPatchedImageRefusesCoveredPlatformMismatch(t *testing.T) {
 	result.SetRef(reference)
 	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
 	report := filepath.Join(t.TempDir(), "linux-arm64.json")
-	require.NoError(t, os.WriteFile(report, []byte(`{}`), 0o600))
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.23"}},"Results":[{"Class":"os-pkgs","Type":"alpine"}]}`), 0o600))
 	platform := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
 
 	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{Image: "example.com/app:latest", Report: report, Scanner: "trivy"}, &platform)
@@ -1494,5 +1494,25 @@ func TestFrontendReportsUnappliedFixes(t *testing.T) {
 		}
 		require.ErrorIs(t, err, common.ErrNothingApplied)
 		require.ErrorContains(t, err, "stdlib (")
+	}
+}
+
+// A report without a result for the selected packages does not make them current.
+func TestFrontendRejectsReportWithoutOSScan(t *testing.T) {
+	for _, ignoreErrors := range []bool{false, true} {
+		result := gwclient.NewResult()
+		result.SetRef(&frontendStatePathReference{
+			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
+		})
+		front := &Frontend{client: &frontendMetadataTestClient{result: result}}
+		_, err := front.buildFromOptions(t.Context(), &types.Options{
+			Image: "example.com/app:1", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+			Scanner: "trivy", PkgTypes: utils.PkgTypeOS, IgnoreError: ignoreErrors,
+		})
+		if ignoreErrors {
+			require.NoError(t, err)
+			continue
+		}
+		require.ErrorContains(t, err, "no results for OS packages")
 	}
 }

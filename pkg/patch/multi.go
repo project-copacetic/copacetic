@@ -22,8 +22,6 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
-	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
-	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/project-copacetic/copacetic/pkg/vex"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
@@ -236,7 +234,7 @@ func patchPreparedMultiPlatformImage(
 			patchOpts.Report = ""
 		}
 		updates, reportErr := preparePatchUpdates(&patchOpts, &p, nil)
-		if reportErr == nil && reportExaminedNothing(updates, opts.PkgTypes) {
+		if reportErr == nil && common.ReportExaminedNothing(updates, opts.PkgTypes) {
 			platforms[i].ShouldPreserve = true
 			continue
 		}
@@ -629,14 +627,6 @@ func nothingExaminedError(opts *types.Options, platforms []types.PatchPlatform) 
 		reasons = append(reasons, fmt.Sprintf("%s (%s)", buildkit.FormatPlatform(platforms[i].Platform), preserveReason(opts, &platforms[i])))
 	}
 	return fmt.Errorf("%w for %s, and no output was written: %s", errNothingExamined, sourceDisplayName(opts), strings.Join(reasons, ", "))
-}
-
-// reportExaminedNothing reports whether a scan report has no information about
-// the selected package types: it names no OS, as for a language-only image, or its
-// OS packages were not scanned, and library packages were not selected.
-func reportExaminedNothing(updates *unversioned.UpdateManifest, pkgTypes string) bool {
-	return updates != nil && (strings.TrimSpace(updates.Metadata.OS.Type) == "" || updates.OSNotExamined) &&
-		len(updates.OSUpdates) == 0 && !strings.Contains(pkgTypes, utils.PkgTypeLibrary)
 }
 
 // preserveReason says why a platform was selected for preservation.

@@ -11,6 +11,18 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/utils"
 )
 
+// ReportExaminedNothing reports whether a scan report has no information about
+// the selected package types: it names no OS, as for a language-only image, or its
+// OS packages were not scanned, and library packages were not selected.
+func ReportExaminedNothing(updates *unversioned.UpdateManifest, pkgTypes string) bool {
+	return updates != nil && (strings.TrimSpace(updates.Metadata.OS.Type) == "" || updates.OSNotExamined) &&
+		len(updates.OSUpdates) == 0 && !strings.Contains(pkgTypes, utils.PkgTypeLibrary)
+}
+
+// NoOSResults explains a report for which ReportExaminedNothing is true.
+const NoOSResults = "the scan report has no results for OS packages, and only OS packages are selected; " +
+	"select the package type library to patch application dependencies"
+
 // ErrNothingApplied means that the report has fixes to install and that none of
 // them was applied, so that the image is neither patched nor up to date.
 var ErrNothingApplied = errors.New("none of the reported fixes could be applied")

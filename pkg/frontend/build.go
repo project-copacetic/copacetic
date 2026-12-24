@@ -273,6 +273,12 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 		if err != nil {
 			return llb.State{}, errors.Wrapf(err, "failed to parse vulnerability report from path: %s", opts.Report)
 		}
+		if common.ReportExaminedNothing(um, opts.PkgTypes) {
+			if !opts.IgnoreError {
+				return llb.State{}, errors.New(common.NoOSResults)
+			}
+			bklog.G(ctx).WithField("component", "copa-frontend").Warnf("The image is not patched (ignored): %s", common.NoOSResults)
+		}
 	}
 
 	var osInfo *common.OSInfo
