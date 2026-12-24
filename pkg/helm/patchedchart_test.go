@@ -22,7 +22,7 @@ func TestResolveImageValuePaths_SimpleImage(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "nginx", Tag: "1.25.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -41,7 +41,7 @@ func TestResolveImageValuePaths_RegistryPrefix(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "docker.io/library/nginx", Tag: "1.25.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -69,7 +69,7 @@ func TestResolveImageValuePaths_MultiComponent(t *testing.T) {
 		{Repository: "defaultbackend-amd64", Tag: "1.5"},
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 2)
@@ -97,7 +97,7 @@ func TestResolveImageValuePaths_ExplicitOverride(t *testing.T) {
 		"myimage": "customKey.repo-parent", // User provides the path
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, explicit)
+	paths, err := ResolveImageValuePaths(values, images, images, explicit)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -117,7 +117,7 @@ func TestResolveImageValuePaths_ExplicitAddsToDetected(t *testing.T) {
 		"nginx": "custom.path",
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, explicit)
+	paths, err := ResolveImageValuePaths(values, images, images, explicit)
 	require.NoError(t, err)
 
 	// The explicit path is added; the detected one still holds the image.
@@ -132,7 +132,7 @@ func TestResolveImageValuePaths_NoMatch(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "unknown-image", Tag: "1.0.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.Error(t, err)
 	assert.Nil(t, paths)
 }
@@ -145,7 +145,7 @@ func TestResolveImageValuePaths_RepositoryWithoutTag(t *testing.T) {
 		},
 	}
 	images := []ChartImage{{Repository: "nginx", Tag: "1.25.0"}}
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -163,7 +163,7 @@ func TestResolveImageValuePaths_ReversePrefix(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "timberio/vector", Tag: "0.53.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -415,7 +415,7 @@ func TestResolveImageValuePaths_NameSchema(t *testing.T) {
 			"name": "ghcr.io/stakater/reloader", "tag": "v1.2.1",
 		}},
 	}
-	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "ghcr.io/stakater/reloader", Tag: "v1.2.1"}}, nil)
+	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "ghcr.io/stakater/reloader", Tag: "v1.2.1"}}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, "reloader.image.name", paths[0].RepositoryPath)
@@ -426,7 +426,7 @@ func TestBuildPatchedChart_RegistryRepositorySchema(t *testing.T) {
 	images := []ChartImage{{Repository: "docker.io/bitnami/nginx", Tag: "1.0.0"}}
 	paths, err := ResolveImageValuePaths(map[string]interface{}{"image": map[string]interface{}{
 		"registry": "docker.io", "repository": "bitnami/nginx", "tag": "1.0.0",
-	}}, images, nil)
+	}}, images, images, nil)
 	require.NoError(t, err)
 
 	patched, err := BuildPatchedChart(original, ChartSourceSpec{Repository: "oci://example.com/charts"}, []ImageMapping{{
@@ -450,7 +450,7 @@ func TestResolveImageValuePaths_UsesTagToDisambiguate(t *testing.T) {
 		"first":  map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v1"}},
 		"second": map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v2"}},
 	}
-	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "example/app", Tag: "v2"}}, nil)
+	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "example/app", Tag: "v2"}}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, "second.image.repository", paths[0].RepositoryPath)
@@ -527,7 +527,7 @@ func TestResolveImageValuePaths_Locations(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			paths, err := ResolveImageValuePaths(tt.values, tt.images, tt.explicit)
+			paths, err := ResolveImageValuePaths(tt.values, tt.images, tt.images, tt.explicit)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -578,7 +578,7 @@ func TestBuildPatchedChart_ValueShapes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			paths, err := ResolveImageValuePaths(tt.values, []ChartImage{{Repository: tt.rendered, Tag: "1.0"}}, nil)
+			paths, err := ResolveImageValuePaths(tt.values, []ChartImage{{Repository: tt.rendered, Tag: "1.0"}}, nil, nil)
 			require.NoError(t, err)
 			chart, err := BuildPatchedChart(&Chart{Metadata: Metadata{Name: "app", Version: "1"}}, ChartSourceSpec{Repository: "oci://example.com/charts"},
 				[]ImageMapping{{OriginalRepo: tt.rendered, OriginalTag: "1.0", PatchedRepo: tt.patched, PatchedTag: "1.0-patched"}}, paths)
@@ -611,7 +611,7 @@ func TestVerifyWrapperImages(t *testing.T) {
 func TestBuildPatchedChart_ScalarImageSchema(t *testing.T) {
 	original := &Chart{Metadata: Metadata{APIVersion: "v2", Name: "app", Version: "1.0.0"}}
 	images := []ChartImage{{Repository: "ghcr.io/acme/app", Tag: "v1"}}
-	paths, err := ResolveImageValuePaths(map[string]interface{}{"workload": map[string]interface{}{"image": "ghcr.io/acme/app:v1"}}, images, nil)
+	paths, err := ResolveImageValuePaths(map[string]interface{}{"workload": map[string]interface{}{"image": "ghcr.io/acme/app:v1"}}, images, images, nil)
 	require.NoError(t, err)
 	patched, err := BuildPatchedChart(original, ChartSourceSpec{Repository: "oci://example.com/charts"}, []ImageMapping{{
 		OriginalRepo: "ghcr.io/acme/app", OriginalTag: "v1", PatchedRepo: "ghcr.io/acme/app", PatchedTag: "v1-patched",

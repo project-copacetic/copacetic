@@ -507,6 +507,15 @@ func TestChartRuns(t *testing.T) {
 			wantValues: values{"n": component("nginx", "1.0-patched")},
 		},
 		{
+			name: "current image tells whose place has a default tag",
+			run: &fakeRun{
+				images: []string{"nginx:1.0", "nginx:2.0"}, values: values{"a": component("nginx", ""), "b": component("nginx", "2.0")},
+				patchErr: map[string]error{"nginx:2.0": types.ErrNoUpdatesFound},
+			},
+			want:       map[string]string{"nginx:1.0": "nginx:1.0-patched", "nginx:2.0": "nginx:2.0-patched"},
+			wantValues: values{"a": component("nginx", "1.0-patched")},
+		},
+		{
 			name: "all current",
 			run: &fakeRun{
 				images: []string{"redis:7.0"}, values: values{"r": component("redis", "7.0")}, patchErr: upToDate,

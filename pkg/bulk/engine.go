@@ -281,7 +281,7 @@ func generateAndPushPatchedCharts(ctx context.Context, resolutions []chartResolu
 }
 
 func generateAndPushPatchedChart(ctx context.Context, res *chartResolution, registry string, explicitPaths map[string]string) error {
-	var changed, expected []helm.ChartImage
+	var changed, expected, rendered []helm.ChartImage
 	var mappings []helm.ImageMapping
 	seen := make(map[string]struct{}, len(res.Images))
 	for _, image := range res.Images {
@@ -289,17 +289,18 @@ func generateAndPushPatchedChart(ctx context.Context, res *chartResolution, regi
 			return fmt.Errorf("not publishing wrapper because one or more image patch jobs failed (%s)", image.source)
 		}
 		deployed := image.job.deployed()
+		rendered = append(rendered, image.rendered)
 		expected = append(expected, helm.ChartImage{Repository: deployed.repo, Tag: deployed.tag})
 		if deployed.key() == (imageRef{repo: image.rendered.Repository, tag: image.rendered.Tag}).key() {
 			log.Infof("Chart '%s' keeps %s, which has no updates", res.Spec.Name, deployed)
 			continue
 		}
 		// A chart can spell one image in several ways.
-		rendered := imageRef{repo: image.rendered.Repository, tag: image.rendered.Tag}.key()
-		if _, duplicate := seen[rendered]; duplicate {
+		name := imageRef{repo: image.rendered.Repository, tag: image.rendered.Tag}.key()
+		if _, duplicate := seen[name]; duplicate {
 			continue
 		}
-		seen[rendered] = struct{}{}
+		seen[name] = struct{}{}
 		changed = append(changed, image.rendered)
 		mappings = append(mappings, helm.ImageMapping{
 			OriginalRepo: image.rendered.Repository,
@@ -313,7 +314,7 @@ func generateAndPushPatchedChart(ctx context.Context, res *chartResolution, regi
 		return nil
 	}
 
-	valuePaths, err := helm.ResolveImageValuePaths(res.Chart.Values, changed, explicitPaths)
+	valuePaths, err := helm.ResolveImageValuePaths(res.Chart.Values, changed, rendered, explicitPaths)
 	if err != nil {
 		return err
 	}

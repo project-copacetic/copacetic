@@ -33,16 +33,17 @@ type ValuePathMapping struct {
 }
 
 // ResolveImageValuePaths finds every place in the chart values that sets one of
-// the images, which are named as the chart renders them. explicitPaths adds a
-// place, by repository, that cannot be detected.
-func ResolveImageValuePaths(chartValues map[string]interface{}, images []ChartImage, explicitPaths map[string]string) ([]ValuePathMapping, error) {
+// the images, which are named as the chart renders them. rendered are all images of
+// the chart: a place with the tag of another one does not belong to an image.
+// explicitPaths adds a place, by repository, that cannot be detected.
+func ResolveImageValuePaths(chartValues map[string]interface{}, images, rendered []ChartImage, explicitPaths map[string]string) ([]ValuePathMapping, error) {
 	candidates := findRepositoryPaths(chartValues, "")
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].path < candidates[j].path })
 	result := make([]ValuePathMapping, 0, len(images))
 	owners := make(map[string]string)
 	for _, image := range images {
 		imageRef := image.Repository + ":" + image.Tag
-		otherTags := otherRenderedTags(images, image)
+		otherTags := otherRenderedTags(rendered, image)
 		locations, exact := imageLocations(candidates, image, otherTags)
 		if path, found := matchRepositoryKey(image.Repository, explicitPaths); found {
 			explicit, detected := candidateAtPath(candidates, path)
