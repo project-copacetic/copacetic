@@ -652,6 +652,12 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 		},
 	}
 
+	// OS packages were scanned without a finding. The library finding is left out.
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":"amd64"}},`+
+		`"Results":[{"Class":"os-pkgs","Type":"debian"},{"Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":`+
+		`[{"VulnerabilityID":"CVE-1","PkgName":"requests","InstalledVersion":"2.31.0","FixedVersion":"2.31.1"}]}]}`), 0o600))
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bkNewClient = tt.newClient
@@ -659,7 +665,7 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 				context.Background(),
 				&types.Options{
 					Image:             "localhost:65535/test-image:latest",
-					Report:            filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+					Report:            report,
 					Scanner:           "trivy",
 					PkgTypes:          utils.PkgTypeOS,
 					LibraryPatchLevel: utils.PatchTypePatch,
@@ -675,6 +681,17 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 			assert.Equal(t, result.OriginalRef.String(), result.PatchedRef.String())
 		})
 	}
+}
+
+// Trivy names the distribution also when it scanned only libraries.
+func TestPatchSingleArchImageRejectsReportWithoutOSScan(t *testing.T) {
+	opts := &types.Options{
+		Image: "localhost:65535/test-image:latest", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+		Scanner: "trivy", PkgTypes: utils.PkgTypeOS, LibraryPatchLevel: utils.PatchTypePatch,
+	}
+	_, err := patchSingleArchImage(t.Context(), opts, types.PatchPlatform{Platform: v1.Platform{OS: LINUX, Architecture: "amd64"}}, false, nil)
+	require.ErrorIs(t, err, errNothingExamined)
+	require.ErrorContains(t, err, "no results for OS packages")
 }
 
 // A finding whose only fix the patch level rules out leaves nothing to install.

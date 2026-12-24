@@ -140,8 +140,12 @@ func outcomeOptions(image string) *types.Options {
 
 func outcomeReport(t *testing.T, dir, file, metadata string) {
 	t.Helper()
+	scannedOS := ""
+	if strings.Contains(metadata, `"Family":"alpine"`) {
+		scannedOS = `{"Class":"os-pkgs","Type":"alpine"},`
+	}
 	require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(`{"SchemaVersion":2,"ArtifactType":"container_image","Metadata":`+metadata+`,
-		"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app","Vulnerabilities":[{
+		"Results":[`+scannedOS+`{"Class":"lang-pkgs","Type":"gobinary","Target":"app","Vulnerabilities":[{
 			"VulnerabilityID":"CVE-1","PkgName":"golang.org/x/net","InstalledVersion":"v0.1.0","FixedVersion":"0.2.0"}]}]}`), 0o600))
 }
 

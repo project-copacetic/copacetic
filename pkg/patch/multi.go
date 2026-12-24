@@ -632,10 +632,10 @@ func nothingExaminedError(opts *types.Options, platforms []types.PatchPlatform) 
 }
 
 // reportExaminedNothing reports whether a scan report has no information about
-// the selected package types: it names no OS, as for a language-only image,
-// and library packages were not selected.
+// the selected package types: it names no OS, as for a language-only image, or its
+// OS packages were not scanned, and library packages were not selected.
 func reportExaminedNothing(updates *unversioned.UpdateManifest, pkgTypes string) bool {
-	return updates != nil && strings.TrimSpace(updates.Metadata.OS.Type) == "" &&
+	return updates != nil && (strings.TrimSpace(updates.Metadata.OS.Type) == "" || updates.OSNotExamined) &&
 		len(updates.OSUpdates) == 0 && !strings.Contains(pkgTypes, utils.PkgTypeLibrary)
 }
 

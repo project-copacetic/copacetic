@@ -196,7 +196,7 @@ func patchSingleArchImageWithSourceAndUpdates(
 	}
 
 	if reportExaminedNothing(updates, opts.PkgTypes) {
-		return nil, fmt.Errorf("%w: the scan report has no OS information, and only OS packages are selected; "+
+		return nil, fmt.Errorf("%w: the scan report has no results for OS packages, and only OS packages are selected; "+
 			"use --pkg-types library to patch application dependencies", errNothingExamined)
 	}
 
