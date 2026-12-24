@@ -668,13 +668,18 @@ func mayBePlatformTag(tag, base string) bool {
 	if !ok {
 		return false
 	}
-	// A hyphen can belong to the architecture, as in x86-64, or precede a variant.
-	for _, name := range []string{suffix, strings.Replace(suffix, "-", "/", 1)} {
-		if platform, err := platforms.Parse(linuxOS + "/" + name); err == nil && patch.PatchesPlatform(&platform) {
-			return true
+	// A hyphen can belong to the architecture, as in x86-64, or precede a variant, as
+	// the last one in x86-64-v2 does.
+	names := []string{suffix}
+	for i, c := range suffix {
+		if c == '-' {
+			names = append(names, suffix[:i]+"/"+suffix[i+1:])
 		}
 	}
-	return false
+	return slices.ContainsFunc(names, func(name string) bool {
+		platform, err := platforms.Parse(linuxOS + "/" + name)
+		return err == nil && patch.PatchesPlatform(&platform)
+	})
 }
 
 // forEachPendingJob runs fn for every job that has no outcome yet.

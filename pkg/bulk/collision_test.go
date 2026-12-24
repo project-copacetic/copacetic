@@ -231,3 +231,12 @@ func TestSourceReportScope(t *testing.T) {
 		})
 	}
 }
+
+func TestMayBePlatformTag(t *testing.T) {
+	for tag, want := range map[string]bool{
+		"7.0-amd64": true, "7.0-x86_64": true, "7.0-x86-64": true, "7.0-x86-64-v2": true, "7.0-amd64-v3": true, "7.0-arm-v7": true, "7.0-aarch64": true,
+		"7.0": false, "7.0-alpine": false, "7.0-patched-1": false, "7.0-windows-amd64": false, "7.01-amd64": false, "7.0-mips64le": false,
+	} {
+		assert.Equal(t, want, mayBePlatformTag(tag, "7.0"), tag)
+	}
+}
