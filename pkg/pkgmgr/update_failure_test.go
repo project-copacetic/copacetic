@@ -396,7 +396,9 @@ func TestRPMChrootUpdateCommand(t *testing.T) {
 		{name: "ignored failure with nothing to do", upgrade: nothing + "; exit 106", ignoreErrors: true, updated: true, logged: true},
 		{name: "repository skipped", upgrade: nothing, strictCheck: "exit 1", fails: true, dnfOnly: true},
 		{name: "ignored skipped repository", upgrade: nothing, strictCheck: "exit 1", ignoreErrors: true, updated: true, logged: true, dnfOnly: true},
-		{name: "updates that cannot be installed", upgrade: nothing, strictCheck: "exit 100", dnfOnly: true},
+		{name: "updates that cannot be installed", upgrade: nothing, strictCheck: "echo curl; exit 100", fails: true, dnfOnly: true},
+		{name: "ignored updates that cannot be installed", upgrade: nothing, strictCheck: "exit 100", ignoreErrors: true, updated: true, logged: true, dnfOnly: true},
+		{name: "every repository is current", upgrade: nothing, strictCheck: "exit 0", dnfOnly: true},
 	}
 	for _, tool := range []string{"zypper", "dnf"} {
 		for _, tt := range tests {

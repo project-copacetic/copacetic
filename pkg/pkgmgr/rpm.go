@@ -1173,12 +1173,13 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 	checkRepos := ""
 	if updates == nil {
 		// dnf also has nothing to do when it skipped an unavailable repository.
-		// check-update exits with 100 for updates that cannot be installed.
+		// check-update exits with 100 if there are updates that upgrade left out.
 		checkRepos = `
                 if [ "$status" -eq 0 ] && echo "$output" | grep -q "Nothing to do"; then
                     check_output=$(target_dnf -q ` + dnfStrictRepos + ` check-update 2>&1)
                     check_status=$?
-                    if [ "$check_status" -ne 0 ] && [ "$check_status" -ne 100 ]; then
+                    if [ "$check_status" -ne 0 ]; then
+                        if [ "$check_status" -eq 100 ]; then echo "These updates are available but cannot be installed:"; fi
                         echo "$check_output"
                         output=$check_output
                         status=$check_status
