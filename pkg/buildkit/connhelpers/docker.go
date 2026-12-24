@@ -15,10 +15,12 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/cpuguy83/go-docker/transport"
 	"github.com/cpuguy83/go-docker/version"
+	dockerconfig "github.com/docker/cli/cli/config"
+	dockercontext "github.com/docker/cli/cli/context/docker"
+	"github.com/docker/cli/cli/context/store"
 	"github.com/moby/buildkit/client/connhelper"
 	dockerclient "github.com/moby/moby/client"
 	log "github.com/sirupsen/logrus"
@@ -73,48 +75,70 @@ func getDockerTransport(addr string) (transport.Doer, error) {
 	return transport.FromConnectionString(addr)
 }
 
-// dockerContextKey holds the environment that selects a docker context.
-type dockerContextKey struct{ context, config, home, path string }
-
-var (
-	dockerContextMu    sync.Mutex
-	dockerContextAddrs = map[dockerContextKey]string{}
-)
-
 // NewDockerClient returns a client for the daemon the docker CLI would use:
 // DOCKER_HOST, then DOCKER_CONTEXT, then the current docker context. Image
 // lookups and image loading must both use it, so that they mean one image store.
 func NewDockerClient() (*dockerclient.Client, error) {
-	opts := []dockerclient.Opt{dockerclient.FromEnv}
 	if os.Getenv(dockerclient.EnvOverrideHost) == "" {
-		if addr := currentDockerContextAddr(); addr != "" {
-			opts = append(opts, dockerclient.WithHost(addr))
+		opts, err := dockerContextOpts()
+		if err != nil {
+			return nil, err
+		}
+		if opts != nil {
+			return dockerclient.New(opts...)
 		}
 	}
-	return dockerclient.New(opts...)
+	return dockerclient.New(dockerclient.FromEnv)
 }
 
-// currentDockerContextAddr returns the endpoint of the selected docker context,
-// or "" for the default endpoint. It asks the docker CLI once per environment,
-// so every lookup in a run agrees and does not start another process.
-func currentDockerContextAddr() string {
-	key := dockerContextKey{os.Getenv("DOCKER_CONTEXT"), os.Getenv("DOCKER_CONFIG"), os.Getenv("HOME"), os.Getenv("PATH")}
-	dockerContextMu.Lock()
-	defer dockerContextMu.Unlock()
-	if addr, ok := dockerContextAddrs[key]; ok {
-		return addr
+// dockerContextOpts returns the client options of the selected docker context, with
+// its TLS certificates or SSH connection, or nil for the default context. Another
+// daemon can have a different image of the same name, so a context that cannot be
+// used is an error, as for the docker CLI.
+func dockerContextOpts() ([]dockerclient.Opt, error) {
+	dir := os.Getenv(dockerconfig.EnvOverrideConfigDir)
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.WithError(err).Debug("Cannot find the docker configuration, using the default docker endpoint")
+			return nil, nil
+		}
+		dir = filepath.Join(home, ".docker")
 	}
-	addr, err := AddrFromDockerContext()
-	switch {
-	case err == nil || errors.Is(err, errNoDockerContext):
-	case errors.Is(err, exec.ErrNotFound) && key.context == "":
-		// Without the docker CLI only the default endpoint is known.
-		log.WithError(err).Debug("Cannot read the docker context, using the default docker endpoint")
-	default:
-		log.WithError(err).Error("Error loading docker context, falling back to the default docker endpoint")
+	name := os.Getenv("DOCKER_CONTEXT")
+	if name == "" {
+		config, err := dockerconfig.Load(dir)
+		if err != nil {
+			log.WithError(err).Warn("Cannot read the docker configuration, using the default docker endpoint")
+			return nil, nil
+		}
+		name = config.CurrentContext
 	}
-	dockerContextAddrs[key] = addr
-	return addr
+	if name == "" || name == "default" {
+		return nil, nil
+	}
+
+	contexts := store.New(filepath.Join(dir, "contexts"), store.NewConfig(
+		func() any { return &map[string]any{} },
+		store.EndpointTypeGetter(dockercontext.DockerEndpoint, func() any { return &dockercontext.EndpointMeta{} }),
+	))
+	metadata, err := contexts.GetMetadata(name)
+	if err != nil {
+		return nil, fmt.Errorf("docker context %q: %w", name, err)
+	}
+	meta, err := dockercontext.EndpointFromContext(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("docker context %q: %w", name, err)
+	}
+	endpoint, err := dockercontext.WithTLSData(contexts, name, meta)
+	if err != nil {
+		return nil, fmt.Errorf("docker context %q: %w", name, err)
+	}
+	opts, err := endpoint.ClientOpts()
+	if err != nil {
+		return nil, fmt.Errorf("docker context %q: %w", name, err)
+	}
+	return opts, nil
 }
 
 var errNoDockerContext = fmt.Errorf("no docker context found")
