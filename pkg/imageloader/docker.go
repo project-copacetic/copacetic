@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	dockerClient "github.com/moby/moby/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
@@ -23,21 +22,7 @@ type dockerAPIClient interface {
 type dockerLoader struct{ cli dockerAPIClient }
 
 func probeDocker(ctx context.Context) (Loader, bool) {
-	opts := []dockerClient.Opt{
-		dockerClient.FromEnv,
-	}
-
-	// If DOCKER_HOST is not set, try to resolve from docker context
-	if os.Getenv(dockerClient.EnvOverrideHost) == "" {
-		addr, err := connhelpers.AddrFromDockerContext()
-		if err != nil {
-			log.WithError(err).Error("Error loading docker context, falling back to env")
-		} else if addr != "" {
-			opts = append(opts, dockerClient.WithHost(addr))
-		}
-	}
-
-	cli, err := dockerClient.New(opts...)
+	cli, err := connhelpers.NewDockerClient()
 	if err != nil {
 		return nil, false
 	}

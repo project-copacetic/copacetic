@@ -181,6 +181,7 @@ func getPlatformDescriptorFromManifest(
 	}
 
 	var desc *remote.Descriptor
+	fromDaemon := false
 
 	// Prefer the local image store: when the daemon exposes per-platform manifest
 	// entries (multi-platform image store), we can return the matching platform's
@@ -258,6 +259,7 @@ func getPlatformDescriptorFromManifest(
 			}
 			log.Debugf("Successfully fetched descriptor from remote registry for %s", imageRef)
 		} else {
+			fromDaemon = true
 			log.Debugf("Successfully fetched descriptor from local daemon for %s", imageRef)
 		}
 	}
@@ -280,11 +282,16 @@ func getPlatformDescriptorFromManifest(
 	} else {
 		// Captured platform sources are immutable child manifests. Their
 		// platform is in the config, not in a parent index descriptor.
-		img, err := desc.Image()
+		var img v1.Image
+		if fromDaemon {
+			img, err = buildkit.LocalDaemonImage(ctx, ref)
+		} else {
+			img, err = desc.Image()
+		}
 		if err != nil {
 			return nil, fmt.Errorf("error getting platform image: %w", err)
 		}
-		config, err := img.ConfigFile()
+		config, err := buildkit.ImageConfigFile(img)
 		if err != nil {
 			return nil, fmt.Errorf("error getting platform image config: %w", err)
 		}

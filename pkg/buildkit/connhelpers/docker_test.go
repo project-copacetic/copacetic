@@ -2,12 +2,16 @@ package connhelpers
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/moby/buildkit/client/connhelper"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,6 +68,87 @@ func TestGetDockerTransport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A name that is not a docker context must not lose the given address.
+func TestGetDockerTransportKeepsGivenAddress(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	_, err := getDockerTransport("/copa-test/docker.sock")
+	require.NoError(t, err, "docker:///path names the daemon's socket")
+	_, err = getDockerTransport("no-such-context")
+	require.ErrorContains(t, err, `"no-such-context"`)
+}
+
+// Lookups and loading use the endpoint that the docker CLI would use.
+func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
+	config := t.TempDir()
+	hosts := map[string]string{"current": "tcp://current:2375", "selected": "tcp://selected:2375", "remote": "ssh://user@remote"}
+	for name, host := range hosts {
+		dir := filepath.Join(config, "contexts", "meta", digest.FromString(name).Encoded())
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "meta.json"),
+			fmt.Appendf(nil, `{"Name":%q,"Metadata":{},"Endpoints":{"docker":{"Host":%q}}}`, name, host), 0o600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(config, "config.json"), []byte(`{"currentContext":"current"}`), 0o600))
+	copied := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(copied, "config.json"), []byte(`{"currentContext":"desktop-linux"}`), 0o600))
+	for _, tc := range []struct{ name, host, context, config, path, want, wantErr string }{
+		{name: "current context", config: config, path: os.Getenv("PATH"), want: "tcp://current:2375"},
+		{name: "DOCKER_CONTEXT", context: "selected", config: config, path: os.Getenv("PATH"), want: "tcp://selected:2375"},
+		{name: "DOCKER_HOST wins", host: "tcp://host:2375", context: "selected", config: config, path: os.Getenv("PATH"), want: "tcp://host:2375"},
+		{name: "default context", config: t.TempDir(), path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
+		{name: "no docker CLI", config: config, path: t.TempDir(), want: "tcp://current:2375"},
+		{name: "SSH context", context: "remote", config: config, path: os.Getenv("PATH"), want: "http://docker.example.com"},
+		{name: "default context by name", context: "default", config: config, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
+		{name: "missing current context", config: copied, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
+		{name: "missing context", context: "missing", config: config, path: os.Getenv("PATH"), wantErr: `docker context "missing"`},
+		{name: "DOCKER_HOST with a missing context", host: "tcp://host:2375", context: "missing", config: config, path: os.Getenv("PATH"), want: "tcp://host:2375"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DOCKER_HOST", tc.host)
+			t.Setenv("DOCKER_CONTEXT", tc.context)
+			t.Setenv("DOCKER_CONFIG", tc.config)
+			t.Setenv("PATH", tc.path)
+			cli, err := NewDockerClient()
+			assert.Equal(t, err == nil, CheckDockerContext() == nil)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			defer cli.Close()
+			assert.Equal(t, tc.want, cli.DaemonHost())
+		})
+	}
+}
+
+// A context's certificates belong to its endpoint.
+func TestNewDockerClientUsesContextTLS(t *testing.T) {
+	daemon := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Api-Version", "1.49")
+	}))
+	defer daemon.Close()
+	config, id := t.TempDir(), digest.FromString("tls").Encoded()
+	metadata, certificates := filepath.Join(config, "contexts", "meta", id), filepath.Join(config, "contexts", "tls", id, "docker")
+	require.NoError(t, os.MkdirAll(metadata, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(metadata, "meta.json"),
+		fmt.Appendf(nil, `{"Name":"tls","Metadata":{},"Endpoints":{"docker":{"Host":%q}}}`, "tcp://"+daemon.Listener.Addr().String()), 0o600))
+	t.Setenv("DOCKER_HOST", "")
+	t.Setenv("DOCKER_CONTEXT", "tls")
+	t.Setenv("DOCKER_CONFIG", config)
+
+	ping := func() error {
+		cli, err := NewDockerClient()
+		require.NoError(t, err)
+		defer cli.Close()
+		_, err = cli.Ping(t.Context(), dockerclient.PingOptions{})
+		return err
+	}
+	require.Error(t, ping(), "the daemon only speaks TLS")
+	require.NoError(t, os.MkdirAll(certificates, 0o755))
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: daemon.Certificate().Raw})
+	require.NoError(t, os.WriteFile(filepath.Join(certificates, "ca.pem"), ca, 0o600))
+	require.NoError(t, ping())
 }
 
 func TestAddrFromContext(t *testing.T) {

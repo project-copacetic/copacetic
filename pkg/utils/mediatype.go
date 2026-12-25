@@ -12,6 +12,7 @@ import (
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	mobyimage "github.com/moby/moby/api/types/image"
 	dockerClient "github.com/moby/moby/client"
+	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
 	"github.com/project-copacetic/copacetic/pkg/imageloader"
 	log "github.com/sirupsen/logrus"
 )
@@ -20,9 +21,7 @@ import (
 var (
 	remoteGet = remote.Get
 	newClient = func() (dockerClient.APIClient, error) {
-		return dockerClient.New(
-			dockerClient.FromEnv,
-		)
+		return connhelpers.NewDockerClient()
 	}
 )
 
