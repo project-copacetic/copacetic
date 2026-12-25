@@ -35,6 +35,7 @@ func TestIsValidAPKVersion(t *testing.T) {
 		{"valid version", args{"1.0"}, true},
 		{"invalid version", args{"a.b"}, false},
 		{"valid version with suffix", args{"1.0-r0"}, true},
+		{"empty version", args{""}, false},
 		{"invalid version with suffix", args{"1.0-rx"}, false},
 	}
 	for _, tt := range tests {
@@ -200,6 +201,29 @@ func TestValidateAPKPackageVersions(t *testing.T) {
 			cmp:          apkComparer,
 			resultsBytes: apkEmpty,
 			ignoreErrors: false,
+		},
+		{
+			name: "names that extend another name",
+			updates: []unversioned.UpdatePackage{
+				{Name: "gtk", InstalledVersion: "0.9-r0", FixedVersion: "1.0-r0"},
+				{Name: "gtk+3.0", InstalledVersion: "3.24.42-r0", FixedVersion: "3.24.43-r0"},
+				{Name: "webkit2gtk", InstalledVersion: "4.1.0-r0", FixedVersion: "4.1.1-r0"},
+				{Name: "webkit2gtk-4.1", InstalledVersion: "2.44.0-r0", FixedVersion: "2.44.1-r1"},
+			},
+			cmp:             apkComparer,
+			resultsBytes:    []byte("gtk-1.0-r0\ngtk+3.0-3.24.43-r0\nwebkit2gtk-4.1-2.44.1-r1\nwebkit2gtk-4.1.1-r0\n"),
+			expectedErrPkgs: []string(nil),
+		},
+		{
+			name: "missing package is not matched by a longer name",
+			updates: []unversioned.UpdatePackage{
+				{Name: "webkit2gtk", InstalledVersion: "2.0-r0", FixedVersion: "2.1-r0"},
+				{Name: "webkit2gtk-4.1", InstalledVersion: "2.44.0-r0", FixedVersion: "2.44.1-r1"},
+			},
+			cmp:             apkComparer,
+			resultsBytes:    []byte("webkit2gtk-4.1-2.44.1-r1\n"),
+			expectedError:   "installed package webkit2gtk was not present in the patch result",
+			expectedErrPkgs: []string{"webkit2gtk"},
 		},
 		{
 			name:         "already current package needs no archive",
