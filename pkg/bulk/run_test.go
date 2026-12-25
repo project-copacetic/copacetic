@@ -319,27 +319,44 @@ images: [{name: ubi, image: quay.io/ubi, tags: {strategy: list, list: ["9.4"]}}]
 	}
 }
 
-// The base tag itself can be another source's image, such as a mirror of it.
+// An existing image under the target's name can come from another source, because the
+// target registry keeps only the last part of a repository.
 func TestBulkDoesNotSkipForAnotherSourcesImage(t *testing.T) {
-	report := filepath.Join(t.TempDir(), "report.json")
-	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"ghcr.io/me/redis:7.0","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
-		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
-	for recorded, want := range map[string]map[string]string{
-		"team-a/redis:7.0": {},
-		"team-b/redis:7.0": {"team-a/redis:7.0": "ghcr.io/me/redis:7.0-1"},
-		"":                 {"team-a/redis:7.0": "ghcr.io/me/redis:7.0-1"},
+	const byDigest = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tt := range []struct {
+		suffix, recorded string
+		skipped          bool
+	}{
+		{suffix: "", recorded: "team-a/redis:7.0", skipped: true},
+		{suffix: "", recorded: "team-b/redis:7.0"},
+		{suffix: "", recorded: ""},
+		{suffix: "", recorded: "team-a/redis" + byDigest}, // could be made from another tag
+		{suffix: "-patched", recorded: "team-a/redis:7.0", skipped: true},
+		{suffix: "-patched", recorded: "team-b/redis:7.0"},
+		{suffix: "-patched", recorded: "docker.io/team-a/redis" + byDigest, skipped: true},
+		{suffix: "-patched", recorded: "team-b/redis" + byDigest},
 	} {
-		run := &fakeRun{
-			platforms: map[string][]string{"team-a/redis:7.0": {"amd64"}},
-			tags:      map[string][]string{"ghcr.io/me/redis": {"7.0"}},
-			recorded:  map[string][]string{"ghcr.io/me/redis:7.0": strings.Fields(recorded)},
-		}
-		run.install(t)
-		require.NoError(t, runBulk(t, `
-target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}"}
+		t.Run(tt.suffix+" "+tt.recorded, func(t *testing.T) {
+			existing := "7.0" + tt.suffix
+			report := filepath.Join(t.TempDir(), "report.json")
+			require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"ghcr.io/me/redis:`+existing+`","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
+				`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
+			run := &fakeRun{
+				platforms: map[string][]string{"team-a/redis:7.0": {"amd64"}},
+				tags:      map[string][]string{"ghcr.io/me/redis": {existing}},
+				recorded:  map[string][]string{"ghcr.io/me/redis:" + existing: strings.Fields(tt.recorded)},
+			}
+			run.install(t)
+			require.NoError(t, runBulk(t, `
+target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}`+tt.suffix+`"}
 images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
 `, &types.Options{Push: true, Report: report, Scanner: "trivy", PkgTypes: "os"}))
-		assert.Equal(t, want, run.patched(), recorded)
+			want := map[string]string{"team-a/redis:7.0": "ghcr.io/me/redis:" + existing + "-1"}
+			if tt.skipped {
+				want = map[string]string{}
+			}
+			assert.Equal(t, want, run.patched())
+		})
 	}
 }
 

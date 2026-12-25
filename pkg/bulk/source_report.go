@@ -156,6 +156,9 @@ func findPatchTargets(ctx context.Context, image string, selected []string) (pat
 		if err != nil {
 			return patchTargets{}, fmt.Errorf("parse platform %q: %w", platform, err)
 		}
+		if !patch.PatchesPlatform(&parsed) {
+			return patchTargets{}, fmt.Errorf("platform %q is not supported", platform)
+		}
 		names = append(names, platformName(&parsed))
 	}
 	for i := range discovered {

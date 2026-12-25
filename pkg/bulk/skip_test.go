@@ -776,6 +776,7 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 		{name: "one of two, unnamed", image: two, reports: []string{noPlatform}},
 		{name: "both", image: two, reports: []string{amd64, arm64}, want: true},
 		{name: "the selected one", image: two, reports: []string{amd64}, selected: []string{"linux/amd64"}, want: true},
+		{name: "unsupported platform selected", image: append([]types.PatchPlatform{platform("windows", "amd64")}, one...), reports: []string{amd64}, selected: []string{"linux/amd64", "windows/amd64"}},
 		{name: "another than selected", image: two, reports: []string{amd64}, selected: []string{"linux/arm64/v8"}},
 		{name: "one of two selected", image: two, reports: []string{amd64}, selected: []string{"linux/amd64", "linux/arm64"}},
 		{name: "selected platform is missing", image: two, reports: []string{amd64}, selected: []string{"linux/s390x"}},

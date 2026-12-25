@@ -21,6 +21,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/patch"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -131,22 +132,30 @@ func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string)
 	return result, nil
 }
 
-// revisionCheck returns nil if the spelling "<base>-N" proves that a tag is a
-// revision of the job's output. A target template that ends in the source tag
-// gives the output of source tag "<source>-N" the same spelling, so then only
-// the source recorded in the image tells them apart.
+// revisionCheck returns nil if the name of an existing image alone proves that it is
+// a patched image of the job's source. A target registry keeps only the last part of
+// the source's repository, and tags can be ambiguous as well (see sharesTagNames).
+// Then only the source recorded in the image tells.
 func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) {
-	const revision = "-1"
-	other, err := resolveTargetTag(j.target, j.source.tag+revision)
-	if err == nil && other != j.base.tag+revision {
+	if !j.sharesTagNames() && helm.CanonicalRepository(j.base.repo) == helm.CanonicalRepository(j.source.repo) {
 		return nil
 	}
 	return func(tag string) (bool, error) { return madeFromSource(ctx, j, tag) }
 }
 
+// sharesTagNames reports whether the output of another source tag can have the name of
+// a revision of the job's output. A target template that ends in the source tag gives
+// "<base>-N" also to source tag "<source>-N".
+func (j *patchJob) sharesTagNames() bool {
+	const revision = "-1"
+	other, err := resolveTargetTag(j.target, j.source.tag+revision)
+	return err != nil || other == j.base.tag+revision
+}
+
 // madeFromSource reports whether the image with tag in the job's target repository
 // records the job's source as the image it was made from. The platforms of an index
 // that record another source belong to that one, so the tag is not the job's alone.
+// The source can be recorded by digest only, which does not say which tag it had.
 func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) {
 	recorded, err := recordedBaseImages(ctx, imageRef{repo: j.base.repo, tag: tag}.String())
 	if err != nil {
@@ -158,7 +167,10 @@ func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) 
 			return true
 		}
 		tagged, ok := named.(reference.Tagged)
-		return !ok || imageRef{repo: named.Name(), tag: tagged.Tag()}.key() != j.source.key()
+		if !ok {
+			return j.sharesTagNames() || helm.CanonicalRepository(named.Name()) != helm.CanonicalRepository(j.source.repo)
+		}
+		return imageRef{repo: named.Name(), tag: tagged.Tag()}.key() != j.source.key()
 	}), nil
 }
 

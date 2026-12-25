@@ -313,6 +313,8 @@ This works with custom tag templates too (e.g., `{{ .SourceTag }}-fixed` → `1.
 
 With a template that ends in the source tag, such as `{{ .SourceTag }}`, a tag like `9.4-1123` can be a re-patch of `9.4` or the output of a source tag `9.4-1123`. Copa then counts it as a re-patch only if the image records `9.4` as its source. A new patch never reuses an existing tag.
 
+With `target.registry`, images with the same name from different namespaces share a repository. Copa therefore counts an existing tag there as a patched image of the job only if the image records the job's source.
+
 ### Example Output
 
 ```
