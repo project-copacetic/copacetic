@@ -47,8 +47,7 @@ type Options struct {
 	OCISource           *ocilayout.Source
 
 	// Update information
-	Updates          *unversioned.UpdateManifest
-	ValidatedUpdates *unversioned.UpdateManifest
+	Updates *unversioned.UpdateManifest
 
 	// Working environment
 	WorkingFolder string
@@ -77,9 +76,9 @@ type Result struct {
 	// Package manager information
 	PackageType             string
 	ErroredPackages         []string
-	OSErroredPackages       []string // ErroredPackages from the OS package manager
-	LangErroredPackages     []string // ErroredPackages from language managers
-	ValidatedUpdates        []unversioned.UpdatePackage
+	OSErroredPackages       []string                    // ErroredPackages from the OS package manager
+	LangErroredPackages     []string                    // ErroredPackages from language managers
+	ValidatedUpdates        *unversioned.UpdateManifest // Updates the patch verified (nil without a report)
 	LangTargetOutcomes      []unversioned.TargetOutcome
 	LangOutcomePackageTypes []string
 	Annotations             map[string]string
@@ -185,11 +184,11 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// Determine if we need OS-level patching or language-only patching.
 	// Language-only mode applies when the report has lang updates but no OS updates
 	// (common for scratch/distroless/busybox Go binary images).
-	langOnlyMode := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) > 0
+	langOnlyMode := updates != nil && !unversioned.HasFixes(updates.OSUpdates) && len(updates.LangUpdates) > 0
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
-	var osErrPkgs, langErrPkgs []string
+	var osErrPkgs, osApplied, langErrPkgs []string
 
 	if langOnlyMode {
 		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
@@ -208,13 +207,14 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			trySendError(opts.ErrorChannel, installErr)
 			return nil, installErr
 		}
+		osApplied = pkgmgr.AppliedPackages(manager)
 	}
 
 	// For normal Docker export, continue with solving but preserve states
 	// Handle Language Specific Updates
 	var langTargetOutcomes []unversioned.TargetOutcome
 	var langOutcomePackageTypes []string
-	if updates != nil && len(updates.LangUpdates) > 0 {
+	if updates != nil && unversioned.HasFixes(updates.LangUpdates) {
 		languageManagers := langmgr.GetLanguageManagers(config, workingFolder, updates, opts.ToolchainPatchLevel, opts.GoVCSURL, opts.ImageName)
 		var langErrPkgsFromAllManagers []string
 		var combinedLangError error
@@ -229,10 +229,9 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 
 			// Call InstallUpdates on the individual language manager instance
 			newState, tempErrPkgs, tempErr = individualLangManager.InstallUpdates(ctx, currentProcessingState, updates, ignoreError)
-			if outcomes, handledTypes := langmgr.TargetOutcomesFromManager(individualLangManager); len(handledTypes) > 0 {
-				langTargetOutcomes = append(langTargetOutcomes, outcomes...)
-				langOutcomePackageTypes = append(langOutcomePackageTypes, handledTypes...)
-			}
+			outcomes, handledTypes := langmgr.TargetOutcomesFromManager(individualLangManager)
+			langTargetOutcomes = append(langTargetOutcomes, outcomes...)
+			langOutcomePackageTypes = append(langOutcomePackageTypes, handledTypes...)
 
 			if tempErr != nil {
 				log.Errorf("Error applying updates with language manager %T: %v", individualLangManager, tempErr)
@@ -272,6 +271,15 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 	// Merge OS-level error packages with language-level error packages.
 	errPkgs := utils.DeduplicateStringSlice(append(slices.Clone(osErrPkgs), langErrPkgs...))
 
+	installed := &common.InstallResult{
+		OSErrored: osErrPkgs, OSApplied: osApplied, LangErrored: langErrPkgs,
+		Outcomes: langTargetOutcomes, OutcomePackageTypes: langOutcomePackageTypes,
+	}
+	if err := installed.CheckApplied(updates); err != nil {
+		trySendError(opts.ErrorChannel, err)
+		return nil, err
+	}
+
 	// A re-patch keeps the original's layers and one layer with every patch.
 	squashed, err := buildkit.SafeSquashRepatch(ctx, c, config, patchedImageState)
 	if err != nil {
@@ -303,6 +311,8 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		return nil, err
 	}
 
+	validatedUpdates := validatedUpdateManifest(updates, osErrPkgs, langErrPkgs, langTargetOutcomes, langOutcomePackageTypes)
+
 	// If ReturnState is true, return the state without solving
 	if opts.ReturnState {
 		return &Result{
@@ -311,7 +321,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			ErroredPackages:         errPkgs,
 			OSErroredPackages:       osErrPkgs,
 			LangErroredPackages:     langErrPkgs,
-			ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
+			ValidatedUpdates:        validatedUpdates,
 			LangTargetOutcomes:      langTargetOutcomes,
 			LangOutcomePackageTypes: langOutcomePackageTypes,
 			Annotations:             resultAnnotations,
@@ -355,7 +365,7 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		ErroredPackages:         errPkgs,
 		OSErroredPackages:       osErrPkgs,
 		LangErroredPackages:     langErrPkgs,
-		ValidatedUpdates:        getValidatedUpdates(opts.Updates, errPkgs),
+		ValidatedUpdates:        validatedUpdates,
 		LangTargetOutcomes:      langTargetOutcomes,
 		LangOutcomePackageTypes: langOutcomePackageTypes,
 		Annotations:             resultAnnotations,
@@ -497,19 +507,6 @@ func addResultAnnotations(result *gwclient.Result, annotations map[string]string
 	}
 }
 
-// getValidatedUpdates extracts validated updates (excluding errored packages).
-func getValidatedUpdates(updates *unversioned.UpdateManifest, errPkgs []string) []unversioned.UpdatePackage {
-	var validatedUpdates []unversioned.UpdatePackage
-	if updates != nil {
-		for _, update := range updates.OSUpdates {
-			if !slices.Contains(errPkgs, update.Name) {
-				validatedUpdates = append(validatedUpdates, update)
-			}
-		}
-	}
-	return validatedUpdates
-}
-
 // packageType returns the package type string from the manager, or
 // "library" when no OS package manager is available (language-only mode).
 func packageType(manager pkgmgr.PackageManager) string {
@@ -609,7 +606,7 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 
 				if opts.ExitOnEOL {
 					log.Error(eolMsg)
-					return nil, fmt.Errorf("exiting due to EOL operating system: %s %s", osType, osVersion)
+					return nil, fmt.Errorf("%w: %s %s", errEOLOperatingSystem, osType, osVersion)
 				}
 				log.Warn(eolMsg)
 			}
