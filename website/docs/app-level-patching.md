@@ -266,7 +266,7 @@ copa patch \
 
 ##### Compiled Binary Limitations
 
-**Critical Limitation**: Copa updates `go.mod` and `go.sum` files but **does not automatically rebuild compiled Go binaries**. This is the most important limitation to understand:
+**Critical Limitation**: For a vulnerability reported in a `go.mod` file, Copa updates `go.mod` and `go.sum` but **does not automatically rebuild compiled Go binaries**. Binaries are rebuilt only for vulnerabilities that the report finds in the binary itself (see [Go Binary Rebuilding](#experimental-go-binary-rebuilding)). This is the most important limitation to understand:
 
 - **What Copa Does**: Updates `go.mod` and `go.sum` with fixed dependency versions
 - **What Copa Doesn't Do**: Rebuild compiled binaries to include the fixed dependencies
@@ -304,7 +304,7 @@ Copa searches for `go.mod` files in common Go project locations:
 - `/src`
 - `/opt/app`
 
-If your Go modules are in non-standard locations, Copa may not detect them automatically.
+If your Go modules are in non-standard locations, Copa may not detect them automatically. A module directory that the report names is updated wherever it is, and an update reported for one module directory is applied to and verified in that directory only.
 
 ##### Dependency Resolution
 
@@ -385,9 +385,19 @@ copa patch \
 
 By default, Copa only updates third-party Go module dependencies. The `--toolchain-patch-level` flag additionally rebuilds binaries using a newer Go compiler to fix vulnerabilities in the Go standard library (`stdlib`).
 
-When specified without a value, `--toolchain-patch-level` defaults to `patch`, meaning Copa will upgrade the Go compiler to the latest patch release within the same minor version (e.g., Go 1.23.0 -> 1.23.10). You can also specify `minor` or `major` for broader upgrades.
+The flag decides which Go release compiles a rebuilt binary:
 
-When enabled, Copa compares each binary's embedded Go version against the fixed version reported by the vulnerability scanner. Only binaries whose Go version is older than the fix version are rebuilt with the newer compiler.
+| Value | Go release |
+|---|---|
+| not set | The release the binary was built with. If an updated dependency requires a newer Go, the latest patch release of the oldest minor version that satisfies it is used, and Copa logs a warning with both versions. `stdlib` vulnerabilities are reported as unpatched. |
+| `patch` (the default when the flag has no value) | The latest patch release within the same minor version (e.g., Go 1.23.0 -> 1.23.10). If an updated dependency or the `stdlib` fix requires a newer minor version, the binary or the fix is reported as unpatched. |
+| `minor`, `major` | The latest Go 1 release. |
+
+When enabled, Copa compares each binary's embedded Go version against the fixed version reported by the vulnerability scanner. A `stdlib` vulnerability causes a rebuild only of binaries whose Go version is older than the fix version. After the rebuild, Copa checks the Go version in the new binary before it reports the vulnerability as fixed.
+
+:::note
+Binaries built with a vendor's Go distribution or with a custom toolchain are rebuilt with the upstream release of the same version.
+:::
 
 ```bash
 # Fix both dependency and stdlib vulnerabilities (defaults to patch level)
@@ -409,21 +419,31 @@ copa patch \
 
 Copa analyzes Go binaries in the image and rebuilds them using embedded build metadata:
 
-1. **Binary detection**: Runs `go version -m` on each binary in the image to extract embedded build metadata (module path, dependency versions, build flags, VCS info)
+1. **Binary detection**: Runs `go version -m` on the binaries named by the report, and on executables in common locations, to extract embedded build metadata (module path, dependency versions, build flags, VCS info). Only binaries with a reported vulnerability are rebuilt, each with the versions that its own vulnerabilities need
 2. **Source derivation**: Derives the source repository URL from the module path (e.g., `github.com/example/repo`), with built-in mappings for vanity imports (`k8s.io`, `golang.org/x`, `cloud.google.com/go`, `go.uber.org`, `go.etcd.io`, `go.opentelemetry.io`, `google.golang.org/grpc`, `google.golang.org/protobuf`)
 3. **Source resolution**: Resolves the git ref to clone using a 4-step fallback chain (see [Source Resolution Chain](#source-resolution-chain) below)
-4. **Build reconstruction**: Reconstructs build flags from the embedded build settings (`-ldflags`, `-tags`, `CGO_ENABLED`, etc.)
-5. **Dependency update**: Applies `go get module@version` for each vulnerable dependency, runs `go mod tidy`
+4. **Build reconstruction**: Reconstructs build flags from the embedded build settings (`-ldflags`, `-tags`, `-gcflags`, `-buildmode`, `-trimpath`, `CGO_ENABLED`, `GOOS`, `GOARCH`, architecture variants such as `GOARM` and `GOAMD64`, `GOEXPERIMENT`, and `GOFIPS140`). These values come from the image, so Copa refuses flags that could run other programs, such as an external linker, and warns about settings that it does not repeat
+5. **Dependency update**: Requires the fixed version of each vulnerable dependency in `go.mod`, runs `go mod tidy`
 6. **Main package discovery**: Locates the main package in the cloned source using multiple strategies (explicit path, `cmd/` directory, binary name matching)
-7. **Rebuild and replace**: Rebuilds the binary with updated dependencies and copies it back to its original location in the image
+7. **Rebuild and verify**: Rebuilds the binary and checks that the result has the same main module and package as the original, no dependency at a lower version, and at least one of the requested fixes. Otherwise the original stays in place
+8. **Replace**: Copies the binary to its original location in the image. Only fixes that are present in the new binary are reported as fixed
+
+A binary that cannot be rebuilt does not affect the others. Its vulnerabilities are reported as unpatched. So are those in the main module itself and in `k8s.io/kubernetes`, which Copa does not update.
 
 ##### Source Resolution Chain
 
-Copa resolves where to clone source code using a 4-step fallback chain. Each step is tried in order; the first success wins:
+Copa resolves where to clone source code using a 4-step fallback chain. Each step is tried in order; the first success wins.
+
+`--go-vcs-url`, the image labels and the image tag describe the main program of the image, not every binary in it. Copa uses them only for a binary that they can belong to:
+
+- `--go-vcs-url` and the source label: the module path of the binary maps to that repository, or the `go.mod` file at the root of the repository declares that module path. If a binary records no module path, it must be the only such binary, and no other binary may belong to the repository.
+- The image tag without a usable source label: all Go binaries in the image come from the same repository, or the image is named after the binary or its repository.
+
+For other binaries, such as `gosu` next to your application, Copa relies on the metadata embedded in them.
 
 | Priority | Method | When it fires |
 |---|---|---|
-| 1 | `--go-vcs-url` override | User explicitly provides `repo@ref` (requires `COPA_EXPERIMENTAL=1`) |
+| 1 | `--go-vcs-url` override | User explicitly provides `repo@ref` for the binary's repository (requires `COPA_EXPERIMENTAL=1`) |
 | 2 | VCS commit from binary | Binary has embedded `vcs.revision` |
 | 3 | OCI source label | Image has `org.opencontainers.image.source` label pointing at a trusted host, combined with a semver-like image tag |
 | 4 | Image tag heuristic | No VCS info and no usable label, but image has a semver-like tag (e.g., `v1.2.3`) |
@@ -491,7 +511,7 @@ go version -m /path/to/binary | grep vcs
 
 5. **Vanity import resolution**: While Copa handles common vanity imports (`k8s.io`, `golang.org/x`, `cloud.google.com/go`, `go.uber.org`, `go.etcd.io`, `go.opentelemetry.io`, `google.golang.org/grpc`, `google.golang.org/protobuf`), other custom vanity import paths may not resolve correctly. Use `--go-vcs-url` as a workaround.
 
-6. **Build reproducibility**: Rebuilt binaries may differ from originals due to timestamps, Go version differences, or non-deterministic build steps.
+6. **Build reproducibility**: Rebuilt binaries may differ from originals due to timestamps, Go version differences, or non-deterministic build steps. Binaries built with Go 1.17 or earlier do not record their build settings, so they are rebuilt with the defaults.
 
 7. **Multi-binary images**: If an image contains multiple Go binaries and some lack VCS metadata, Copa will rebuild the ones it can and skip the rest. The skipped binaries remain unchanged in the patched image.
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,11 +18,14 @@ import (
 // discoverAndBuildScript is a shell script that discovers the main package
 // directory in a cloned Go repository and builds the binary from it.
 // Arguments: $1=binary-name $2=output-path $3=explicit-main-pkg
-// Reads the go build command prefix (without main pkg arg) from /tmp/copa_build_prefix.
+// Reads the go build command prefix (without main pkg arg) from /tmp/copa_build_prefix
+// and, if the original binary does not name its main package, the prefix of a go list
+// command with the same settings from /tmp/copa_list_prefix.
 const discoverAndBuildScript = `#!/bin/sh
 BINARY_NAME="$1"
 OUTPUT="$2"
 EXPLICIT_PKG="$3"
+LIST_PREFIX="$(cat /tmp/copa_list_prefix 2>/dev/null)"
 BUILD_PREFIX="$(cat /tmp/copa_build_prefix)"
 
 # If the build prefix has no -ldflags and OCI labels are available,
@@ -76,6 +80,22 @@ run_build() {
     echo "Copa: building from $1"
     eval "$BUILD_PREFIX $1"
 }
+
+# Nothing in the original binary could show that a guess is wrong, so build only
+# the one main package there is, or the one named like the binary.
+if [ -n "$LIST_PREFIX" ]; then
+    MAINS=$(eval "$LIST_PREFIX "'-f '"'"'{{if eq .Name "main"}}{{.Dir}}{{end}}'"'"' ./...' | sort -u)
+    if [ "$(printf '%s\n' "$MAINS" | grep -c .)" -ne 1 ]; then
+        MAINS=$(printf '%s\n' "$MAINS" | grep -E "/$(printf '%s' "$BINARY_NAME" | sed 's/[.+]/\\&/g')\$")
+    fi
+    if [ "$(printf '%s\n' "$MAINS" | grep -c .)" -ne 1 ]; then
+        echo "ERROR: $BINARY_NAME does not record its main package, and the source has no single package it can be"
+        exit 1
+    fi
+    cd "$MAINS" || exit 1
+    run_build "."
+    exit $?
+fi
 
 # Strategy 1: Explicit main package path (from go version -m metadata)
 if [ -n "$EXPLICIT_PKG" ] && [ "$EXPLICIT_PKG" != "." ]; then
@@ -300,6 +320,9 @@ func validateBinaryPath(path string) error {
 	return nil
 }
 
+// toolchainDir is where a toolchain other than the tooling image's own is installed.
+const toolchainDir = "/copa-go"
+
 // shellUnsafeChars are characters that must not appear in values interpolated into shell commands.
 const shellUnsafeChars = ";&|`$(){}[]<>\\*?!~#\t\n\r"
 
@@ -386,18 +409,17 @@ func (r *Rebuilder) RebuildBinary(
 	log.Debugf("Binary details: module=%s, Go version=%s, %d dependencies",
 		buildInfo.ModulePath, buildInfo.GoVersion, len(buildInfo.Dependencies))
 
-	// Determine base image for build
 	baseImage := r.determineBaseImage(buildInfo)
-	if baseImage == "" {
-		result.Error = fmt.Errorf("cannot determine base image for rebuild of %s: no Go version found (module: %s)",
-			binaryPath, buildInfo.ModulePath)
-		result.Warnings = append(result.Warnings, "No Go version found in binary info")
-		return llb.State{}, result, result.Error
-	}
 	log.Debugf("Using base image: %s", baseImage)
 
+	toolchain, err := selectToolchain(buildInfo.GoVersion, rebuildCtx.ToolchainPatchLevel)
+	if err != nil {
+		result.Error = fmt.Errorf("cannot choose a Go toolchain for %s: %w", binaryPath, err)
+		return llb.State{}, result, result.Error
+	}
+
 	// Build the new binary with updated dependencies (outputs to /output/<name>)
-	buildState, err := r.buildBinaryWithUpdates(baseImage, rebuildCtx, buildInfo, updates, platform, outputPath, rebuildCtx.ImageLabels)
+	buildState, err := r.buildBinaryWithUpdates(baseImage, toolchain, rebuildCtx, buildInfo, updates, platform, outputPath, rebuildCtx.ImageLabels)
 	if err != nil {
 		result.Error = fmt.Errorf("failed to rebuild binary %s (module: %s, Go: %s): %w",
 			binaryPath, buildInfo.ModulePath, buildInfo.GoVersion, err)
@@ -464,6 +486,7 @@ func (r *Rebuilder) RebuildBinary(
 	// Merge the patch back into the original image
 	finalState := llb.Merge([]llb.State{*targetState, squashedPatch})
 
+	result.BuildState = &buildState
 	result.Success = true
 	result.BinariesRebuilt = 1
 	result.RebuiltBinaries[binaryPath] = true
@@ -472,27 +495,19 @@ func (r *Rebuilder) RebuildBinary(
 	return finalState, result, nil
 }
 
-// golangToolingTag is the Docker tag used for Go tooling images (detection,
-// rebuilding, etc.). We use "1" (latest stable Go 1.x) rather than a pinned
-// minor version because updated dependencies often require a newer Go, and Go
-// maintains strong backwards compatibility so using a newer toolchain is safe.
+// golangToolingTag is the Docker tag of the Go tooling image, which detects
+// binaries and resolves the updated dependencies. It is the latest stable Go 1
+// because only a go command at least as new as every dependency can resolve the
+// module graph. The binary itself is compiled with the toolchain that
+// selectToolchain picks.
 const golangToolingTag = "1"
 
-// determineBaseImage selects the best base image for rebuilding.
-// Uses the latest stable Go toolchain to ensure compatibility with updated dependencies.
+// determineBaseImage selects the image in which the binary is rebuilt.
 func (r *Rebuilder) determineBaseImage(buildInfo *BuildInfo) string {
 	if buildInfo.BaseImage != "" {
 		return buildInfo.BaseImage
 	}
-
-	if buildInfo.GoVersion != "" {
-		image := "golang:" + golangToolingTag
-		log.Debugf("Binary was built with Go %s, using latest stable toolchain (%s) for compatibility with updated dependencies",
-			buildInfo.GoVersion, image)
-		return image
-	}
-
-	return ""
+	return "golang:" + golangToolingTag
 }
 
 // deriveRepoFromModulePath attempts to derive a Git repository URL from a Go module path.
@@ -826,9 +841,21 @@ func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildCon
 		return llb.State{}, "", fmt.Errorf("no source repository URL in build info")
 	}
 
-	// Validate repository URL is from a trusted host
-	if err := validateRepoURL(repoURL); err != nil {
+	gitState, err := SourceState(repoURL, ref)
+	if err != nil {
 		return llb.State{}, "", err
+	}
+	return gitState, subpath, nil
+}
+
+// SourceState returns the contents of a source repository at ref. Only trusted
+// hosts are allowed.
+func SourceState(repoURL, ref string) (llb.State, error) {
+	if err := validateRepoURL(repoURL); err != nil {
+		return llb.State{}, err
+	}
+	if err := validateShellSafeStrict(ref, "source ref"); err != nil {
+		return llb.State{}, err
 	}
 
 	log.Debugf("Cloning source from %s @ %s", repoURL, ref)
@@ -840,10 +867,12 @@ func (r *Rebuilder) cloneSourceCode(buildInfo *BuildInfo, rebuildCtx *RebuildCon
 	if ref != "" {
 		gitRef += "#" + ref
 	}
+	return llb.Git(gitRef, ref, llb.KeepGitDir()), nil
+}
 
-	gitState := llb.Git(gitRef, ref, llb.KeepGitDir())
-	log.Debugf("Created Git LLB state for %s", gitRef)
-	return gitState, subpath, nil
+// ParseGoVCSURL splits a --go-vcs-url value into repository and ref.
+func ParseGoVCSURL(goVCSURL string) (repoURL, ref string, err error) {
+	return parseGoVCSURL(goVCSURL)
 }
 
 // retryScript generates a shell script that retries a command with exponential backoff.
@@ -868,6 +897,7 @@ done
 // buildBinaryWithUpdates creates a BuildKit LLB state that rebuilds the binary.
 func (r *Rebuilder) buildBinaryWithUpdates(
 	baseImage string,
+	toolchain goToolchain,
 	rebuildCtx *RebuildContext,
 	buildInfo *BuildInfo,
 	updates map[string]string,
@@ -908,7 +938,7 @@ func (r *Rebuilder) buildBinaryWithUpdates(
 			log.Debug("Cloned source code from Git repository")
 		}
 	} else {
-		log.Debugf("Could not clone source (will generate go.mod): %v", err)
+		log.Warnf("No source found for %s, trying a generated go.mod: %v", filepath.Base(outputPath), err)
 	}
 
 	state = state.Dir(workdir)
@@ -1003,10 +1033,43 @@ fi
 	// Build the binary. When source is cloned, use the discovery script to find
 	// the correct main package directory (handles monorepos, non-standard layouts,
 	// and binary name mismatches). Otherwise, run the build command directly.
-	buildPrefix, mainPkg, err := r.constructBuildCommandParts(buildInfo, goBin, outputPath)
+	buildGo := goBin
+	if toolchain.image != "" {
+		toolchainOpts := []llb.ImageOption{}
+		if platform != nil {
+			toolchainOpts = append(toolchainOpts, llb.Platform(*platform))
+		}
+		log.Debugf("Compiling with the Go toolchain of %s", toolchain.image)
+		state = state.File(llb.Copy(llb.Image(toolchain.image, toolchainOpts...), "/usr/local/go", toolchainDir))
+		buildGo = toolchainDir + "/bin/go"
+	}
+	if !toolchain.supportsBuildVCS() {
+		withoutVCS := *buildInfo
+		withoutVCS.BuildFlags = slices.DeleteFunc(slices.Clone(buildInfo.BuildFlags), func(f string) bool {
+			return strings.HasPrefix(f, "-buildvcs=")
+		})
+		buildInfo = &withoutVCS
+	}
+	// A toolchain line only suggests a newer Go. Remove it, so that only a go line
+	// can ask for more than the binary's own version.
+	state = state.Run(
+		llb.Args([]string{"sh", "-c", `if [ -f go.work ]; then "$1" work edit -toolchain=none; fi; if [ -f go.mod ]; then "$1" mod edit -toolchain=none; fi`, "copa-toolchain", goBin}),
+	).Root()
+
+	toolchainEnv := toolchain.env
+	if toolchainEnv == "" {
+		state = state.Run(
+			llb.Args([]string{"sh", "-c", chooseToolchainScript, "copa-toolchain", goBin, toolchain.release}),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
+		toolchainEnv = "$(cat " + chosenToolchainFile + ")"
+	}
+
+	buildPrefix, mainPkg, err := r.constructBuildCommandParts(buildInfo, buildGo, outputPath)
 	if err != nil {
 		return llb.State{}, fmt.Errorf("unsafe build command: %w", err)
 	}
+	buildPrefix = "GOTOOLCHAIN=" + toolchainEnv + " " + buildPrefix
 
 	if sourceCloned {
 		binaryName := filepath.Base(outputPath)
@@ -1028,8 +1091,15 @@ fi
 		state = state.File(
 			llb.Mkfile("/tmp/copa_discover_build.sh", 0o755, []byte(discoverAndBuildScript)),
 		)
+		args := []string{"sh", "/tmp/copa_discover_build.sh", binaryName, outputPath, mainPkg}
+		if rebuildCtx != nil && rebuildCtx.UnknownMainPackage {
+			// Look for the main package among the files that the build will compile.
+			state = state.File(
+				llb.Mkfile("/tmp/copa_list_prefix", 0o644, []byte("GOTOOLCHAIN="+toolchainEnv+" "+listCommand(buildInfo, buildGo))),
+			)
+		}
 		state = state.Run(
-			llb.Shlex(fmt.Sprintf("sh /tmp/copa_discover_build.sh %s %s %s", binaryName, outputPath, mainPkg)),
+			llb.Args(args),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 	} else {
@@ -1042,13 +1112,16 @@ fi
 		).Root()
 	}
 
-	// Verify the rebuilt binary is a valid Go binary.
+	// Verify the rebuilt binary is a valid Go binary, and record what it contains so
+	// that the caller can compare it with the original.
 	verifyScript := fmt.Sprintf(`
-if ! %s version -m %s > /dev/null 2>&1; then
-  echo "ERROR: rebuilt binary %s is not a valid Go binary"
+mkdir -p %[3]s
+printf '=== BINARY: %%s ===\n' "%[2]s" > %[4]s
+if ! %[1]s version -m %[2]s >> %[4]s 2>&1; then
+  echo "ERROR: rebuilt binary %[2]s is not a valid Go binary"
   exit 1
 fi
-`, goBin, outputPath, outputPath)
+`, goBin, outputPath, filepath.Dir(RebuiltInfoFile), RebuiltInfoFile)
 	log.Debug("Verifying rebuilt binary...")
 	state = state.File(
 		llb.Mkfile("/tmp/copa_verify.sh", 0o755, []byte(verifyScript)),
@@ -1109,6 +1182,32 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+// listCommand returns the command prefix that lists packages with the settings that
+// decide which files the build compiles. constructBuildCommandParts validates them.
+func listCommand(buildInfo *BuildInfo, goBin string) string {
+	parts := append(buildEnvironment(buildInfo), goBin, "list", "-e", "-find")
+	for _, flag := range buildInfo.BuildFlags {
+		if strings.HasPrefix(flag, "-tags=") {
+			parts = append(parts, flag)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// buildEnvironment returns the environment settings of a build as assignments.
+func buildEnvironment(buildInfo *BuildInfo) []string {
+	parts := []string{"CGO_ENABLED=0"}
+	if buildInfo.CGOEnabled {
+		parts[0] = "CGO_ENABLED=1"
+	}
+	for _, key := range append([]string{"GOOS", "GOARCH"}, carriedEnvSettings...) {
+		if v := buildInfo.BuildArgs[key]; v != "" {
+			parts = append(parts, key+"="+v)
+		}
+	}
+	return parts
+}
+
 // constructBuildCommand constructs a go build command from build info.
 func (r *Rebuilder) constructBuildCommand(buildInfo *BuildInfo, goBin string, outputPath string) (string, error) {
 	prefix, mainPkg, err := r.constructBuildCommandParts(buildInfo, goBin, outputPath)
@@ -1132,8 +1231,16 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 			return "", "", err
 		}
 	}
+	for _, key := range carriedEnvSettings {
+		if v := buildInfo.BuildArgs[key]; v != "" && !envSettingPattern.MatchString(v) {
+			return "", "", fmt.Errorf("%s contains unsafe characters: %s", key, v)
+		}
+	}
 	for _, flag := range buildInfo.BuildFlags {
 		if err := validateShellSafe(flag, "build flag"); err != nil {
+			return "", "", err
+		}
+		if err := validateBuildFlag(flag); err != nil {
 			return "", "", err
 		}
 	}
@@ -1143,31 +1250,16 @@ func (r *Rebuilder) constructBuildCommandParts(buildInfo *BuildInfo, goBin strin
 		}
 	}
 
-	var parts []string
-
-	if !buildInfo.CGOEnabled {
-		parts = append(parts, "CGO_ENABLED=0")
-	} else {
-		parts = append(parts, "CGO_ENABLED=1")
-	}
-
-	if goos, ok := buildInfo.BuildArgs["GOOS"]; ok && goos != "" {
-		parts = append(parts, fmt.Sprintf("GOOS=%s", goos))
-	}
-	if goarch, ok := buildInfo.BuildArgs["GOARCH"]; ok && goarch != "" {
-		parts = append(parts, fmt.Sprintf("GOARCH=%s", goarch))
-	}
-
-	parts = append(parts, goBin, "build")
+	parts := append(buildEnvironment(buildInfo), goBin, "build")
 
 	if outputPath != "" {
 		parts = append(parts, "-o", outputPath)
 	}
 
-	// Quote build flags that contain spaces (e.g. "-ldflags=-s -w -X main.version=1.0")
-	// so that shell eval doesn't word-split them into separate arguments.
+	// Quote build flags that contain spaces or quotes (e.g. "-ldflags=-s -w -X main.version=1.0")
+	// so that shell eval passes them on as they are.
 	for _, flag := range buildInfo.BuildFlags {
-		if strings.Contains(flag, " ") {
+		if !plainFlagPattern.MatchString(flag) {
 			parts = append(parts, "'"+strings.ReplaceAll(flag, "'", "'\"'\"'")+"'")
 		} else {
 			parts = append(parts, flag)

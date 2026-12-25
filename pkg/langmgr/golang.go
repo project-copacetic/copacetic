@@ -3,15 +3,17 @@ package langmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/moby/buildkit/client/llb"
-	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/provenance"
+	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -41,6 +43,8 @@ const (
 	// detected from the image. Uses "1" to always get the latest stable Go 1.x.
 	defaultToolingGoTag = "1"
 	toolingGoTemplate   = "docker.io/library/golang:%s"
+	// toolingGoPath is the PATH of that image, which a BuildKit state does not carry.
+	toolingGoPath = "/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 type golangManager struct {
@@ -49,8 +53,31 @@ type golangManager struct {
 	toolchainPatchLevel string
 	goVCSURL            string
 	imageRef            string
-	goBinaryPaths       []string // binary paths from all gobinary updates (including stdlib)
-	goBinaryGoVersion   string   // Go version from stdlib entries (e.g., "1.26.0")
+	reported            unversioned.LangUpdatePackages // all findings of the report, also those without a usable fix
+	targetOutcomes      []unversioned.TargetOutcome
+	observedModules     map[string][]string // module versions in use after the update, by goUpdateKey
+}
+
+func (gm *golangManager) LastTargetOutcomes() []unversioned.TargetOutcome {
+	return slices.Clone(gm.targetOutcomes)
+}
+
+func (gm *golangManager) HandledPackageTypes() []string {
+	return []string{utils.GoModules, utils.GoBinary}
+}
+
+func (gm *golangManager) recordOutcome(u *unversioned.UpdatePackage, observed string, status unversioned.TargetOutcomeStatus, reason string) {
+	gm.targetOutcomes = append(gm.targetOutcomes, unversioned.TargetOutcome{
+		Type:             u.Type,
+		Name:             u.Name,
+		PkgPath:          u.PkgPath,
+		InstalledVersion: u.InstalledVersion,
+		VulnerabilityID:  u.VulnerabilityID,
+		SelectedVersion:  u.FixedVersion,
+		ObservedVersion:  observed,
+		Status:           status,
+		Reason:           reason,
+	})
 }
 
 // validateGoPackageName validates a Go module name for safety and correctness.
@@ -135,19 +162,18 @@ func isLessThanGoVersion(v1, v2 string) bool {
 // filterGoDowngrades drops updates whose reported fixed version is not newer than
 // the installed version. A stale advisory would otherwise downgrade a module that
 // has already been patched. Updates with missing or unparsable versions are kept
-// so that existing behavior is unchanged. The names of the skipped updates are
-// returned so callers can report them as unpatched: the image is left unchanged
-// for those modules, so they must not end up in the validated updates that feed
-// the VEX document.
-func filterGoDowngrades(updates unversioned.LangUpdatePackages) (unversioned.LangUpdatePackages, []string) {
-	filtered := make(unversioned.LangUpdatePackages, 0, len(updates))
-	var skipped []string
+// so that existing behavior is unchanged. The skipped updates are returned so
+// callers can report them as unpatched: the image is left unchanged for those
+// modules, so they must not end up in the validated updates that feed the VEX
+// document.
+func filterGoDowngrades(updates unversioned.LangUpdatePackages) (filtered, skipped unversioned.LangUpdatePackages) {
+	filtered = make(unversioned.LangUpdatePackages, 0, len(updates))
 	for _, u := range updates {
 		if u.InstalledVersion != "" && u.FixedVersion != "" &&
 			isValidGoVersion(u.InstalledVersion) && isValidGoVersion(u.FixedVersion) &&
 			!isLessThanGoVersion(u.InstalledVersion, u.FixedVersion) {
 			log.Warnf("Skipping Go module %s: installed version %s is not older than fixed version %s", u.Name, u.InstalledVersion, u.FixedVersion)
-			skipped = append(skipped, u.Name)
+			skipped = append(skipped, u)
 			continue
 		}
 		filtered = append(filtered, u)
@@ -212,8 +238,10 @@ func appendIncompatibleIfNeeded(modulePath, version string) string {
 // blocked by unrelated upstream go.mod hygiene issues; the subsequent build
 // step still fails loudly if the patched module graph cannot produce a
 // working binary.
+//
+// Without any Go source, tidy would take every requirement for unused.
 func buildGoUpdateCmd(modPath, allGetCmd string) string {
-	return fmt.Sprintf(`sh -c 'cd %s && %s && go mod tidy -e'`, modPath, allGetCmd)
+	return fmt.Sprintf(`sh -c 'cd %s && %s && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd)
 }
 
 // verifyGoModUpdates confirms that the requested version bumps are reflected in
@@ -229,20 +257,26 @@ func buildGoUpdateCmd(modPath, allGetCmd string) string {
 // path leaves the requested version unprovable and is reported as a failure
 // rather than assumed patched.
 func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfile.Replace, updates unversioned.LangUpdatePackages) error {
-	hasTargets := false
-	for _, u := range updates {
-		if u.FixedVersion != "" {
-			hasTargets = true
-			break
-		}
-	}
-	if !hasTargets {
-		return nil
+	_, err := observeGoModUpdates(goModContent, goSumContent, workReplaces, updates)
+	return err
+}
+
+// observeGoModUpdates is verifyGoModUpdates and also returns, by goUpdateKey, the
+// versions of each updated module that the build can select. They can be higher
+// than the requested one, because another dependency may need a newer version.
+func observeGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfile.Replace, updates unversioned.LangUpdatePackages) (map[string][]string, error) {
+	if !slices.ContainsFunc(updates, func(u unversioned.UpdatePackage) bool { return u.FixedVersion != "" }) {
+		return nil, nil
 	}
 
 	f, err := modfile.Parse("go.mod", goModContent, nil)
 	if err != nil {
-		return fmt.Errorf("failed to parse go.mod after update: %w", err)
+		return nil, fmt.Errorf("failed to parse go.mod after update: %w", err)
+	}
+	observed := make(map[string][]string, len(updates))
+	observe := func(u *unversioned.UpdatePackage, versions ...string) {
+		key := goUpdateKey(u)
+		observed[key] = append(observed[key], versions...)
 	}
 
 	required := make(map[string]string, len(f.Require))
@@ -253,7 +287,8 @@ func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfi
 	}
 	builtVersions := goSumBuiltVersions(goSumContent)
 
-	for _, u := range updates {
+	for i := range updates {
+		u := &updates[i]
 		if u.FixedVersion == "" {
 			continue
 		}
@@ -264,8 +299,9 @@ func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfi
 		// the workspace build compiles no matter what the member's go.mod says.
 		if rep := governingReplacement(workReplaces, u.Name, requiredVersion); rep != nil {
 			if err := verifyReplacementVersion(rep, "go.work", u.Name, u.FixedVersion); err != nil {
-				return err
+				return nil, err
 			}
+			observe(u, rep.New.Version)
 			continue
 		}
 
@@ -275,31 +311,60 @@ func verifyGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modfi
 			// even though go.sum, which has no entry for local contents, lists
 			// only patched versions. Every replacement that could govern the
 			// module has to be provable before go.sum is consulted.
-			governsAll, err := verifyUnselectedReplacements(workReplaces, f.Replace, u.Name, u.FixedVersion)
+			replacements, governsAll, err := verifyUnselectedReplacements(workReplaces, f.Replace, u.Name, u.FixedVersion)
 			if err != nil {
-				return err
+				return nil, err
 			}
+			observe(u, replacements...)
 			if governsAll {
 				continue
 			}
 			if err := verifyGoSumVersions(builtVersions[u.Name], u.Name, u.FixedVersion); err != nil {
-				return err
+				return nil, err
 			}
+			observe(u, builtVersions[u.Name]...)
 			continue
 		}
 
 		if rep := governingReplacement(f.Replace, u.Name, requiredVersion); rep != nil {
 			if err := verifyReplacementVersion(rep, "go.mod", u.Name, u.FixedVersion); err != nil {
-				return err
+				return nil, err
 			}
+			observe(u, rep.New.Version)
 			continue
 		}
 		if isLessThanGoVersion(requiredVersion, u.FixedVersion) {
-			return fmt.Errorf("module %s is at %s in go.mod after update, expected %s or newer", u.Name, requiredVersion, u.FixedVersion)
+			return nil, fmt.Errorf("module %s is at %s in go.mod after update, expected %s or newer", u.Name, requiredVersion, u.FixedVersion)
+		}
+		observe(u, requiredVersion)
+		if !goModListsAllDependencies(f) {
+			// A dependency that go.mod does not list can raise the version further.
+			for _, version := range builtVersions[u.Name] {
+				if isLessThanGoVersion(requiredVersion, version) {
+					observe(u, version)
+				}
+			}
 		}
 	}
 
-	return nil
+	return observed, nil
+}
+
+// weakestGoVersion returns the version that says least about whether u is fixed
+// where versions are all in use: one that does not satisfy the advisory, if there
+// is any, or else the lowest. A higher version need not have the fix, since an
+// advisory can list one for each release branch.
+func weakestGoVersion(u *unversioned.UpdatePackage, versions []string) string {
+	weakest := ""
+	for _, version := range versions {
+		if u.AdvisoryFixedVersions != "" && !report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, version) {
+			return version
+		}
+		if weakest == "" || isLessThanGoVersion(version, weakest) {
+			weakest = version
+		}
+	}
+	return weakest
 }
 
 // verifyGoDirectivePreserved fails if `go get` / `go mod tidy` raised the `go`
@@ -384,39 +449,40 @@ func governingReplacement(replacements []*modfile.Replace, modPath, selectedVers
 // unknown. Any such directive, path-wide or pinned to a version, has to be
 // provable, because the build may resolve to exactly the version it replaces.
 // A go.work directive overrides go.mod directives for the same module version,
-// and a path-wide go.work directive overrides all of them. The result reports
-// whether a path-wide directive governs every version, in which case go.sum
-// says nothing about the code the build compiles.
-func verifyUnselectedReplacements(workReplaces, modReplaces []*modfile.Replace, modPath, fixedVersion string) (bool, error) {
+// and a path-wide go.work directive overrides all of them. The results are the
+// versions put in place and whether a path-wide directive governs every version,
+// in which case go.sum says nothing about the code the build compiles.
+func verifyUnselectedReplacements(workReplaces, modReplaces []*modfile.Replace, modPath, fixedVersion string) (versions []string, governsAll bool, err error) {
 	overridden := make(map[string]bool)
-	governsAll := false
 	for _, rep := range workReplaces {
 		if rep == nil || rep.Old.Path != modPath {
 			continue
 		}
 		if err := verifyReplacementVersion(rep, "go.work", modPath, fixedVersion); err != nil {
-			return false, err
+			return nil, false, err
 		}
+		versions = append(versions, rep.New.Version)
 		overridden[rep.Old.Version] = true
 		if rep.Old.Version == "" {
 			governsAll = true
 		}
 	}
 	if governsAll {
-		return true, nil
+		return versions, true, nil
 	}
 	for _, rep := range modReplaces {
 		if rep == nil || rep.Old.Path != modPath || overridden[rep.Old.Version] {
 			continue
 		}
 		if err := verifyReplacementVersion(rep, "go.mod", modPath, fixedVersion); err != nil {
-			return false, err
+			return nil, false, err
 		}
+		versions = append(versions, rep.New.Version)
 		if rep.Old.Version == "" {
 			governsAll = true
 		}
 	}
-	return governsAll, nil
+	return versions, governsAll, nil
 }
 
 // goSumBuiltVersions maps module paths to the versions go.sum records full
@@ -497,37 +563,37 @@ func goModListsAllDependencies(f *modfile.File) bool {
 	return !isLessThanGoVersion(f.Go.Version, "1.17")
 }
 
-// unverifiedUpdateNames returns the names of every requested update that is not
-// proven yet. pendingProofs holds, per package, the number of modules
+// unverifiedUpdateNames returns the key (see goUpdateKey) of every requested update
+// that is not proven yet. pendingProofs holds, per package, the number of modules
 // accountable for it that still have to be checked; a package missing from the
 // map was never observed in any module and is unproven as well. A verification
 // step that cannot finish must report all of them, since an unproven package
 // left out of the failure list is reported as remediated.
 func unverifiedUpdateNames(updates unversioned.LangUpdatePackages, pendingProofs map[string]int) []string {
 	names := make([]string, 0, len(updates))
-	for _, u := range updates {
-		if remaining, tracked := pendingProofs[u.Name]; tracked && remaining <= 0 {
+	for i := range updates {
+		if remaining, tracked := pendingProofs[goUpdateKey(&updates[i])]; tracked && remaining <= 0 {
 			continue
 		}
-		names = append(names, u.Name)
+		names = append(names, goUpdateKey(&updates[i]))
 	}
 	return names
 }
 
-// provenUpdateNames returns the names of the requested updates that every
+// provenUpdateNames returns the keys of the requested updates that every
 // module accountable for them has verified, the complement of
 // unverifiedUpdateNames once verification has finished.
 func provenUpdateNames(updates unversioned.LangUpdatePackages, pendingProofs map[string]int) []string {
 	var names []string
-	for _, u := range updates {
-		if remaining, tracked := pendingProofs[u.Name]; tracked && remaining <= 0 {
-			names = append(names, u.Name)
+	for i := range updates {
+		if remaining, tracked := pendingProofs[goUpdateKey(&updates[i])]; tracked && remaining <= 0 {
+			names = append(names, goUpdateKey(&updates[i]))
 		}
 	}
 	return names
 }
 
-// unprovenGoUpdates returns the requested updates with a fixed version that no
+// unprovenGoUpdates returns the keys of the requested updates with a fixed version that no
 // discovered module proved and that are not already reported as failed. Such an
 // update was never checked against any go.mod or go.sum, for example because no
 // module in the image depends on it, so reporting it as patched would put an
@@ -538,12 +604,13 @@ func unprovenGoUpdates(updates unversioned.LangUpdatePackages, proven map[string
 		reported[name] = true
 	}
 	var names []string
-	for _, u := range updates {
-		if u.FixedVersion == "" || proven[u.Name] || reported[u.Name] {
+	for i := range updates {
+		key := goUpdateKey(&updates[i])
+		if updates[i].FixedVersion == "" || proven[key] || reported[key] {
 			continue
 		}
-		reported[u.Name] = true
-		names = append(names, u.Name)
+		reported[key] = true
+		names = append(names, key)
 	}
 	return names
 }
@@ -560,6 +627,9 @@ type goWorkspace struct {
 	memberDirs   []string
 	replacements []*modfile.Replace
 }
+
+// errEmptyGoWorkspace means that a go.work file uses no modules.
+var errEmptyGoWorkspace = errors.New("lists no module directories; cannot verify Go module updates")
 
 // parseGoWorkspace resolves the directory of every module listed by a go.work
 // file, relative to the workspace root, along with the workspace-wide replace
@@ -586,174 +656,171 @@ func parseGoWorkspace(goWorkContent []byte, workRoot string) (*goWorkspace, erro
 		ws.memberDirs = append(ws.memberDirs, path.Clean(dir))
 	}
 	if len(ws.memberDirs) == 0 {
-		return nil, fmt.Errorf("go.work at %s lists no module directories; cannot verify Go module updates", workRoot)
+		return nil, fmt.Errorf("go.work at %s %w", workRoot, errEmptyGoWorkspace)
 	}
 	return ws, nil
 }
 
-// filterGoPackages filters for Go module and binary packages.
-// Returns the non-stdlib Go packages and the minimum Go version needed to fix
-// stdlib vulnerabilities (empty string if none). Stdlib vulns are fixed by
-// rebuilding with a newer Go compiler, not by go get.
-func filterGoPackages(langUpdates unversioned.LangUpdatePackages) (unversioned.LangUpdatePackages, string) {
+// filterGoPackages returns the Go module and binary findings that have a fix to apply.
+func filterGoPackages(langUpdates unversioned.LangUpdatePackages) unversioned.LangUpdatePackages {
 	var goPackages unversioned.LangUpdatePackages
-	stdlibFixedVersion := ""
 	for _, pkg := range langUpdates {
-		if pkg.Type == utils.GoModules || pkg.Type == utils.GoBinary {
-			if pkg.Name == goStdlibPackage {
-				fixVer := cleanGoVersion(pkg.FixedVersion)
-				if fixVer != "" && (stdlibFixedVersion == "" || isLessThanGoVersion(stdlibFixedVersion, fixVer)) {
-					stdlibFixedVersion = fixVer
-				}
-				log.Debugf("Found stdlib vulnerability: %s → %s (will fix via Go compiler upgrade)", pkg.InstalledVersion, pkg.FixedVersion)
-				continue
-			}
+		if (pkg.Type == utils.GoModules || pkg.Type == utils.GoBinary) && pkg.FixedVersion != "" {
 			goPackages = append(goPackages, pkg)
-			log.Debugf("filterGoPackages: keeping %s@%s → %s (type=%s, path=%s)", pkg.Name, pkg.InstalledVersion, pkg.FixedVersion, pkg.Type, pkg.PkgPath)
 		}
 	}
-	return goPackages, stdlibFixedVersion
+	return goPackages
 }
 
-// InstallUpdates is the main entry point for patching Go module vulnerabilities.
-// It handles both go.mod updates and binary rebuilding where possible.
+// validateGoUpdate rejects an update that is malformed or unsafe to put in a command.
+func validateGoUpdate(u *unversioned.UpdatePackage) error {
+	if u.Name == goStdlibPackage {
+		if provenance.ParseGoRelease(u.FixedVersion) == "" {
+			return fmt.Errorf("invalid Go release %q for %s", u.FixedVersion, u.Name)
+		}
+		return nil
+	}
+	if err := validateGoPackageName(u.Name); err != nil {
+		return fmt.Errorf("package name validation failed: %w", err)
+	}
+	if err := validateGoVersion(u.FixedVersion); err != nil {
+		return fmt.Errorf("version validation failed for %s: %w", u.Name, err)
+	}
+	return nil
+}
+
+// selectGoUpdates returns the updates to attempt, split by what they are about.
+// Every other update gets an outcome that says why nothing is done for it.
+func (gm *golangManager) selectGoUpdates(updates unversioned.LangUpdatePackages, ignoreErrors bool) (binaries, modules unversioned.LangUpdatePackages, err error) {
+	var valid unversioned.LangUpdatePackages
+	for i := range updates {
+		u := &updates[i]
+		if err := validateGoUpdate(u); err != nil {
+			log.Errorf("Invalid Go update: %v", err)
+			gm.recordOutcome(u, "", unversioned.TargetStatusFailed, err.Error())
+			if !ignoreErrors {
+				return nil, nil, err
+			}
+			continue
+		}
+		valid = append(valid, *u)
+	}
+
+	valid, downgrades := filterGoDowngrades(valid)
+	for i := range downgrades {
+		gm.recordOutcome(&downgrades[i], "", unversioned.TargetStatusSkipped, "the fixed version is not newer than the installed version")
+	}
+
+	optedOut := 0
+	for i := range valid {
+		u := &valid[i]
+		switch {
+		case u.Name != goStdlibPackage && u.Type == utils.GoBinary:
+			binaries = append(binaries, *u)
+		case u.Name != goStdlibPackage:
+			modules = append(modules, *u)
+		case u.Type == utils.GoModules:
+			gm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "Copa does not change the Go version of a go.mod file")
+		case gm.toolchainPatchLevel == "":
+			// Only act on stdlib vulns if the user explicitly opted in.
+			optedOut++
+			gm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "needs a newer Go compiler, but --toolchain-patch-level is not set")
+		default:
+			binaries = append(binaries, *u)
+		}
+	}
+	if optedOut > 0 {
+		log.Warnf("Found %d Go stdlib vulnerabilities but --toolchain-patch-level is not set. "+
+			"Use --toolchain-patch-level=patch|minor|major to rebuild the binaries with an updated Go compiler.", optedOut)
+	}
+	return binaries, modules, nil
+}
+
+// InstallUpdates is the main entry point for patching Go vulnerabilities. Findings
+// in binaries are fixed by rebuilding the binary, findings in go.mod files by
+// updating the module.
 func (gm *golangManager) InstallUpdates(
 	ctx context.Context,
 	currentState *llb.State,
 	manifest *unversioned.UpdateManifest,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
-	var errPkgsReported []string
+	gm.targetOutcomes, gm.reported = nil, manifest.LangUpdates
 
-	// Filter for Go packages only
-	goUpdates, stdlibFixedVersion := filterGoPackages(manifest.LangUpdates)
-	hasStdlib := stdlibFixedVersion != ""
-
-	// Collect binary paths from ALL gobinary updates (including stdlib) for
-	// the synthetic binary fallback on distroless images where detection fails.
-	gm.goBinaryPaths, gm.goBinaryGoVersion = collectGoBinaryInfo(manifest.LangUpdates)
-
-	// Only act on stdlib vulns if user explicitly opted in via --toolchain-patch-level
-	if hasStdlib && gm.toolchainPatchLevel == "" {
-		log.Warnf("Stdlib vulnerabilities found (requires Go >= %s) but --toolchain-patch-level not set. "+
-			"These vulnerabilities require rebuilding binaries with an updated Go compiler. "+
-			"Use --toolchain-patch-level=patch|minor|major to fix them.", stdlibFixedVersion)
-		if len(goUpdates) == 0 {
-			log.Warn("Only stdlib vulnerabilities detected — patching will have no effect without --toolchain-patch-level.")
-		}
-		// Report stdlib as unpatched so callers/VEX never treat an opted-out stdlib
-		// advisory as fixed.
-		errPkgsReported = append(errPkgsReported, goStdlibPackage)
-		hasStdlib = false
-		stdlibFixedVersion = ""
-	}
-
-	if len(goUpdates) == 0 && !hasStdlib {
+	goUpdates := filterGoPackages(manifest.LangUpdates)
+	if len(goUpdates) == 0 {
 		log.Debug("No Go packages found to update.")
-		return currentState, errPkgsReported, nil
+		return currentState, nil, nil
 	}
 
-	if hasStdlib {
-		log.Debugf("Stdlib vulnerabilities detected - binaries built with Go < %s will be rebuilt", stdlibFixedVersion)
+	state, err := gm.installGoUpdates(ctx, currentState, goUpdates, ignoreErrors)
+
+	// An update without an outcome was never shown to be applied.
+	type target struct{ pkgType, name, pkgPath, installed, vulnerability string }
+	recorded := make(map[target]bool)
+	for i := range gm.targetOutcomes {
+		o := &gm.targetOutcomes[i]
+		recorded[target{o.Type, o.Name, o.PkgPath, o.InstalledVersion, o.VulnerabilityID}] = true
 	}
+	for i := range goUpdates {
+		u := &goUpdates[i]
+		if !recorded[target{u.Type, u.Name, u.PkgPath, u.InstalledVersion, u.VulnerabilityID}] {
+			reason := "the update was not attempted"
+			if err != nil {
+				reason = err.Error()
+			}
+			gm.recordOutcome(u, "", unversioned.TargetStatusFailed, reason)
+		}
+	}
+	var unpatched []string
+	for i := range gm.targetOutcomes {
+		if gm.targetOutcomes[i].Status != unversioned.TargetStatusVerified {
+			unpatched = append(unpatched, gm.targetOutcomes[i].Name)
+		}
+	}
+	unpatched = utils.DeduplicateStringSlice(unpatched)
 
-	log.Debugf("Found %d Go package updates to process (stdlib=%v)", len(goUpdates), hasStdlib)
-
-	// Get unique latest updates using Go version comparer
-	goComparer := VersionComparer{isValidGoVersion, isLessThanGoVersion}
-	updatesToAttempt, err := GetUniqueLatestUpdates(goUpdates, goComparer, ignoreErrors)
 	if err != nil {
-		log.Errorf("Failed to determine unique latest Go updates: %v", err)
-		for _, u := range goUpdates {
-			errPkgsReported = append(errPkgsReported, u.Name)
-		}
+		log.Errorf("Failed to upgrade Go packages: %v", err)
 		if !ignoreErrors {
-			return currentState, errPkgsReported, fmt.Errorf("failed to determine unique latest Go updates: %w", err)
+			return currentState, unpatched, fmt.Errorf("go package upgrade operation failed: %w", err)
 		}
-		log.Warn("Continuing despite errors in determining unique updates")
+		log.Warn("Go package upgrade operation failed but errors are ignored.")
 	}
-
-	if len(updatesToAttempt) == 0 && !hasStdlib {
-		log.Warn("No Go update packages were specified to apply after deduplication.")
-		return currentState, errPkgsReported, nil
+	if len(unpatched) > 0 {
+		log.Infof("Go packages left unpatched in at least one place: %v", unpatched)
 	}
-
-	log.Debugf("Attempting to update %d unique Go modules: %v", len(updatesToAttempt), getPackageNames(updatesToAttempt))
-
-	// Validate all packages before attempting updates
-	for _, u := range updatesToAttempt {
-		if err := validateGoPackageName(u.Name); err != nil {
-			log.Errorf("Invalid package name %s: %v", u.Name, err)
-			errPkgsReported = append(errPkgsReported, u.Name)
-			if !ignoreErrors {
-				return currentState, errPkgsReported, fmt.Errorf("package name validation failed: %w", err)
-			}
-			continue
-		}
-
-		if u.FixedVersion != "" {
-			// Clean version (handle comma-separated)
-			cleanVersion := cleanGoVersion(u.FixedVersion)
-			if cleanVersion == "" {
-				log.Errorf("Could not extract valid version from %s for package %s", u.FixedVersion, u.Name)
-				errPkgsReported = append(errPkgsReported, u.Name)
-				if !ignoreErrors {
-					return currentState, errPkgsReported, fmt.Errorf("version extraction failed for %s", u.Name)
-				}
-				continue
-			}
-			u.FixedVersion = cleanVersion
-
-			if err := validateGoVersion(u.FixedVersion); err != nil {
-				log.Errorf("Invalid version %s for package %s: %v", u.FixedVersion, u.Name, err)
-				errPkgsReported = append(errPkgsReported, u.Name)
-				if !ignoreErrors {
-					return currentState, errPkgsReported, fmt.Errorf("version validation failed: %w", err)
-				}
-				continue
-			}
-		}
-	}
-
-	updatesToAttempt, skippedDowngrades := filterGoDowngrades(updatesToAttempt)
-	// Skipped downgrades leave the module untouched in the image, so report them
-	// as unpatched to keep them out of the validated updates used for VEX.
-	errPkgsReported = append(errPkgsReported, skippedDowngrades...)
-	if len(updatesToAttempt) == 0 && !hasStdlib {
-		log.Warn("No Go update packages remain to apply after filtering out non-newer fixed versions.")
-		return currentState, errPkgsReported, nil
-	}
-
-	// Perform the upgrade
-	updatedImageState, failedPkgs, upgradeErr := gm.upgradePackages(ctx, currentState, updatesToAttempt, ignoreErrors, stdlibFixedVersion)
-	if upgradeErr != nil {
-		log.Errorf("Failed to upgrade Go packages: %v", upgradeErr)
-		errPkgsReported = append(errPkgsReported, failedPkgs...)
-		if !ignoreErrors {
-			return currentState, errPkgsReported, fmt.Errorf("go package upgrade operation failed: %w", upgradeErr)
-		}
-		log.Warnf("Go package upgrade operation failed but errors are ignored.")
-		return updatedImageState, errPkgsReported, nil
-	}
-
-	errPkgsReported = append(errPkgsReported, failedPkgs...)
-
-	if len(errPkgsReported) > 0 {
-		log.Debugf("Go packages with issues: %v", errPkgsReported)
-	} else {
-		log.Debug("All Go packages prepared for update.")
-	}
-
-	return updatedImageState, errPkgsReported, nil
+	return state, unpatched, nil
 }
 
-// getPackageNames extracts package names from update packages for logging.
-func getPackageNames(updates unversioned.LangUpdatePackages) []string {
-	names := make([]string, len(updates))
-	for i, u := range updates {
-		names[i] = u.Name
+// installGoUpdates applies the updates and records their outcomes. The returned
+// state is usable even if the error is not nil.
+func (gm *golangManager) installGoUpdates(
+	ctx context.Context,
+	currentState *llb.State,
+	goUpdates unversioned.LangUpdatePackages,
+	ignoreErrors bool,
+) (*llb.State, error) {
+	binaryUpdates, moduleUpdates, err := gm.selectGoUpdates(goUpdates, ignoreErrors)
+	if err != nil {
+		return currentState, err
 	}
-	return names
+
+	state := currentState
+	if len(binaryUpdates) > 0 {
+		state, err = gm.patchGoBinaries(ctx, currentState, binaryUpdates)
+		if err != nil {
+			if len(moduleUpdates) == 0 {
+				return currentState, err
+			}
+			log.Warnf("No Go binary was rebuilt, continuing with go.mod/go.sum updates: %v", err)
+		}
+	}
+	if len(moduleUpdates) == 0 {
+		return state, nil
+	}
+
+	return gm.upgradeGoModules(ctx, state, moduleUpdates, ignoreErrors)
 }
 
 // detectGo checks if the Go toolchain is available in the target image.
@@ -834,6 +901,308 @@ func (gm *golangManager) detectGoWorkspace(ctx context.Context, currentState *ll
 	return workPath, nil
 }
 
+// goWorkspaces are the go.work files that matter for the modules of an image.
+type goWorkspaces struct {
+	byDir map[string]*goWorkspace
+	order []string          // keys of byDir, in the order to update them
+	of    map[string]string // the workspace in which to update each module directory that has one
+}
+
+// findGoWorkspaces returns the workspaces of the module directories. As for the go
+// command, a module belongs to the nearest go.work file in a directory above it, if
+// that uses the module. A workspace in one of the searched locations counts also
+// for modules it uses from elsewhere, because a build can start there.
+func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State, modDirs []string) (*goWorkspaces, error) {
+	found := &goWorkspaces{byDir: make(map[string]*goWorkspace), of: make(map[string]string, len(modDirs))}
+	add := func(dir string, ws *goWorkspace) {
+		if found.byDir[dir] == nil {
+			found.byDir[dir] = ws
+			found.order = append(found.order, dir)
+		}
+	}
+	detectedPath, _ := gm.detectGoWorkspace(ctx, state)
+	if detectedPath != "" {
+		ws, err := gm.readGoWorkspace(ctx, state, detectedPath)
+		if err != nil {
+			return nil, err
+		}
+		add(path.Clean(detectedPath), ws)
+	}
+	above := make(map[string]*goWorkspace) // by directory; nil without a go.work file
+	for _, modDir := range modDirs {
+		for dir := path.Clean(modDir); ; dir = path.Dir(dir) {
+			ws, known := above[dir]
+			if !known {
+				file := path.Join(dir, "go.work")
+				exists, err := common.StateFileExists(ctx, gm.config.Client, state, gm.config.Platform, file)
+				if err != nil {
+					return nil, fmt.Errorf("failed to look for %s: %w", file, err)
+				}
+				if exists {
+					ws, err = gm.readGoWorkspace(ctx, state, dir)
+					if errors.Is(err, errEmptyGoWorkspace) {
+						ws = &goWorkspace{}
+					} else if err != nil {
+						return nil, err
+					}
+				}
+				above[dir] = ws
+			}
+			if ws != nil {
+				if slices.Contains(ws.memberDirs, path.Clean(modDir)) {
+					add(dir, ws)
+					found.of[modDir] = dir
+				}
+				break
+			}
+			if dir == "/" || dir == "." {
+				break
+			}
+		}
+		if _, ok := found.of[modDir]; !ok && detectedPath != "" {
+			dir := path.Clean(detectedPath)
+			if slices.Contains(found.byDir[dir].memberDirs, path.Clean(modDir)) {
+				found.of[modDir] = dir
+			}
+		}
+	}
+	return found, nil
+}
+
+// readGoWorkspace reads the go.work file in dir.
+func (gm *golangManager) readGoWorkspace(ctx context.Context, state *llb.State, dir string) (*goWorkspace, error) {
+	file := path.Join(dir, "go.work")
+	content, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, state, file)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", file, err)
+	}
+	return parseGoWorkspace(content, dir)
+}
+
+// goModuleFiles are the metadata files of one module.
+type goModuleFiles struct{ goMod, goSum []byte }
+
+func (gm *golangManager) readGoModule(ctx context.Context, state *llb.State, dir string) (*goModuleFiles, error) {
+	goMod, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, state, path.Join(dir, "go.mod"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s/go.mod after update: %w", dir, err)
+	}
+	goSum, err := gm.readOptionalGoSum(ctx, state, path.Join(dir, "go.sum"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s/go.sum after update: %w", dir, err)
+	}
+	return &goModuleFiles{goMod: goMod, goSum: goSum}, nil
+}
+
+// workspaceMembers parses the go.mod files of a workspace's members. updated has
+// those that are not in state yet, by directory.
+func (gm *golangManager) workspaceMembers(ctx context.Context, state *llb.State, ws *goWorkspace, updated map[string]*goModuleFiles) ([]*modfile.File, error) {
+	var members []*modfile.File
+	for _, dir := range ws.memberDirs {
+		file := path.Join(dir, "go.mod")
+		var content []byte
+		if files := updated[dir]; files != nil {
+			content = files.goMod
+		} else {
+			exists, err := common.StateFileExists(ctx, gm.config.Client, state, gm.config.Platform, file)
+			if err != nil {
+				return nil, fmt.Errorf("failed to look for %s: %w", file, err)
+			}
+			if !exists {
+				continue
+			}
+			if content, err = buildkit.ExtractFileFromState(ctx, gm.config.Client, state, file); err != nil {
+				return nil, fmt.Errorf("failed to read %s after update: %w", file, err)
+			}
+		}
+		member, err := modfile.Parse(file, content, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s after update: %w", file, err)
+		}
+		members = append(members, member)
+	}
+	return members, nil
+}
+
+// workspaceGoVersion returns the version of an updated module that a build of the
+// workspace selects, or "" if no member requires it. The go command builds all
+// members with one version of each module, the highest that any member requires,
+// and with the replacements of all. A member itself takes the place of its module.
+func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned.UpdatePackage) (string, error) {
+	selected := ""
+	for _, member := range members {
+		if member.Module != nil && member.Module.Mod.Path == u.Name {
+			return "", fmt.Errorf("module %s is the workspace member in %s, whose contents are unversioned; cannot verify that requested version %s was applied",
+				u.Name, path.Dir(member.Syntax.Name), u.FixedVersion)
+		}
+		for _, r := range member.Require {
+			if r != nil && r.Mod.Path == u.Name && (selected == "" || isLessThanGoVersion(selected, r.Mod.Version)) {
+				selected = r.Mod.Version
+			}
+		}
+	}
+	if selected == "" {
+		return "", nil
+	}
+	// A dependency that no member lists can raise the version further, to one that is
+	// replaced. Without the module graph, every such replacement has to be proven.
+	raised := func(replacements []*modfile.Replace, file string) error {
+		for _, rep := range replacements {
+			if rep != nil && rep.Old.Path == u.Name && rep.Old.Version != "" && isLessThanGoVersion(selected, rep.Old.Version) {
+				if err := verifyReplacementVersion(rep, file, u.Name, u.FixedVersion); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := raised(ws.replacements, "go.work"); err != nil {
+		return "", err
+	}
+	for _, member := range members {
+		if err := raised(member.Replace, member.Syntax.Name); err != nil {
+			return "", err
+		}
+	}
+	rep, file := governingReplacement(ws.replacements, u.Name, selected), "go.work"
+	for _, member := range members {
+		if rep == nil {
+			rep, file = governingReplacement(member.Replace, u.Name, selected), member.Syntax.Name
+		}
+	}
+	if rep == nil {
+		return selected, nil
+	}
+	return rep.New.Version, verifyReplacementVersion(rep, file, u.Name, u.FixedVersion)
+}
+
+// goModuleTarget is a module that has to end up with some of the updates.
+type goModuleTarget struct {
+	goVerifyTarget
+	dir string
+}
+
+// planGoModules finds the modules that the updates concern, and their workspaces.
+func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, updates unversioned.LangUpdatePackages) ([]goModuleTarget, *goWorkspaces, error) {
+	detected, err := gm.detectGoModules(ctx, state)
+	dirs := withReportedGoModules(detected, updates)
+	if err != nil || len(dirs) == 0 {
+		log.Warn("No go.mod files detected in image")
+		return nil, nil, fmt.Errorf("no go.mod files detected in image; cannot update Go modules")
+	}
+	for i := range dirs {
+		dirs[i] = path.Clean(dirs[i])
+	}
+	workspaces, err := gm.findGoWorkspaces(ctx, state, dirs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, root := range workspaces.order {
+		for _, dir := range workspaces.byDir[root].memberDirs {
+			if workspaces.of[dir] == "" {
+				workspaces.of[dir] = root
+			}
+			if slices.Contains(dirs, dir) {
+				continue
+			}
+			exists, err := common.StateFileExists(ctx, gm.config.Client, state, gm.config.Platform, path.Join(dir, "go.mod"))
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to look for %s/go.mod: %w", dir, err)
+			}
+			if exists {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+
+	var targets []goModuleTarget
+	for _, dir := range dirs {
+		applicable := updatesForGoModule(updates, dir)
+		if len(applicable) == 0 {
+			continue
+		}
+		// Next to a workspace, the Go installation and the module cache are no
+		// applications of their own, unless the report names a module there.
+		if len(workspaces.order) > 0 && workspaces.of[dir] == "" && (strings.HasPrefix(dir, "/usr/local/go/") || strings.Contains(dir, "/pkg/mod/")) &&
+			!slices.ContainsFunc(applicable, func(u unversioned.UpdatePackage) bool { return goModDir(&u) != "" }) {
+			continue
+		}
+		found, err := gm.collectGoVerifyTargets(ctx, state, dir, false, updates)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, target := range found {
+			if root := workspaces.of[dir]; root != "" {
+				target.workReplaces = workspaces.byDir[root].replacements
+			}
+			targets = append(targets, goModuleTarget{goVerifyTarget: target, dir: dir})
+		}
+	}
+	return targets, workspaces, nil
+}
+
+// verifyGoModules checks every target in the final state, whatever the update steps
+// reported, and records the versions in use. It returns the keys (see goUpdateKey)
+// of the updates that at least one target lacks or that no module could prove, and
+// an error that says why. updated has the files that are not in state yet.
+func (gm *golangManager) verifyGoModules(
+	ctx context.Context, state *llb.State, targets []goModuleTarget, workspaces *goWorkspaces,
+	updates unversioned.LangUpdatePackages, updated map[string]*goModuleFiles,
+) ([]string, error) {
+	gm.observedModules = make(map[string][]string, len(updates))
+	members := make(map[string][]*modfile.File)
+	for _, root := range workspaces.order {
+		parsed, err := gm.workspaceMembers(ctx, state, workspaces.byDir[root], updated)
+		if err != nil {
+			return goUpdateKeys(updates), err
+		}
+		members[root] = parsed
+	}
+
+	var failed []string
+	var reasons error
+	proven := make(map[string]bool, len(updates))
+	for i := range targets {
+		target := &targets[i]
+		files := updated[target.dir]
+		if files == nil {
+			var err error
+			if files, err = gm.readGoModule(ctx, state, target.dir); err != nil {
+				return goUpdateKeys(updates), err
+			}
+		}
+		for k := range target.updates {
+			u := &target.updates[k]
+			key := goUpdateKey(u)
+			observed, err := observeGoModUpdates(files.goMod, files.goSum, target.workReplaces, unversioned.LangUpdatePackages{*u})
+			versions := observed[key]
+			// A build can start in any workspace that uses the module.
+			for _, root := range workspaces.order {
+				if err != nil || !slices.Contains(workspaces.byDir[root].memberDirs, target.dir) {
+					continue
+				}
+				var selected string
+				if selected, err = workspaceGoVersion(workspaces.byDir[root], members[root], u); selected != "" {
+					versions = append(versions, selected)
+				}
+			}
+			if err != nil {
+				failed = append(failed, key)
+				reasons = errors.Join(reasons, fmt.Errorf("%s: %w", target.goModPath, err))
+				continue
+			}
+			proven[key] = true
+			gm.observedModules[key] = append(gm.observedModules[key], versions...)
+		}
+	}
+	failed = utils.DeduplicateStringSlice(failed)
+	if unproven := unprovenGoUpdates(updates, proven, failed); len(unproven) > 0 {
+		failed = append(failed, unproven...)
+		reasons = errors.Join(reasons, errUnprovenGoUpdates(unproven))
+	}
+	return failed, reasons
+}
+
 // detectVendor checks if a vendor directory exists at the given module path.
 func (gm *golangManager) detectVendor(ctx context.Context, currentState *llb.State, modPath string) (bool, error) {
 	// Defense-in-depth: validate modPath even though callers should also validate.
@@ -877,70 +1246,97 @@ func (gm *golangManager) detectGoVersion(ctx context.Context, currentState *llb.
 	return defaultToolingGoTag
 }
 
-// upgradePackages handles the main upgrade logic, choosing between in-image and tooling strategies.
+// goModDir returns the module directory that a report row names through the path
+// of its go.mod or go.sum file, or "" if the row has no path.
+func goModDir(u *unversioned.UpdatePackage) string {
+	if u.PkgPath == "" {
+		return ""
+	}
+	p := absImagePath(u.PkgPath)
+	if base := path.Base(p); base == "go.mod" || base == "go.sum" {
+		p = path.Dir(p)
+	}
+	return p
+}
+
+// goUpdateKey identifies an update among those for other modules of the image: the
+// same package can need different fixes under different module directories.
+func goUpdateKey(u *unversioned.UpdatePackage) string {
+	if dir := goModDir(u); dir != "" {
+		return u.Name + " in " + dir
+	}
+	return u.Name
+}
+
+// goUpdateKeys returns the keys of updates.
+func goUpdateKeys(updates unversioned.LangUpdatePackages) []string {
+	keys := make([]string, len(updates))
+	for i := range updates {
+		keys[i] = goUpdateKey(&updates[i])
+	}
+	return keys
+}
+
+// updatesForGoModule returns the updates that concern the module in modDir: those
+// reported for it and those reported without a path.
+func updatesForGoModule(updates unversioned.LangUpdatePackages, modDir string) unversioned.LangUpdatePackages {
+	var applicable unversioned.LangUpdatePackages
+	for i := range updates {
+		if dir := goModDir(&updates[i]); dir == "" || dir == path.Clean(modDir) {
+			applicable = append(applicable, updates[i])
+		}
+	}
+	return applicable
+}
+
+// withReportedGoModules adds the module directories named by updates to detected,
+// since a module can be outside the locations that are searched.
+func withReportedGoModules(detected []string, updates unversioned.LangUpdatePackages) []string {
+	dirs := slices.Clone(detected)
+	for i := range updates {
+		if dir := goModDir(&updates[i]); dir != "" && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// upgradeGoModules updates go.mod and go.sum files and records an outcome for each update.
+func (gm *golangManager) upgradeGoModules(
+	ctx context.Context,
+	currentState *llb.State,
+	updates unversioned.LangUpdatePackages,
+	ignoreErrors bool,
+) (*llb.State, error) {
+	unique, err := GetUniqueLatestUpdates(updates, VersionComparer{isValidGoVersion, isLessThanGoVersion}, ignoreErrors)
+	if err != nil {
+		return currentState, fmt.Errorf("failed to determine unique latest Go updates: %w", err)
+	}
+	state, failed, err := gm.upgradePackages(ctx, currentState, unique, ignoreErrors)
+	if err != nil {
+		// The updated state is discarded, so the caller records every update as failed.
+		return currentState, err
+	}
+
+	for i := range updates {
+		key := goUpdateKey(&updates[i])
+		if versions := gm.observedModules[key]; len(versions) > 0 && !slices.Contains(failed, key) {
+			gm.recordOutcome(&updates[i], weakestGoVersion(&updates[i], versions), unversioned.TargetStatusVerified, "")
+		} else {
+			gm.recordOutcome(&updates[i], "", unversioned.TargetStatusFailed, "the update could not be applied and verified in go.mod or go.sum")
+		}
+	}
+	return state, nil
+}
+
+// upgradePackages updates the Go modules in the image, choosing between in-image and
+// tooling strategies. It returns the keys (see goUpdateKey) of updates left unapplied.
 func (gm *golangManager) upgradePackages(
 	ctx context.Context,
 	currentState *llb.State,
 	updates unversioned.LangUpdatePackages,
 	ignoreErrors bool,
-	stdlibFixedVersion string,
 ) (*llb.State, []string, error) {
-	var failedPackages []string
-
-	// Attempt binary rebuild for GoBinary packages. If it succeeds and the report
-	// ALSO contains GoModules (go.mod) updates, continue into go.mod/go.sum patching
-	// on top of the rebuilt state so gomod rows are never credited without being updated.
-	var goModUpdates unversioned.LangUpdatePackages
-	for _, u := range updates {
-		if u.Type != utils.GoBinary {
-			goModUpdates = append(goModUpdates, u)
-		}
-	}
-
-	log.Debug("Attempting Go binary rebuild with updated dependencies")
-	rebuiltState, rebuildFailedPkgs, rebuildErr := gm.attemptBinaryRebuild(ctx, currentState, updates, stdlibFixedVersion)
-	if rebuildErr == nil {
-		log.Debug("Go binary rebuild LLB graph constructed successfully")
-		if len(goModUpdates) == 0 {
-			return rebuiltState, rebuildFailedPkgs, nil
-		}
-		// Mixed gobinary + gomod report: apply gomod updates on top of rebuiltState.
-		currentState = rebuiltState
-		failedPackages = append(failedPackages, rebuildFailedPkgs...)
-		updates = goModUpdates
-	} else {
-		// If the only updates are stdlib vulns (which require binary rebuild), don't
-		// fall back to go.mod updates — they can't fix compiled binaries.
-		if len(updates) == 0 && stdlibFixedVersion != "" {
-			log.Warnf("Binary rebuild failed and only stdlib updates were requested: %v", rebuildErr)
-			return currentState, rebuildFailedPkgs, rebuildErr
-		}
-
-		// Check if rebuild failed due to missing source provenance
-		if strings.Contains(rebuildErr.Error(), "no source commit available") ||
-			strings.Contains(rebuildErr.Error(), "no VCS commit info") {
-			log.Warn("Binary rebuild failed because image binaries lack source provenance (no VCS info and no OCI labels). " +
-				"Falling back to go.mod/go.sum updates, which may not fix all vulnerabilities.")
-		} else {
-			log.Warnf("Binary rebuild failed, falling back to go.mod/go.sum updates: %v", rebuildErr)
-		}
-
-		// Preserve failures from the failed binary rebuild: falling back to
-		// go.mod/go.sum updates cannot fix compiled gobinary executables or stdlib.
-		if stdlibFixedVersion != "" {
-			failedPackages = append(failedPackages, goStdlibPackage)
-		}
-		for _, u := range updates {
-			if u.Type == utils.GoBinary {
-				failedPackages = append(failedPackages, u.Name)
-			}
-		}
-		if len(goModUpdates) == 0 {
-			return currentState, utils.DeduplicateStringSlice(failedPackages), rebuildErr
-		}
-		updates = goModUpdates
-	}
-
 	// Detect if Go toolchain exists in the target image
 	goExists, err := gm.detectGo(ctx, currentState)
 	if err != nil {
@@ -950,83 +1346,79 @@ func (gm *golangManager) upgradePackages(
 
 	if !goExists {
 		log.Debug("Go toolchain not found in target image. Using tooling container strategy.")
-		toolingState, toolingFailed, toolingErr := gm.upgradePackagesWithTooling(ctx, currentState, updates, ignoreErrors)
-		failedPackages = append(failedPackages, toolingFailed...)
-		return toolingState, utils.DeduplicateStringSlice(failedPackages), toolingErr
+		return gm.upgradePackagesWithTooling(ctx, currentState, updates, ignoreErrors)
 	}
 
 	log.Debug("Go toolchain found in target image. Updating modules in-place.")
 
-	// Detect go.mod locations
-	goModPaths, err := gm.detectGoModules(ctx, currentState)
-	if err != nil || len(goModPaths) == 0 {
-		log.Warn("No go.mod files detected in image")
-		for _, u := range updates {
-			failedPackages = append(failedPackages, u.Name)
-		}
-		return currentState, failedPackages, fmt.Errorf("no go.mod files detected in image; cannot update Go modules")
+	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates)
+	if err != nil {
+		return currentState, goUpdateKeys(updates), err
 	}
 
-	// Check for workspace
-	workspacePath, _ := gm.detectGoWorkspace(ctx, currentState)
-
+	// Update each workspace from its root, and every other module on its own.
 	state := *currentState
-	// Proof is collected across modules: without a workspace every module is
-	// updated on its own, so a package is proven as long as the modules that
-	// depend on it verified it, and unproven if none of them did.
-	proven := make(map[string]bool, len(updates))
-
-	// If workspace exists, update from workspace root
-	if workspacePath != "" {
-		log.Debugf("Updating Go workspace at %s", workspacePath)
-		var modFailedPkgs, modProvenPkgs []string
-		var newState llb.State
-		newState, modFailedPkgs, modProvenPkgs, err = gm.updateGoModule(ctx, &state, workspacePath, updates, true, ignoreErrors)
+	done := make(map[string]bool) // whether the update of a module or workspace succeeded
+	for i := range targets {
+		dir := targets[i].dir
+		root := workspaces.of[dir]
+		if root != "" {
+			dir = root
+		}
+		if _, tried := done[dir]; tried {
+			continue
+		}
+		done[dir] = false
+		log.Debugf("Updating Go module or workspace at %s", dir)
+		newState, failed, _, err := gm.updateGoModule(ctx, &state, dir, updates, root != "", ignoreErrors)
 		if err != nil {
-			log.Errorf("Failed to update workspace: %v", err)
-			// Report the affected packages either way: with errors ignored they
-			// must still surface as unpatched instead of being claimed as fixed,
-			// and the rejected workspace state must not be adopted.
-			failedPackages = append(failedPackages, modFailedPkgs...)
+			log.Errorf("Failed to update Go modules at %s: %v", dir, err)
 			if !ignoreErrors {
-				return currentState, failedPackages, err
+				return currentState, failed, err
 			}
-		} else {
-			state = newState
-			for _, name := range modProvenPkgs {
-				proven[name] = true
-			}
+			continue // The rejected state must not be adopted.
 		}
-	} else {
-		// Update each module independently
-		for _, modPath := range goModPaths {
-			log.Debugf("Updating Go module at %s", modPath)
-			newState, modFailedPkgs, modProvenPkgs, modErr := gm.updateGoModule(ctx, &state, modPath, updates, false, ignoreErrors)
-			if modErr != nil {
-				log.Errorf("Failed to update module at %s: %v", modPath, modErr)
-				failedPackages = append(failedPackages, modFailedPkgs...)
-				if !ignoreErrors {
-					return currentState, failedPackages, modErr
+		state = newState
+		done[dir] = true
+	}
+
+	// Another workspace that uses an updated module has its own vendor directory.
+	others := &goWorkspaces{byDir: workspaces.byDir}
+	updated := make(map[string]*goModuleFiles)
+	for i := range targets {
+		dir := targets[i].dir
+		if !done[workspaces.of[dir]] {
+			continue
+		}
+		for _, root := range workspaces.order {
+			if root != workspaces.of[dir] && slices.Contains(workspaces.byDir[root].memberDirs, dir) {
+				updated[dir] = &goModuleFiles{}
+				if !slices.Contains(others.order, root) {
+					others.order = append(others.order, root)
 				}
-				continue
-			}
-			state = newState
-			for _, name := range modProvenPkgs {
-				proven[name] = true
 			}
 		}
 	}
+	if len(others.order) > 0 {
+		vendored, err := gm.vendorGoWorkspaces(ctx, &state, others, updated, fmt.Sprintf(toolingGoTemplate, gm.detectGoVersion(ctx, currentState)))
+		if err != nil {
+			log.Error(err)
+			if !ignoreErrors {
+				return currentState, goUpdateKeys(updates), err
+			}
+			return currentState, goUpdateKeys(updates), nil
+		}
+		state = vendored
+	}
 
-	if unproven := unprovenGoUpdates(updates, proven, failedPackages); len(unproven) > 0 {
-		unprovenErr := errUnprovenGoUpdates(unproven)
-		log.Error(unprovenErr)
-		failedPackages = append(failedPackages, unproven...)
+	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, nil)
+	if err != nil {
+		log.Error(err)
 		if !ignoreErrors {
-			return currentState, failedPackages, unprovenErr
+			return currentState, failed, err
 		}
 	}
-
-	return &state, failedPackages, nil
+	return &state, failed, nil
 }
 
 // rebuildFailure captures a single Go binary rebuild failure with the
@@ -1045,382 +1437,6 @@ func (f rebuildFailure) String() string {
 	return fmt.Sprintf("%s: %s", f.binaryPath, f.reason)
 }
 
-// collectGoBinaryInfo extracts unique binary paths and the installed Go version
-// from all gobinary updates, including stdlib entries that filterGoPackages strips.
-func collectGoBinaryInfo(langUpdates unversioned.LangUpdatePackages) (paths []string, goVersion string) {
-	seen := make(map[string]bool)
-	for _, u := range langUpdates {
-		// Only gobinary entries carry binary paths via PkgPath. GoModules entries' PkgPath
-		// points at go.mod/go.sum locations which are not useful for synthetic BinaryInfo.
-		if u.Type != utils.GoBinary {
-			continue
-		}
-		// Extract Go version from stdlib entries (e.g., "v1.26.0" -> "1.26.0").
-		if u.Name == goStdlibPackage && goVersion == "" && u.InstalledVersion != "" {
-			goVersion = strings.TrimPrefix(u.InstalledVersion, "v")
-		}
-		if u.PkgPath != "" && !seen[u.PkgPath] {
-			seen[u.PkgPath] = true
-			paths = append(paths, u.PkgPath)
-		}
-	}
-	return
-}
-
-// buildSyntheticBinaryInfo constructs BinaryInfo entries from collected binary paths
-// when go version -m detection fails (e.g., distroless/scratch images without a shell).
-// binaryPaths comes from collectGoBinaryPaths which includes paths from ALL gobinary
-// updates (including stdlib entries stripped by filterGoPackages).
-func buildSyntheticBinaryInfo(binaryPaths []string, goVCSURL string, goVersion string) []*provenance.BinaryInfo {
-	var binaries []*provenance.BinaryInfo
-
-	for _, p := range binaryPaths {
-		path := p
-		if !strings.HasPrefix(path, "/") {
-			path = "/" + path
-		}
-
-		// Derive module path from VCS URL (e.g., "https://github.com/org/repo@ref" -> "github.com/org/repo")
-		modulePath := ""
-		if i := strings.LastIndex(goVCSURL, "@"); i > 0 {
-			modulePath = strings.TrimPrefix(goVCSURL[:i], "https://")
-		}
-
-		log.Infof("  Synthetic binary: %s (module: %s)", path, modulePath)
-		binaries = append(binaries, &provenance.BinaryInfo{
-			Path:          path,
-			GoVersion:     goVersion, // from stdlib InstalledVersion or empty
-			ModulePath:    modulePath,
-			Dependencies:  make(map[string]string),
-			BuildSettings: map[string]string{"CGO_ENABLED": "0"},
-			VCS:           make(map[string]string),
-			FileMode:      "0755",
-			FileOwner:     "0:0",
-		})
-	}
-	return binaries
-}
-
-// buildBinaryUpdateMap collects the module requirements shared across every
-// binary rebuilt from an image. Versions are normalized the same way the
-// in-image `go get` path normalizes them: a missing 'v' prefix is added and
-// pre-modules major>=2 dependencies gain the +incompatible build tag, since the
-// rebuild writes these values straight into go.mod requirements.
-func buildBinaryUpdateMap(updates unversioned.LangUpdatePackages) map[string]string {
-	updateMap := make(map[string]string)
-	log.Debugf("[updateMap] building from %d updates", len(updates))
-	for _, update := range updates {
-		if update.FixedVersion == "" {
-			log.Debugf("Skipping %s: no fixed version available", update.Name)
-			continue
-		}
-
-		// k8s.io/kubernetes has hundreds of replace directives and requires
-		// careful version coordination - skip for now
-		if strings.HasPrefix(update.Name, "k8s.io/kubernetes") {
-			log.Warnf("Skipping %s: k8s.io/kubernetes requires careful version coordination", update.Name)
-			continue
-		}
-
-		version := update.FixedVersion
-		if !strings.HasPrefix(version, "v") {
-			version = "v" + version
-		}
-		updateMap[update.Name] = appendIncompatibleIfNeeded(update.Name, version)
-	}
-	return updateMap
-}
-
-// attemptBinaryRebuild attempts to rebuild Go binaries using heuristic binary detection.
-// When stdlibFixedVersion is set, only binaries built with a Go version older than
-// that version are rebuilt for stdlib fixes. Binaries already on a new enough Go
-// version are skipped unless they also have dependency updates.
-func (gm *golangManager) attemptBinaryRebuild(
-	ctx context.Context,
-	currentState *llb.State,
-	updates unversioned.LangUpdatePackages,
-	stdlibFixedVersion string,
-) (*llb.State, []string, error) {
-	var failedPackages []string
-
-	log.Debug("Attempting Go binary rebuild via heuristic detection")
-
-	// Create rebuilder and detector
-	rebuilder := provenance.NewRebuilder()
-	detector := provenance.NewDetector()
-
-	// Detect Go binaries using go version -m
-	binaries, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, currentState, gm.config.Platform)
-	if detectErr != nil {
-		log.Debugf("Binary detection failed: %v", detectErr)
-	}
-
-	// Fallback: when detection fails but --go-vcs-url is provided,
-	// construct synthetic BinaryInfo from Trivy report data (PkgPath field).
-	// This enables Go binary patching on distroless/scratch images where
-	// `go version -m` cannot run due to missing shell.
-	if (detectErr != nil || len(binaries) == 0) && gm.goVCSURL != "" {
-		log.Info("Binary detection unavailable (distroless/scratch image?), falling back to Trivy report + --go-vcs-url")
-		binaries = buildSyntheticBinaryInfo(gm.goBinaryPaths, gm.goVCSURL, gm.goBinaryGoVersion)
-		if len(binaries) > 0 {
-			log.Infof("Constructed %d synthetic binary entries from Trivy report", len(binaries))
-		}
-	}
-
-	if len(binaries) == 0 {
-		for _, u := range updates {
-			failedPackages = append(failedPackages, u.Name)
-		}
-		if stdlibFixedVersion != "" {
-			failedPackages = append(failedPackages, goStdlibPackage)
-		}
-		if detectErr != nil {
-			return currentState, failedPackages, fmt.Errorf("binary detection failed: %w", detectErr)
-		}
-		return currentState, failedPackages, fmt.Errorf("no Go binaries detected in image")
-	}
-
-	log.Infof("Processing %d Go binaries for rebuild", len(binaries))
-
-	// Log what we found
-	for _, bi := range binaries {
-		log.Debugf("  Found: %s (%s, %d deps)", bi.Path, bi.GoVersion, len(bi.Dependencies))
-		if cgo, ok := bi.BuildSettings["CGO_ENABLED"]; ok {
-			log.Debugf("    CGO_ENABLED=%s", cgo)
-		}
-		if ldflags, ok := bi.BuildSettings["-ldflags"]; ok {
-			log.Debugf("    ldflags=%s", ldflags)
-		}
-	}
-
-	updateMap := buildBinaryUpdateMap(updates)
-
-	if len(updateMap) == 0 && stdlibFixedVersion == "" {
-		return currentState, failedPackages, fmt.Errorf("no version updates to apply")
-	}
-
-	if stdlibFixedVersion != "" {
-		log.Debugf("Stdlib fix requires Go >= %s - will check each binary individually", stdlibFixedVersion)
-	}
-
-	// Track overall results
-	state := currentState
-	totalRebuilt := 0
-	totalAttempted := 0
-	var rebuildFailures []rebuildFailure
-
-	// Image-level metadata reused across every binary in this image. Parse once to avoid
-	// re-unmarshalling the OCI config for every binary.
-	imageSourceLabel := extractOCISourceLabel(gm.config)
-
-	// Process each detected binary
-	for i, binaryInfo := range binaries {
-		binaryPath := binaryInfo.Path
-		log.Debugf("Processing binary %d/%d: %s", i+1, len(binaries), binaryPath)
-
-		// Convert this binary's info to build info, using OCI labels as fallback
-		// for source identification when VCS info is missing (e.g. -trimpath builds).
-		buildInfo := detector.ConvertBinaryInfoToBuildInfoWithLabels(binaryInfo, gm.config.ImageLabels)
-		if buildInfo == nil {
-			log.Warnf("Could not extract build info for %s, skipping", binaryPath)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no build info"})
-			continue
-		}
-
-		// Skip if this is a main module update (can't update the module we're building),
-		// and record it as failed so VEX never credits an unchanged main module.
-		mainModule := buildInfo.ModulePath
-		filteredUpdateMap := make(map[string]string)
-		for module, version := range updateMap {
-			if module == mainModule || strings.HasPrefix(module, mainModule+"/") {
-				log.Debugf("Skipping %s for binary %s: cannot update main module", module, binaryPath)
-				failedPackages = append(failedPackages, module)
-				continue
-			}
-			filteredUpdateMap[module] = version
-		}
-
-		// Check if this specific binary needs stdlib upgrade by comparing its
-		// Go version against the required fix version
-		binaryNeedsStdlib := false
-		if stdlibFixedVersion != "" {
-			binaryGoVersion := strings.TrimPrefix(binaryInfo.GoVersion, "go")
-			switch {
-			case binaryGoVersion == "":
-				// Synthetic binaries from distroless fallback have no Go version info.
-				// Assume they need stdlib rebuild since we can't prove otherwise.
-				binaryNeedsStdlib = true
-				log.Infof("  Binary %s has unknown Go version (synthetic), assuming stdlib rebuild needed", binaryPath)
-			case isValidGoVersion(binaryGoVersion) && isLessThanGoVersion(binaryGoVersion, stdlibFixedVersion):
-				binaryNeedsStdlib = true
-				log.Infof("  Binary %s (Go %s) needs stdlib upgrade to >= %s", binaryPath, binaryGoVersion, stdlibFixedVersion)
-			default:
-				log.Debugf("  Binary %s (Go %s) already has stdlib >= %s, no stdlib rebuild needed", binaryPath, binaryGoVersion, stdlibFixedVersion)
-			}
-		}
-
-		if len(filteredUpdateMap) == 0 && !binaryNeedsStdlib {
-			log.Debugf("No applicable updates for binary %s, skipping", binaryPath)
-			continue
-		}
-
-		// Log what information we have for this binary
-		log.Debugf("  Build info: Go %s, module: %s, CGO: %v",
-			buildInfo.GoVersion,
-			buildInfo.ModulePath,
-			buildInfo.CGOEnabled)
-
-		// Resolve source repository and commit for cloning.
-		// Primary: VCS metadata embedded in binary (go version -m).
-		// Fallback: OCI standard image labels, already extracted once into gm.config.ImageLabels
-		// by buildkit.Config setup — avoid re-parsing the raw image config here.
-		sourceRepo := buildInfo.BuildArgs["_sourceRepo"]
-		sourceCommit := buildInfo.BuildArgs["_sourceCommit"]
-		if sourceCommit == "" && gm.config.ImageLabels != nil {
-			ociRevision := gm.config.ImageLabels[ociAnnotationRevision]
-			ociSource := gm.config.ImageLabels[ociAnnotationSource]
-			if ociRevision != "" {
-				log.Infof("  Binary %s has no VCS info; using OCI image label revision: %s", binaryPath, ociRevision)
-				sourceCommit = ociRevision
-				buildInfo.BuildArgs["_sourceCommit"] = ociRevision
-				if sourceRepo == "" && ociSource != "" {
-					sourceRepo = ociSource
-					buildInfo.BuildArgs["_sourceRepo"] = ociSource
-				}
-			}
-		}
-
-		// Resolution paths cloneSourceCode supports: VCS metadata (sourceCommit + sourceRepo),
-		// --go-vcs-url override, OCI source label + image tag, or image-tag heuristic. Only
-		// fail-fast here when none of these can fire; otherwise let cloneSourceCode try and
-		// produce its specific error if every fallback ultimately fails.
-		hasFallback := gm.goVCSURL != "" || imageSourceLabel != "" || gm.imageRef != ""
-		switch {
-		case sourceCommit == "" && sourceRepo == "" && !hasFallback:
-			log.Warnf("  Binary %s has no VCS info, no --go-vcs-url, no OCI source label, "+
-				"and no image tag. Cannot rebuild without source.", binaryPath)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source resolution path"})
-			continue
-		case sourceCommit != "" && sourceRepo == "" && !hasFallback:
-			log.Warnf("  Binary %s has commit %s but no source repo and no fallback. "+
-				"Cannot rebuild without source.", binaryPath, sourceCommit)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: "no source repo"})
-			continue
-		default:
-			if sourceCommit != "" && sourceRepo != "" {
-				log.Debugf("  Source: %s @ %s", sourceRepo, sourceCommit)
-			} else {
-				log.Debugf("  Source: deferring resolution to cloneSourceCode (fallback path)")
-			}
-		}
-
-		for module, version := range filteredUpdateMap {
-			log.Debugf("  Will update %s to %s", module, version)
-		}
-
-		rebuildCtx := &provenance.RebuildContext{
-			Strategy:         provenance.RebuildStrategyHeuristic,
-			BuildInfo:        buildInfo,
-			BinaryInfo:       []*provenance.BinaryInfo{binaryInfo},
-			ImageLabels:      gm.config.ImageLabels,
-			ImageRef:         gm.imageRef,
-			GoVCSURL:         gm.goVCSURL,
-			ImageSourceLabel: imageSourceLabel,
-		}
-
-		// Attempt to rebuild this binary and merge into current state
-		totalAttempted++
-		newState, result, err := rebuilder.RebuildBinary(rebuildCtx, filteredUpdateMap, gm.config.Platform, state, binaryPath)
-		if err != nil {
-			log.Warnf("Failed to rebuild %s (skipping): %v", binaryPath, err)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", err)})
-			continue
-		}
-
-		if !result.Success {
-			log.Warnf("Rebuild unsuccessful for %s (skipping): %v", binaryPath, result.Error)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("%v", result.Error)})
-			continue
-		}
-
-		// Verify the rebuild actually works by doing an intermediate Solve.
-		// RebuildBinary only constructs the LLB graph — it doesn't execute it.
-		// Without this check, Copa logs success but the build may fail later.
-		verifyDef, verifyErr := newState.Marshal(ctx)
-		if verifyErr != nil {
-			log.Warnf("Failed to marshal rebuild state for %s (skipping): %v", binaryPath, verifyErr)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("marshal error: %v", verifyErr)})
-			continue
-		}
-		_, solveErr := gm.config.Client.Solve(ctx, gwclient.SolveRequest{
-			Definition: verifyDef.ToPB(),
-		})
-		if solveErr != nil {
-			log.Warnf("Binary rebuild for %s built LLB successfully but execution failed (skipping): %v", binaryPath, solveErr)
-			rebuildFailures = append(rebuildFailures, rebuildFailure{binaryPath: binaryPath, reason: fmt.Sprintf("build execution failed: %v", solveErr)})
-			continue
-		}
-
-		// Verified — update state for next iteration
-		state = &newState
-		totalRebuilt++
-		log.Debugf("Prepared rebuild for binary: %s", binaryPath)
-	}
-
-	// Check if we rebuilt anything
-	if totalRebuilt == 0 {
-		for module := range updateMap {
-			failedPackages = append(failedPackages, module)
-		}
-		if stdlibFixedVersion != "" {
-			failedPackages = append(failedPackages, goStdlibPackage)
-		}
-		if len(rebuildFailures) > 0 {
-			return currentState, failedPackages, fmt.Errorf("no binaries were successfully rebuilt: %v", rebuildFailures)
-		}
-		return currentState, failedPackages, fmt.Errorf("no binaries were successfully rebuilt")
-	}
-
-	// Verify that every reported Go binary path was actually detected and rebuilt;
-	// if a reported binary (e.g. under /srv/b) was missed by discovery, treat the
-	// rebuild as partial so VEX does not claim complete remediation.
-	detectedPaths := make(map[string]bool, len(binaries))
-	for _, bi := range binaries {
-		p := bi.Path
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		detectedPaths[p] = true
-	}
-	missingReportedBinaries := false
-	for _, rp := range gm.goBinaryPaths {
-		p := rp
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		if !detectedPaths[p] {
-			log.Warnf("Reported Go binary %s was not detected for rebuild; marking image-level Go binary updates incomplete", p)
-			missingReportedBinaries = true
-		}
-	}
-
-	if totalRebuilt < totalAttempted || len(rebuildFailures) > 0 || missingReportedBinaries {
-		log.Warnf("Partial patch: %d/%d attempted binaries rebuilt (missingReported=%v). Failed: %v", totalRebuilt, totalAttempted, missingReportedBinaries, rebuildFailures)
-		// Any failed or undetected binary leaves its requested module/stdlib updates
-		// unverified at the image level; report package names so VEX does not claim fixed.
-		for module := range updateMap {
-			failedPackages = append(failedPackages, module)
-		}
-		if stdlibFixedVersion != "" {
-			failedPackages = append(failedPackages, goStdlibPackage)
-		}
-	} else {
-		log.Infof("Prepared rebuild for %d/%d Go binaries", totalRebuilt, totalAttempted)
-	}
-
-	return state, failedPackages, nil
-}
-
 // goVerifyTarget pairs a module's metadata files with the subset of requested
 // updates that module is accountable for, captured before the update step
 // mutates them. workReplaces holds the replace directives of the go.work file
@@ -1429,6 +1445,7 @@ type goVerifyTarget struct {
 	goModPath       string
 	goSumPath       string
 	beforeGoModData []byte
+	beforeGoSumData []byte
 	workReplaces    []*modfile.Replace
 	updates         unversioned.LangUpdatePackages
 }
@@ -1477,7 +1494,7 @@ func (gm *golangManager) collectGoVerifyTargets(
 
 	targets := make([]goVerifyTarget, 0, len(modDirs))
 	for _, modDir := range modDirs {
-		goModPath, goSumPath := modDir+"/go.mod", modDir+"/go.sum"
+		goModPath, goSumPath := path.Join(modDir, "go.mod"), path.Join(modDir, "go.sum")
 		goModBytes, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, state, goModPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s before update: %w", goModPath, err)
@@ -1486,7 +1503,7 @@ func (gm *golangManager) collectGoVerifyTargets(
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s before update: %w", goSumPath, err)
 		}
-		applicable, err := filterUpdatesInGoMod(goModBytes, goSumBytes, updates)
+		applicable, err := filterUpdatesInGoMod(goModBytes, goSumBytes, updatesForGoModule(updates, modDir))
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", goModPath, err)
 		}
@@ -1498,11 +1515,55 @@ func (gm *golangManager) collectGoVerifyTargets(
 			goModPath:       goModPath,
 			goSumPath:       goSumPath,
 			beforeGoModData: goModBytes,
+			beforeGoSumData: goSumBytes,
 			workReplaces:    workReplaces,
 			updates:         applicable,
 		})
 	}
 	return targets, nil
+}
+
+// goGetCommands returns the `go get` commands for the updates that targets still
+// need. Of several updates to one module the highest version wins, and a module
+// that already has the fix everywhere is left alone, because `go get` lowers a
+// module when it is asked for an older version.
+func goGetCommands(targets []goVerifyTarget) ([]string, error) {
+	versions := make(map[string]string)
+	var names []string
+	for _, t := range targets {
+		for _, u := range t.updates {
+			if u.FixedVersion == "" {
+				log.Warnf("No fixed version for %s, skipping", u.Name)
+				continue
+			}
+			if strings.ContainsAny(u.Name, shellUnsafeChars) {
+				return nil, fmt.Errorf("package name contains unsafe characters: %s", u.Name)
+			}
+			if strings.HasPrefix(u.Name, "-") {
+				return nil, fmt.Errorf("package name cannot start with '-': %s", u.Name)
+			}
+			if strings.ContainsAny(u.FixedVersion, shellUnsafeChars) {
+				return nil, fmt.Errorf("version contains unsafe characters: %s for package %s", u.FixedVersion, u.Name)
+			}
+			if verifyGoModUpdates(t.beforeGoModData, t.beforeGoSumData, t.workReplaces, unversioned.LangUpdatePackages{u}) == nil {
+				log.Debugf("%s already has %s %s or newer", t.goModPath, u.Name, u.FixedVersion)
+				continue
+			}
+			required := goModuleRequirement(u.Name, u.FixedVersion)
+			existing, seen := versions[u.Name]
+			if !seen {
+				names = append(names, u.Name)
+			}
+			if !seen || isLessThanGoVersion(existing, required) {
+				versions[u.Name] = required
+			}
+		}
+	}
+	commands := make([]string, 0, len(names))
+	for _, name := range names {
+		commands = append(commands, fmt.Sprintf("go get %s@%s", name, versions[name]))
+	}
+	return commands, nil
 }
 
 // updateGoModule updates a single Go module or workspace. On failure it returns
@@ -1517,9 +1578,16 @@ func (gm *golangManager) updateGoModule(
 ) (llb.State, []string, []string, error) {
 	state := *currentState
 
+	// Leave out updates for modules elsewhere, so that a failure here is not theirs.
+	updates = slices.DeleteFunc(slices.Clone(updates), func(u unversioned.UpdatePackage) bool {
+		dir := goModDir(&u)
+		// A workspace can use modules from anywhere, and leaves out others itself.
+		return dir != "" && dir != path.Clean(modPath) && !isWorkspace
+	})
+
 	// Validate modPath before shell interpolation (comes from target image filesystem)
 	if strings.ContainsAny(modPath, shellUnsafeChars) {
-		return state, getPackageNames(updates), nil, fmt.Errorf("go.mod path contains unsafe characters: %s", modPath)
+		return state, goUpdateKeys(updates), nil, fmt.Errorf("go.mod path contains unsafe characters: %s", modPath)
 	}
 
 	// Validate input package names/versions before touching BuildKit state.
@@ -1528,86 +1596,56 @@ func (gm *golangManager) updateGoModule(
 			continue
 		}
 		if strings.ContainsAny(u.Name, shellUnsafeChars) {
-			return state, getPackageNames(updates), nil, fmt.Errorf("package name contains unsafe characters: %s", u.Name)
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("package name contains unsafe characters: %s", u.Name)
 		}
 		if strings.HasPrefix(u.Name, "-") {
-			return state, getPackageNames(updates), nil, fmt.Errorf("package name cannot start with '-': %s", u.Name)
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("package name cannot start with '-': %s", u.Name)
 		}
 		if strings.ContainsAny(u.FixedVersion, shellUnsafeChars) {
-			return state, getPackageNames(updates), nil, fmt.Errorf("version contains unsafe characters: %s for package %s", u.FixedVersion, u.Name)
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("version contains unsafe characters: %s for package %s", u.FixedVersion, u.Name)
 		}
 	}
 
 	// Record what to verify while the pre-update go.mod files are still intact.
 	verifyTargets, err := gm.collectGoVerifyTargets(ctx, &state, modPath, isWorkspace, updates)
 	if err != nil {
-		return state, getPackageNames(updates), nil, err
+		return state, goUpdateKeys(updates), nil, err
 	}
-	// Collect ONLY the updates accountable to at least one member module in
-	// verifyTargets so unrelated dependencies from other modules are never passed
-	// to `go get` here.
-	scopedByName := make(map[string]unversioned.UpdatePackage)
-	var scopedUpdates unversioned.LangUpdatePackages
-	for _, t := range verifyTargets {
-		for _, u := range t.updates {
-			if _, seen := scopedByName[u.Name]; !seen {
-				scopedByName[u.Name] = u
-				scopedUpdates = append(scopedUpdates, u)
-			}
-		}
-	}
-	if len(scopedUpdates) == 0 {
+	if len(verifyTargets) == 0 {
 		log.Debugf("Skipping Go module update at %s: no accountable updates in go.mod/go.sum", modPath)
 		return state, nil, nil, nil
 	}
 
-	// Build list of 'go get' commands ONLY for scopedUpdates with input validation
-	var getCommands []string
-	for _, u := range scopedUpdates {
-		if u.FixedVersion != "" {
-			if strings.ContainsAny(u.Name, shellUnsafeChars) {
-				return state, getPackageNames(updates), nil, fmt.Errorf("package name contains unsafe characters: %s", u.Name)
-			}
-			if strings.HasPrefix(u.Name, "-") {
-				return state, getPackageNames(updates), nil, fmt.Errorf("package name cannot start with '-': %s", u.Name)
-			}
-			if strings.ContainsAny(u.FixedVersion, shellUnsafeChars) {
-				return state, getPackageNames(updates), nil, fmt.Errorf("version contains unsafe characters: %s for package %s", u.FixedVersion, u.Name)
-			}
-			// Ensure version has 'v' prefix
-			version := u.FixedVersion
-			if !strings.HasPrefix(version, "v") {
-				version = "v" + version
-			}
-			version = appendIncompatibleIfNeeded(u.Name, version)
-			spec := fmt.Sprintf("%s@%s", u.Name, version)
-			getCommands = append(getCommands, fmt.Sprintf("go get %s", spec))
-		} else {
-			log.Warnf("No fixed version for %s, skipping", u.Name)
+	// Request ONLY updates a module is accountable for, so that unrelated
+	// dependencies are never passed to `go get`. A workspace root need not be a
+	// module, so each member is updated in its own directory.
+	for i := range verifyTargets {
+		target := &verifyTargets[i]
+		dir := path.Dir(target.goModPath)
+		if strings.ContainsAny(dir, shellUnsafeChars) {
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("go.mod path contains unsafe characters: %s", dir)
 		}
+		getCommands, err := goGetCommands([]goVerifyTarget{*target})
+		if err != nil {
+			return state, goUpdateKeys(updates), nil, err
+		}
+		if len(getCommands) == 0 {
+			continue
+		}
+		// Add 'go mod tidy -e' after updates. The -e flag tolerates broken
+		// upstream go.mod files (missing transitive packages, stale module
+		// paths) so a CVE patch is not blocked by unrelated upstream module
+		// hygiene issues. The subsequent `go build` will still fail loudly
+		// if the patched module graph cannot produce a working binary.
+		updateCmd := buildGoUpdateCmd(dir, strings.Join(getCommands, " && "))
+
+		log.Debugf("Executing Go module updates: %s", updateCmd)
+
+		state = state.Run(
+			llb.Shlex(updateCmd),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
 	}
-
-	if len(getCommands) == 0 {
-		log.Debug("No package updates to apply")
-		return state, nil, nil, nil
-	}
-
-	// Execute all 'go get' commands
-	allGetCmd := strings.Join(getCommands, " && ")
-
-	// Add 'go mod tidy -e' after updates. The -e flag tolerates broken
-	// upstream go.mod files (missing transitive packages, stale module
-	// paths) so a CVE patch is not blocked by unrelated upstream module
-	// hygiene issues. The subsequent `go build` will still fail loudly
-	// if the patched module graph cannot produce a working binary.
-	updateCmd := buildGoUpdateCmd(modPath, allGetCmd)
-
-	log.Debugf("Executing Go module updates: %s", updateCmd)
-
-	state = state.Run(
-		llb.Shlex(updateCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
 
 	// Confirm the bumps survived 'go mod tidy -e' instead of trusting the exit
 	// code. A workspace runs the same `go get` list in every member module, so a
@@ -1618,8 +1656,8 @@ func (gm *golangManager) updateGoModule(
 	// an unreported package is treated as remediated.
 	pendingProofs := make(map[string]int, len(updates))
 	for _, target := range verifyTargets {
-		for _, u := range target.updates {
-			pendingProofs[u.Name]++
+		for i := range target.updates {
+			pendingProofs[goUpdateKey(&target.updates[i])]++
 		}
 	}
 	for _, target := range verifyTargets {
@@ -1637,8 +1675,8 @@ func (gm *golangManager) updateGoModule(
 		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, target.workReplaces, target.updates); verifyErr != nil {
 			return state, unverifiedUpdateNames(updates, pendingProofs), nil, fmt.Errorf("go module update verification failed for %s: %w", target.goModPath, verifyErr)
 		}
-		for _, u := range target.updates {
-			pendingProofs[u.Name]--
+		for i := range target.updates {
+			pendingProofs[goUpdateKey(&target.updates[i])]--
 		}
 	}
 
@@ -1646,7 +1684,11 @@ func (gm *golangManager) updateGoModule(
 	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
 	if hasVendor {
 		log.Debugf("Vendor directory detected, running 'go mod vendor' at %s", modPath)
-		vendorCmd := fmt.Sprintf(`sh -c 'cd %s && go mod vendor'`, modPath)
+		vendor := "go mod vendor"
+		if isWorkspace {
+			vendor = "go work vendor"
+		}
+		vendorCmd := fmt.Sprintf(`sh -c 'cd %s && %s'`, modPath, vendor)
 		state = state.Run(
 			llb.Shlex(vendorCmd),
 			llb.WithProxy(utils.GetProxy()),
@@ -1674,16 +1716,12 @@ func (gm *golangManager) upgradePackagesWithTooling(
 	updates unversioned.LangUpdatePackages,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
-	var failedPackages []string
-
-	// Detect go.mod locations
-	goModPaths, err := gm.detectGoModules(ctx, currentState)
-	if err != nil || len(goModPaths) == 0 {
-		log.Warn("No go.mod files detected in image for tooling container strategy")
-		for _, u := range updates {
-			failedPackages = append(failedPackages, u.Name)
-		}
-		return currentState, failedPackages, fmt.Errorf("no go.mod files detected in image; cannot update Go modules")
+	// Record which updates each module is accountable for before any module is
+	// touched. The same updates can concern several modules, and a module that never
+	// depended on a package cannot be asked for it.
+	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates)
+	if err != nil {
+		return currentState, goUpdateKeys(updates), err
 	}
 
 	// Detect Go version (or use default)
@@ -1694,101 +1732,130 @@ func (gm *golangManager) upgradePackagesWithTooling(
 
 	state := *currentState
 
-	// Validate every module path before one of them is interpolated into a shell
-	// command further down.
-	for _, modPath := range goModPaths {
-		if strings.ContainsAny(modPath, shellUnsafeChars) {
-			return currentState, getPackageNames(updates), fmt.Errorf("go.mod path contains unsafe characters: %s", modPath)
-		}
-	}
-
-	// Record which updates each module is accountable for before any module is
-	// touched. The same `go get` list runs against every module in the image, so
-	// verifying all of them against one module would fail a module that never
-	// depended on the vulnerable package. Collecting up front also keeps
-	// reporting honest: a failure partway through leaves the remaining modules
-	// unprocessed, and the packages they carry must still be reported as
-	// unpatched instead of assumed remediated.
-	accountableUpdates := make(map[string]unversioned.LangUpdatePackages, len(goModPaths))
-	beforeGoModByPath := make(map[string][]byte, len(goModPaths))
-	pendingProofs := make(map[string]int, len(updates))
-	for _, modPath := range goModPaths {
-		targets, targetErr := gm.collectGoVerifyTargets(ctx, currentState, modPath, false, updates)
-		if targetErr != nil {
-			return currentState, getPackageNames(updates), targetErr
-		}
-		for _, target := range targets {
-			accountableUpdates[modPath] = target.updates
-			beforeGoModByPath[modPath] = target.beforeGoModData
-			for _, u := range target.updates {
-				pendingProofs[u.Name]++
+	updated := make(map[string]*goModuleFiles, len(targets))
+	for i := range targets {
+		newState, files, err := gm.updateGoModuleWithTooling(ctx, &state, &targets[i], toolingImage)
+		if err != nil {
+			log.Errorf("Failed to update module at %s: %v", targets[i].dir, err)
+			if !ignoreErrors {
+				return currentState, goUpdateKeys(updates), err
 			}
+			continue // The module stays as it is.
 		}
+		state = newState
+		updated[targets[i].dir] = files
 	}
 
-	// Process each module path that actually has accountable updates.
-	for _, modPath := range goModPaths {
-		moduleUpdates := accountableUpdates[modPath]
-		if len(moduleUpdates) == 0 {
-			log.Debugf("Skipping Go module at %s in tooling container: no accountable updates", modPath)
+	vendored, err := gm.vendorGoWorkspaces(ctx, &state, workspaces, updated, toolingImage)
+	if err != nil {
+		// The members do not match the vendored sources, so none of them can be kept.
+		log.Error(err)
+		if !ignoreErrors {
+			return currentState, goUpdateKeys(updates), err
+		}
+		return currentState, goUpdateKeys(updates), nil
+	}
+	state = vendored
+
+	log.Warn("Note: Go binaries are not automatically rebuilt in tooling container strategy. Updated go.mod/go.sum only.")
+
+	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, updated)
+	if err != nil {
+		log.Error(err)
+		if !ignoreErrors {
+			return currentState, failed, err
+		}
+	}
+	return &state, failed, nil
+}
+
+// vendorGoWorkspaces replaces the vendor directory next to each go.work file whose
+// members were updated. The go command refuses one that does not match them.
+func (gm *golangManager) vendorGoWorkspaces(
+	ctx context.Context, currentState *llb.State, workspaces *goWorkspaces, updated map[string]*goModuleFiles, toolingImage string,
+) (llb.State, error) {
+	state := *currentState
+	for _, root := range workspaces.order {
+		members := workspaces.byDir[root].memberDirs
+		if !slices.ContainsFunc(members, func(dir string) bool { return updated[dir] != nil }) {
 			continue
 		}
-		log.Debugf("Updating Go module at %s using tooling container", modPath)
-
-		// Create tooling container state with target platform
-		var toolingState llb.State
+		vendorDir := path.Join(root, "vendor")
+		modulesFile := path.Join(vendorDir, "modules.txt")
+		exists, err := common.StateFileExists(ctx, gm.config.Client, &state, gm.config.Platform, modulesFile)
+		if err != nil {
+			return llb.State{}, fmt.Errorf("failed to look for %s: %w", modulesFile, err)
+		}
+		if !exists {
+			continue
+		}
+		log.Debugf("Updating the vendor directory of the workspace at %s using tooling container", root)
+		opts := []llb.ImageOption{}
 		if gm.config.Platform != nil {
-			toolingState = llb.Image(toolingImage, llb.Platform(*gm.config.Platform))
-		} else {
-			toolingState = llb.Image(toolingImage)
+			opts = append(opts, llb.Platform(*gm.config.Platform))
 		}
-
-		// Copy go.mod, go.sum, and go.work if exists from target to tooling
-		toolingState = toolingState.File(
-			llb.Copy(state, modPath+"/go.mod", "/workspace/go.mod", &llb.CopyInfo{
-				CreateDestPath: true,
-			}),
+		// The paths in go.work can be relative, so everything stays where it is.
+		tooling := llb.Image(toolingImage, opts...).AddEnv("PATH", toolingGoPath).File(
+			llb.Copy(state, path.Join(root, "go.work*"), root+"/", &llb.CopyInfo{CreateDestPath: true, AllowWildcard: true}),
 		)
-
-		// Copy go.sum if it exists
-		copyGoSum := llb.Copy(state, modPath+"/go.sum", "/workspace/go.sum", &llb.CopyInfo{
-			AllowWildcard:  true,
-			CreateDestPath: true,
-		})
-		toolingState = toolingState.File(copyGoSum)
-
-		// Build update commands ONLY for this module's accountable updates so
-		// unrelated dependencies are never passed to `go get`.
-		var getCommands []string
-		for _, u := range moduleUpdates {
-			if u.FixedVersion != "" {
-				if strings.ContainsAny(u.Name, shellUnsafeChars) {
-					return currentState, getPackageNames(updates), fmt.Errorf("package name contains unsafe characters: %s", u.Name)
-				}
-				if strings.HasPrefix(u.Name, "-") {
-					return currentState, getPackageNames(updates), fmt.Errorf("package name cannot start with '-': %s", u.Name)
-				}
-				if strings.ContainsAny(u.FixedVersion, shellUnsafeChars) {
-					return currentState, getPackageNames(updates), fmt.Errorf("version contains unsafe characters: %s for package %s", u.FixedVersion, u.Name)
-				}
-				version := u.FixedVersion
-				if !strings.HasPrefix(version, "v") {
-					version = "v" + version
-				}
-				version = appendIncompatibleIfNeeded(u.Name, version)
-				spec := fmt.Sprintf("%s@%s", u.Name, version)
-				getCommands = append(getCommands, fmt.Sprintf("go get %s", spec))
-			}
+		for _, dir := range members {
+			tooling = tooling.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 		}
-
-		if len(getCommands) == 0 {
-			continue
+		tooling = tooling.Dir(root).Run(
+			llb.Args([]string{"go", "work", "vendor"}),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
+		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, modulesFile); err != nil {
+			return llb.State{}, fmt.Errorf("failed to update the vendor directory of the workspace at %s: %w", root, err)
 		}
+		state = state.File(llb.Rm(vendorDir).Copy(tooling, vendorDir, vendorDir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+	}
+	return state, nil
+}
 
-		allGetCmd := strings.Join(getCommands, " && ")
+// updateGoModuleWithTooling updates one module in a container of toolingImage. It
+// returns the state with the updated files, and the go.mod and go.sum files themselves.
+func (gm *golangManager) updateGoModuleWithTooling(
+	ctx context.Context, currentState *llb.State, target *goModuleTarget, toolingImage string,
+) (llb.State, *goModuleFiles, error) {
+	state, modPath := *currentState, target.dir
+	// The path is interpolated into a shell command further down.
+	if strings.ContainsAny(modPath, shellUnsafeChars) {
+		return llb.State{}, nil, fmt.Errorf("go.mod path contains unsafe characters: %s", modPath)
+	}
+	log.Debugf("Updating Go module at %s using tooling container", modPath)
+
+	// Create tooling container state with target platform
+	var toolingState llb.State
+	if gm.config.Platform != nil {
+		toolingState = llb.Image(toolingImage, llb.Platform(*gm.config.Platform))
+	} else {
+		toolingState = llb.Image(toolingImage)
+	}
+	// The image's own environment is not part of the state.
+	toolingState = toolingState.AddEnv("PATH", toolingGoPath)
+
+	// The Go source, if the image has it, says which requirements are in use.
+	toolingState = toolingState.File(
+		llb.Copy(state, modPath, "/workspace", &llb.CopyInfo{
+			CreateDestPath:      true,
+			CopyDirContentsOnly: true,
+			AllowWildcard:       true,
+			AllowEmptyWildcard:  true,
+			IncludePatterns:     []string{"go.mod", "go.sum", "**/*.go"},
+		}),
+	)
+
+	// Build update commands ONLY for this module's accountable updates so
+	// unrelated dependencies are never passed to `go get`.
+	getCommands, err := goGetCommands([]goVerifyTarget{target.goVerifyTarget})
+	if err != nil {
+		return llb.State{}, nil, err
+	}
+	if len(getCommands) > 0 {
 		// -e tolerates broken upstream go.mod files; see comment in the
 		// primary updateCmd above.
-		updateCmd := buildGoUpdateCmd("/workspace", allGetCmd)
+		updateCmd := buildGoUpdateCmd("/workspace", strings.Join(getCommands, " && "))
 
 		log.Debugf("Executing in tooling container: %s", updateCmd)
 
@@ -1796,75 +1863,54 @@ func (gm *golangManager) upgradePackagesWithTooling(
 			llb.Shlex(updateCmd),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
+	}
 
-		// Confirm the bumps survived 'go mod tidy -e' and the go directive was
-		// preserved. Because returning currentState discards all prior module
-		// mutations in this loop, every update in `updates` must be reported as
-		// failed on error.
-		goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, "/workspace/go.mod")
-		if extractErr != nil {
-			return currentState, getPackageNames(updates), fmt.Errorf("failed to read go.mod after update at %s: %w", modPath, extractErr)
-		}
-		goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, "/workspace/go.sum")
-		if goSumErr != nil {
-			return currentState, getPackageNames(updates), fmt.Errorf("failed to read go.sum after update at %s: %w", modPath, goSumErr)
-		}
-		if dirErr := verifyGoDirectivePreserved(beforeGoModByPath[modPath], goModBytes); dirErr != nil {
-			return currentState, getPackageNames(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
-		}
-		if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, nil, moduleUpdates); verifyErr != nil {
-			return currentState, getPackageNames(updates), fmt.Errorf("go module update verification failed at %s: %w", modPath, verifyErr)
-		}
-		for _, u := range moduleUpdates {
-			pendingProofs[u.Name]--
-		}
+	// Confirm the bumps survived 'go mod tidy -e' and the go directive was
+	// preserved.
+	goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, "/workspace/go.mod")
+	if extractErr != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to read go.mod after update at %s: %w", modPath, extractErr)
+	}
+	goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, "/workspace/go.sum")
+	if goSumErr != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to read go.sum after update at %s: %w", modPath, goSumErr)
+	}
+	if dirErr := verifyGoDirectivePreserved(target.beforeGoModData, goModBytes); dirErr != nil {
+		return llb.State{}, nil, fmt.Errorf("go module update verification failed at %s: %w", modPath, dirErr)
+	}
+	if verifyErr := verifyGoModUpdates(goModBytes, goSumBytes, target.workReplaces, target.updates); verifyErr != nil {
+		return llb.State{}, nil, fmt.Errorf("go module update verification failed at %s: %w", modPath, verifyErr)
+	}
 
-		// Check if vendor exists in original and update if so
-		hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
-		if hasVendor {
-			log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
-			vendorCmd := `sh -c 'cd /workspace && go mod vendor'`
-			toolingState = toolingState.Dir("/workspace").Run(
-				llb.Shlex(vendorCmd),
-				llb.WithProxy(utils.GetProxy()),
-			).Root()
+	// Check if vendor exists in original and update if so
+	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
+	if hasVendor {
+		log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
+		vendorCmd := `sh -c 'cd /workspace && go mod vendor'`
+		toolingState = toolingState.Dir("/workspace").Run(
+			llb.Shlex(vendorCmd),
+			llb.WithProxy(utils.GetProxy()),
+		).Root()
 
-			// Copy vendor directory back
-			state = state.File(
-				llb.Copy(toolingState, "/workspace/vendor", modPath+"/vendor", &llb.CopyInfo{
-					CopyDirContentsOnly: true,
-					CreateDestPath:      true,
-				}),
-			)
-		}
-
-		// Copy updated go.mod and go.sum back to target
+		// Copy vendor directory back
 		state = state.File(
-			llb.Copy(toolingState, "/workspace/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
-		)
-		state = state.File(
-			llb.Copy(toolingState, "/workspace/go.sum", modPath+"/go.sum", &llb.CopyInfo{
-				AllowWildcard: true,
+			llb.Copy(toolingState, "/workspace/vendor", modPath+"/vendor", &llb.CopyInfo{
+				CopyDirContentsOnly: true,
+				CreateDestPath:      true,
 			}),
 		)
 	}
 
-	log.Warn("Note: Go binaries are not automatically rebuilt in tooling container strategy. Updated go.mod/go.sum only.")
-
-	proven := make(map[string]bool, len(updates))
-	for _, name := range provenUpdateNames(updates, pendingProofs) {
-		proven[name] = true
-	}
-	if unproven := unprovenGoUpdates(updates, proven, failedPackages); len(unproven) > 0 {
-		unprovenErr := errUnprovenGoUpdates(unproven)
-		log.Error(unprovenErr)
-		failedPackages = append(failedPackages, unproven...)
-		if !ignoreErrors {
-			return currentState, failedPackages, unprovenErr
-		}
-	}
-
-	return &state, failedPackages, nil
+	// Copy updated go.mod and go.sum back to target
+	state = state.File(
+		llb.Copy(toolingState, "/workspace/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
+	)
+	state = state.File(
+		llb.Copy(toolingState, "/workspace/go.sum", modPath+"/go.sum", &llb.CopyInfo{
+			AllowWildcard: true,
+		}),
+	)
+	return state, &goModuleFiles{goMod: goModBytes, goSum: goSumBytes}, nil
 }
 
 // extractOCISourceLabel reads org.opencontainers.image.source from the image's OCI config labels.
