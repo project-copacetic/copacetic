@@ -29,6 +29,8 @@ type goBinaryTarget struct {
 
 	modules map[string]string // module path -> version to require
 	stdlib  string            // oldest Go release with every requested fix, if any
+	// requested are the findings that the binary is rebuilt for.
+	requested unversioned.LangUpdatePackages
 
 	rebuilt *provenance.BinaryInfo // what replaced the binary, once verified
 	failure string                 // why it was not replaced
@@ -184,6 +186,7 @@ func normalizeGoVersion(v string) string {
 
 // request adds u to what t is rebuilt with, keeping the highest version per module.
 func (t *goBinaryTarget) request(u *unversioned.UpdatePackage) {
+	t.requested = append(t.requested, *u)
 	if u.Name == goStdlibPackage {
 		if fixed := provenance.ParseGoRelease(u.FixedVersion); t.stdlib == "" || version.Compare(t.stdlib, fixed) < 0 {
 			t.stdlib = fixed
@@ -196,29 +199,24 @@ func (t *goBinaryTarget) request(u *unversioned.UpdatePackage) {
 	}
 }
 
-// observed returns the version of the named package in the rebuilt binary and
-// whether it carries the fix.
-func (t *goBinaryTarget) observed(name, fixedVersion string) (string, bool) {
-	if name == goStdlibPackage {
-		current, fixed := provenance.ParseGoRelease(t.rebuilt.GoVersion), provenance.ParseGoRelease(fixedVersion)
-		return strings.TrimPrefix(current, "go"), current != "" && fixed != "" && version.Compare(current, fixed) >= 0
+// observed returns the version of the reported package in the rebuilt binary and
+// whether it fixes u.
+func (t *goBinaryTarget) observed(u *unversioned.UpdatePackage) (string, bool) {
+	if u.Name == goStdlibPackage {
+		current, fixed := provenance.ParseGoRelease(t.rebuilt.GoVersion), provenance.ParseGoRelease(u.FixedVersion)
+		seen := strings.TrimPrefix(current, "go")
+		return seen, current != "" && fixed != "" && version.Compare(current, fixed) >= 0 && satisfiesAdvisory(u, seen)
 	}
-	current := t.rebuilt.Dependencies[name]
-	return current, semver.IsValid(current) && !isLessThanGoVersion(current, fixedVersion)
+	current := t.rebuilt.Dependencies[u.Name]
+	return current, semver.IsValid(current) && !isLessThanGoVersion(current, u.FixedVersion) && satisfiesAdvisory(u, current)
 }
 
 // appliesAnyFix reports whether the rebuilt binary has at least one requested fix.
 func (t *goBinaryTarget) appliesAnyFix() bool {
-	for name, v := range t.modules {
-		if _, ok := t.observed(name, v); ok {
-			return true
-		}
-	}
-	if t.stdlib == "" {
-		return false
-	}
-	_, ok := t.observed(goStdlibPackage, t.stdlib)
-	return ok
+	return slices.ContainsFunc(t.requested, func(u unversioned.UpdatePackage) bool {
+		_, ok := t.observed(&u)
+		return ok
+	})
 }
 
 // recordGoBinaryFixes turns the state of the targets into an outcome per report
@@ -246,7 +244,7 @@ func (gm *golangManager) recordGoBinaryFixes(fixes []*goBinaryFix) {
 				reason = fmt.Sprintf("%s: %s", t.path, t.failure)
 				break
 			}
-			seen, ok := t.observed(u.Name, u.FixedVersion)
+			seen, ok := t.observed(u)
 			if !ok {
 				reason = fmt.Sprintf("rebuilt %s has version %q, not the fix", t.path, seen)
 				break

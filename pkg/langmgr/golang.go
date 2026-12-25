@@ -34,11 +34,10 @@ const (
 )
 
 const (
-	goCheckFile        = "/copa-go-check"
-	goModDetectFile    = "/copa-go-mod-paths"
-	goWorkDetectFile   = "/copa-go-work-path"
-	goVendorDetectFile = "/copa-go-vendor-check"
-	goVersionFile      = "/copa-go-version"
+	goCheckFile      = "/copa-go-check"
+	goModDetectFile  = "/copa-go-mod-paths"
+	goWorkDetectFile = "/copa-go-work-path"
+	goVersionFile    = "/copa-go-version"
 	// defaultToolingGoTag is the fallback Docker tag when Go version can't be
 	// detected from the image. Uses "1" to always get the latest stable Go 1.x.
 	defaultToolingGoTag = "1"
@@ -350,6 +349,12 @@ func observeGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modf
 	return observed, nil
 }
 
+// satisfiesAdvisory reports whether version has the fix for u, whose advisory can list
+// one for each release branch. Without a list, the caller has only the fixed version.
+func satisfiesAdvisory(u *unversioned.UpdatePackage, version string) bool {
+	return u.AdvisoryFixedVersions == "" || report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, version)
+}
+
 // weakestGoVersion returns the version that says least about whether u is fixed
 // where versions are all in use: one that does not satisfy the advisory, if there
 // is any, or else the lowest. A higher version need not have the fix, since an
@@ -357,7 +362,7 @@ func observeGoModUpdates(goModContent, goSumContent []byte, workReplaces []*modf
 func weakestGoVersion(u *unversioned.UpdatePackage, versions []string) string {
 	weakest := ""
 	for _, version := range versions {
-		if u.AdvisoryFixedVersions != "" && !report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, version) {
+		if !satisfiesAdvisory(u, version) {
 			return version
 		}
 		if weakest == "" || isLessThanGoVersion(version, weakest) {
@@ -1203,25 +1208,14 @@ func (gm *golangManager) verifyGoModules(
 	return failed, reasons
 }
 
-// detectVendor checks if a vendor directory exists at the given module path.
+// detectVendor checks if the module at modPath has a vendor directory.
 func (gm *golangManager) detectVendor(ctx context.Context, currentState *llb.State, modPath string) (bool, error) {
-	// Defense-in-depth: validate modPath even though callers should also validate.
-	if strings.ContainsAny(modPath, shellUnsafeChars) {
-		return false, fmt.Errorf("modPath contains unsafe characters: %s", modPath)
-	}
-	checkCmd := fmt.Sprintf(`sh -c 'if [ -d "%s/vendor" ]; then echo ok > %s; fi'`, modPath, goVendorDetectFile)
-	checked := currentState.Run(
-		llb.Shlex(checkCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	_, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &checked, goVendorDetectFile)
+	modulesFile := path.Join(modPath, "vendor", "modules.txt")
+	exists, err := common.StateFileExists(ctx, gm.config.Client, currentState, gm.config.Platform, modulesFile)
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("failed to look for %s: %w", modulesFile, err)
 	}
-
-	log.Debugf("Vendor directory detected at %s/vendor", modPath)
-	return true, nil
+	return exists, nil
 }
 
 // detectGoVersion attempts to detect the Go version from the binary or go.mod.
@@ -1319,11 +1313,16 @@ func (gm *golangManager) upgradeGoModules(
 	}
 
 	for i := range updates {
-		key := goUpdateKey(&updates[i])
-		if versions := gm.observedModules[key]; len(versions) > 0 && !slices.Contains(failed, key) {
-			gm.recordOutcome(&updates[i], weakestGoVersion(&updates[i], versions), unversioned.TargetStatusVerified, "")
+		u, key := &updates[i], goUpdateKey(&updates[i])
+		versions := gm.observedModules[key]
+		if len(versions) == 0 || slices.Contains(failed, key) {
+			gm.recordOutcome(u, "", unversioned.TargetStatusFailed, "the update could not be applied and verified in go.mod or go.sum")
+			continue
+		}
+		if seen := weakestGoVersion(u, versions); satisfiesAdvisory(u, seen) {
+			gm.recordOutcome(u, seen, unversioned.TargetStatusVerified, "")
 		} else {
-			gm.recordOutcome(&updates[i], "", unversioned.TargetStatusFailed, "the update could not be applied and verified in go.mod or go.sum")
+			gm.recordOutcome(u, seen, unversioned.TargetStatusFailed, fmt.Sprintf("the build selects %s, which does not have the fix", seen))
 		}
 	}
 	return state, nil
@@ -1344,13 +1343,48 @@ func (gm *golangManager) upgradePackages(
 		goExists = false
 	}
 
-	if !goExists {
+	upgrade := gm.upgradePackagesInImage
+	if goExists {
+		log.Debug("Go toolchain found in target image. Updating modules in-place.")
+	} else {
 		log.Debug("Go toolchain not found in target image. Using tooling container strategy.")
-		return gm.upgradePackagesWithTooling(ctx, currentState, updates, ignoreErrors)
+		upgrade = gm.upgradePackagesWithTooling
 	}
 
-	log.Debug("Go toolchain found in target image. Updating modules in-place.")
+	// The members of a workspace whose vendor directory cannot be updated have to stay
+	// as they are. Start over without them, which keeps the updates of other modules.
+	excluded := make(map[string]bool)
+	for {
+		state, failed, err := upgrade(ctx, currentState, updates, excluded, ignoreErrors)
+		var vendorErr *goVendorError
+		if !ignoreErrors || !errors.As(err, &vendorErr) {
+			return state, failed, err
+		}
+		log.Warnf("Leaving the modules %v as they are: %v", vendorErr.members, err)
+		for _, dir := range vendorErr.members {
+			excluded[dir] = true
+		}
+	}
+}
 
+// goVendorError means that the vendor directory of a workspace could not be updated.
+type goVendorError struct {
+	members []string
+	err     error
+}
+
+func (e *goVendorError) Error() string { return e.err.Error() }
+func (e *goVendorError) Unwrap() error { return e.err }
+
+// upgradePackagesInImage updates the Go modules with the image's own Go, except for
+// the module directories in excluded.
+func (gm *golangManager) upgradePackagesInImage(
+	ctx context.Context,
+	currentState *llb.State,
+	updates unversioned.LangUpdatePackages,
+	excluded map[string]bool,
+	ignoreErrors bool,
+) (*llb.State, []string, error) {
 	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates)
 	if err != nil {
 		return currentState, goUpdateKeys(updates), err
@@ -1369,6 +1403,13 @@ func (gm *golangManager) upgradePackages(
 			continue
 		}
 		done[dir] = false
+		together := []string{dir}
+		if root != "" {
+			together = workspaces.byDir[root].memberDirs
+		}
+		if slices.ContainsFunc(together, func(dir string) bool { return excluded[dir] }) {
+			continue
+		}
 		log.Debugf("Updating Go module or workspace at %s", dir)
 		newState, failed, _, err := gm.updateGoModule(ctx, &state, dir, updates, root != "", ignoreErrors)
 		if err != nil {
@@ -1402,11 +1443,7 @@ func (gm *golangManager) upgradePackages(
 	if len(others.order) > 0 {
 		vendored, err := gm.vendorGoWorkspaces(ctx, &state, others, updated, fmt.Sprintf(toolingGoTemplate, gm.detectGoVersion(ctx, currentState)))
 		if err != nil {
-			log.Error(err)
-			if !ignoreErrors {
-				return currentState, goUpdateKeys(updates), err
-			}
-			return currentState, goUpdateKeys(updates), nil
+			return currentState, goUpdateKeys(updates), err
 		}
 		state = vendored
 	}
@@ -1681,7 +1718,10 @@ func (gm *golangManager) updateGoModule(
 	}
 
 	// Check for vendor directory and update if present
-	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
+	hasVendor, err := gm.detectVendor(ctx, &state, modPath)
+	if err != nil {
+		return state, goUpdateKeys(updates), nil, err
+	}
 	if hasVendor {
 		log.Debugf("Vendor directory detected, running 'go mod vendor' at %s", modPath)
 		vendor := "go mod vendor"
@@ -1693,6 +1733,10 @@ func (gm *golangManager) updateGoModule(
 			llb.Shlex(vendorCmd),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
+		// Run it now, so that a failure is this module's and not that of the whole image.
+		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &state, path.Join(modPath, "vendor", "modules.txt")); err != nil {
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("failed to update the vendor directory at %s: %w", modPath, err)
+		}
 	}
 
 	// TODO: Handle binary rebuilding
@@ -1709,11 +1753,13 @@ func (gm *golangManager) updateGoModule(
 }
 
 // upgradePackagesWithTooling handles Go module updates when the Go toolchain is not in the target image.
-// This uses a golang tooling container to perform the updates.
+// This uses a golang tooling container to perform the updates, except for the module
+// directories in excluded.
 func (gm *golangManager) upgradePackagesWithTooling(
 	ctx context.Context,
 	currentState *llb.State,
 	updates unversioned.LangUpdatePackages,
+	excluded map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
 	// Record which updates each module is accountable for before any module is
@@ -1734,6 +1780,9 @@ func (gm *golangManager) upgradePackagesWithTooling(
 
 	updated := make(map[string]*goModuleFiles, len(targets))
 	for i := range targets {
+		if excluded[targets[i].dir] {
+			continue
+		}
 		newState, files, err := gm.updateGoModuleWithTooling(ctx, &state, &targets[i], toolingImage)
 		if err != nil {
 			log.Errorf("Failed to update module at %s: %v", targets[i].dir, err)
@@ -1748,12 +1797,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 
 	vendored, err := gm.vendorGoWorkspaces(ctx, &state, workspaces, updated, toolingImage)
 	if err != nil {
-		// The members do not match the vendored sources, so none of them can be kept.
-		log.Error(err)
-		if !ignoreErrors {
-			return currentState, goUpdateKeys(updates), err
-		}
-		return currentState, goUpdateKeys(updates), nil
+		return currentState, goUpdateKeys(updates), err
 	}
 	state = vendored
 
@@ -1798,7 +1842,22 @@ func (gm *golangManager) vendorGoWorkspaces(
 		tooling := llb.Image(toolingImage, opts...).AddEnv("PATH", toolingGoPath).File(
 			llb.Copy(state, path.Join(root, "go.work*"), root+"/", &llb.CopyInfo{CreateDestPath: true, AllowWildcard: true}),
 		)
-		for _, dir := range members {
+		local, err := gm.localGoReplacements(ctx, &state, root, workspaces.byDir[root].replacements)
+		if err != nil {
+			return llb.State{}, err
+		}
+		modules, err := gm.workspaceMembers(ctx, &state, workspaces.byDir[root], nil)
+		if err != nil {
+			return llb.State{}, err
+		}
+		for _, module := range modules {
+			dirs, err := gm.localGoReplacements(ctx, &state, path.Dir(module.Syntax.Name), module.Replace)
+			if err != nil {
+				return llb.State{}, err
+			}
+			local = append(local, dirs...)
+		}
+		for _, dir := range utils.DeduplicateStringSlice(append(local, members...)) {
 			tooling = tooling.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 		}
 		tooling = tooling.Dir(root).Run(
@@ -1806,11 +1865,35 @@ func (gm *golangManager) vendorGoWorkspaces(
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, modulesFile); err != nil {
-			return llb.State{}, fmt.Errorf("failed to update the vendor directory of the workspace at %s: %w", root, err)
+			// The members do not match the vendored sources, so none of them can be kept.
+			return llb.State{}, &goVendorError{members: members, err: fmt.Errorf("failed to update the vendor directory of the workspace at %s: %w", root, err)}
 		}
 		state = state.File(llb.Rm(vendorDir).Copy(tooling, vendorDir, vendorDir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 	}
 	return state, nil
+}
+
+// localGoReplacements returns the directories in the image that take the place of a
+// module by the replace lines of a go.mod or go.work file in baseDir.
+func (gm *golangManager) localGoReplacements(ctx context.Context, state *llb.State, baseDir string, replaces []*modfile.Replace) ([]string, error) {
+	var dirs []string
+	for _, replace := range replaces {
+		dir := replace.New.Path
+		if replace.New.Version != "" || !modfile.IsDirectoryPath(dir) {
+			continue
+		}
+		if !path.IsAbs(dir) {
+			dir = path.Join(baseDir, dir)
+		}
+		exists, err := common.StateFileExists(ctx, gm.config.Client, state, gm.config.Platform, path.Join(dir, "go.mod"))
+		if err != nil {
+			return nil, fmt.Errorf("failed to look for %s/go.mod: %w", dir, err)
+		}
+		if exists && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs, nil
 }
 
 // updateGoModuleWithTooling updates one module in a container of toolingImage. It
@@ -1835,9 +1918,26 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	// The image's own environment is not part of the state.
 	toolingState = toolingState.AddEnv("PATH", toolingGoPath)
 
+	// A replacement with a relative path needs the module where it is in the image.
+	parsed, err := modfile.Parse(target.goModPath, target.beforeGoModData, nil)
+	if err != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to parse %s: %w", target.goModPath, err)
+	}
+	local, err := gm.localGoReplacements(ctx, &state, modPath, parsed.Replace)
+	if err != nil {
+		return llb.State{}, nil, err
+	}
+	workDir := "/workspace"
+	if len(local) > 0 {
+		workDir = modPath
+	}
+	for _, dir := range local {
+		toolingState = toolingState.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+	}
+
 	// The Go source, if the image has it, says which requirements are in use.
 	toolingState = toolingState.File(
-		llb.Copy(state, modPath, "/workspace", &llb.CopyInfo{
+		llb.Copy(state, modPath, workDir, &llb.CopyInfo{
 			CreateDestPath:      true,
 			CopyDirContentsOnly: true,
 			AllowWildcard:       true,
@@ -1855,11 +1955,11 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	if len(getCommands) > 0 {
 		// -e tolerates broken upstream go.mod files; see comment in the
 		// primary updateCmd above.
-		updateCmd := buildGoUpdateCmd("/workspace", strings.Join(getCommands, " && "))
+		updateCmd := buildGoUpdateCmd(workDir, strings.Join(getCommands, " && "))
 
 		log.Debugf("Executing in tooling container: %s", updateCmd)
 
-		toolingState = toolingState.Dir("/workspace").Run(
+		toolingState = toolingState.Dir(workDir).Run(
 			llb.Shlex(updateCmd),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
@@ -1867,11 +1967,11 @@ func (gm *golangManager) updateGoModuleWithTooling(
 
 	// Confirm the bumps survived 'go mod tidy -e' and the go directive was
 	// preserved.
-	goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, "/workspace/go.mod")
+	goModBytes, extractErr := buildkit.ExtractFileFromState(ctx, gm.config.Client, &toolingState, path.Join(workDir, "go.mod"))
 	if extractErr != nil {
 		return llb.State{}, nil, fmt.Errorf("failed to read go.mod after update at %s: %w", modPath, extractErr)
 	}
-	goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, "/workspace/go.sum")
+	goSumBytes, goSumErr := gm.readOptionalGoSum(ctx, &toolingState, path.Join(workDir, "go.sum"))
 	if goSumErr != nil {
 		return llb.State{}, nil, fmt.Errorf("failed to read go.sum after update at %s: %w", modPath, goSumErr)
 	}
@@ -1883,18 +1983,20 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	}
 
 	// Check if vendor exists in original and update if so
-	hasVendor, _ := gm.detectVendor(ctx, &state, modPath)
+	hasVendor, err := gm.detectVendor(ctx, &state, modPath)
+	if err != nil {
+		return llb.State{}, nil, err
+	}
 	if hasVendor {
 		log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
-		vendorCmd := `sh -c 'cd /workspace && go mod vendor'`
-		toolingState = toolingState.Dir("/workspace").Run(
-			llb.Shlex(vendorCmd),
+		toolingState = toolingState.Dir(workDir).Run(
+			llb.Args([]string{"go", "mod", "vendor"}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 
-		// Copy vendor directory back
+		// Replace the vendor directory
 		state = state.File(
-			llb.Copy(toolingState, "/workspace/vendor", modPath+"/vendor", &llb.CopyInfo{
+			llb.Rm(modPath+"/vendor").Copy(toolingState, workDir+"/vendor", modPath+"/vendor", &llb.CopyInfo{
 				CopyDirContentsOnly: true,
 				CreateDestPath:      true,
 			}),
@@ -1903,10 +2005,10 @@ func (gm *golangManager) updateGoModuleWithTooling(
 
 	// Copy updated go.mod and go.sum back to target
 	state = state.File(
-		llb.Copy(toolingState, "/workspace/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
+		llb.Copy(toolingState, workDir+"/go.mod", modPath+"/go.mod", &llb.CopyInfo{}),
 	)
 	state = state.File(
-		llb.Copy(toolingState, "/workspace/go.sum", modPath+"/go.sum", &llb.CopyInfo{
+		llb.Copy(toolingState, workDir+"/go.sum", modPath+"/go.sum", &llb.CopyInfo{
 			AllowWildcard: true,
 		}),
 	)

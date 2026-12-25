@@ -82,6 +82,17 @@ func selectToolchain(goVersion, patchLevel string) (goToolchain, error) {
 // chosenToolchainFile holds the GOTOOLCHAIN value found by chooseToolchainScript.
 const chosenToolchainFile = "/tmp/copa_toolchain"
 
+// dropToolchainScript removes the toolchain lines that apply to the module in the
+// current directory, whose workspace can be in a directory above it.
+const dropToolchainScript = `set -e
+if [ -f go.mod ]; then "$1" mod edit -toolchain=none; fi
+dir=$PWD
+while [ ! -f "$dir/go.work" ]; do
+  if [ "$dir" = / ]; then exit 0; fi
+  dir=$(dirname "$dir")
+done
+"$1" work edit -toolchain=none "$dir/go.work"`
+
 // chooseToolchainScript finds the release that compiles the module in the current
 // directory. $1 is the go command and $2 the release of the original binary. The go
 // command itself says whether the go line, which "go mod tidy" raises as far as the

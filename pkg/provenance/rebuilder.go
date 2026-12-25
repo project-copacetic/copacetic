@@ -1053,7 +1053,7 @@ fi
 	// A toolchain line only suggests a newer Go. Remove it, so that only a go line
 	// can ask for more than the binary's own version.
 	state = state.Run(
-		llb.Args([]string{"sh", "-c", `if [ -f go.work ]; then "$1" work edit -toolchain=none; fi; if [ -f go.mod ]; then "$1" mod edit -toolchain=none; fi`, "copa-toolchain", goBin}),
+		llb.Args([]string{"sh", "-c", dropToolchainScript, "copa-toolchain", goBin}),
 	).Root()
 
 	toolchainEnv := toolchain.env

@@ -2047,7 +2047,7 @@ require golang.org/x/text v0.21.0
 
 	// The tooling container never runs here, so /workspace/go.mod is missing and
 	// verification of the first module fails before /srv is touched.
-	_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, false)
+	_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, nil, false)
 
 	require.ErrorContains(t, err, "after update at /app")
 	assert.Equal(t, []string{"golang.org/x/net", "golang.org/x/text"}, failed,
@@ -2214,7 +2214,7 @@ require golang.org/x/net v0.23.0
 			gm := &golangManager{config: &buildkit.Config{Client: client}}
 			state := llb.Scratch()
 
-			_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, ignoreErrors)
+			_, failed, err := gm.upgradePackagesWithTooling(t.Context(), &state, updates, nil, ignoreErrors)
 
 			assert.Equal(t, []string{"example.com/orphan"}, failed,
 				"an update no module verified must be reported as unpatched, not counted as fixed")

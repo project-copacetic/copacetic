@@ -521,3 +521,47 @@ func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
 		})
 	}
 }
+
+// An advisory can have a fix for each release branch, and a build can select a version
+// between them.
+func TestRebuiltBinaryMustSatisfyTheAdvisory(t *testing.T) {
+	module := unversioned.UpdatePackage{
+		Name: "example.org/lib", Type: utils.GoBinary, InstalledVersion: "v1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: "1.2.4, 1.3.2",
+	}
+	stdlib := unversioned.UpdatePackage{
+		Name: goStdlibPackage, Type: utils.GoBinary, InstalledVersion: "v1.24.0", FixedVersion: "1.24.9", AdvisoryFixedVersions: "1.24.9, 1.25.3",
+	}
+	for _, tt := range []struct {
+		lib, release string
+		want         bool
+	}{
+		{"v1.3.1", "go1.25.2", false},
+		{"v1.3.2", "go1.25.2", true},
+		{"v1.3.1", "go1.25.3", true},
+		{"v1.2.4", "go1.24.0", true},
+	} {
+		target := &goBinaryTarget{
+			path: "/app", modules: map[string]string{},
+			rebuilt: &provenance.BinaryInfo{GoVersion: tt.release, Dependencies: map[string]string{module.Name: tt.lib}},
+		}
+		target.request(&module)
+		target.request(&stdlib)
+		assert.Equal(t, tt.want, target.appliesAnyFix(), "%s with %s", tt.lib, tt.release)
+	}
+}
+
+func TestGoModuleOutcomeNeedsTheAdvisorysFix(t *testing.T) {
+	for selected, want := range map[string]unversioned.TargetOutcomeStatus{
+		"v1.3.1": unversioned.TargetStatusFailed, "v1.3.2": unversioned.TargetStatusVerified,
+	} {
+		goMod := []byte("module example.org/m\n\ngo 1.24.0\n\nrequire example.org/lib " + selected + "\n")
+		gm := observedTestManager(map[string][]byte{goCheckFile: []byte("ok"), "/srv/m/go.mod": goMod})
+		state := llb.Scratch()
+		_, unpatched, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+			Name: "example.org/lib", Type: utils.GoModules, PkgPath: "srv/m/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: "1.2.4, 1.3.2",
+		}}}, true)
+		require.NoError(t, err)
+		assert.Equal(t, want, gm.LastTargetOutcomes()[0].Status, selected)
+		assert.Equal(t, want == unversioned.TargetStatusFailed, slices.Contains(unpatched, "example.org/lib"))
+	}
+}

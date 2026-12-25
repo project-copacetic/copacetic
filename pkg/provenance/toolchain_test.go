@@ -146,3 +146,27 @@ func TestChooseToolchainScript(t *testing.T) {
 		})
 	}
 }
+
+// The workspace of a nested module is in a directory above it.
+func TestDropToolchainScript(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not available")
+	}
+	root := t.TempDir()
+	module := filepath.Join(root, "services", "app")
+	require.NoError(t, os.MkdirAll(module, 0o755))
+	goWork, goMod := filepath.Join(root, "go.work"), filepath.Join(module, "go.mod")
+	require.NoError(t, os.WriteFile(goWork, []byte("go 1.21.0\n\ntoolchain go1.21.5\n\nuse ./services/app\n"), 0o600))
+	require.NoError(t, os.WriteFile(goMod, []byte("module example.org/app\n\ngo 1.21.0\n\ntoolchain go1.21.5\n"), 0o600))
+
+	cmd := exec.Command("sh", "-c", dropToolchainScript, "copa-toolchain", goBin)
+	cmd.Dir = module
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+	for _, file := range []string{goWork, goMod} {
+		content, err := os.ReadFile(file)
+		require.NoError(t, err)
+		assert.NotContains(t, string(content), "toolchain", file)
+	}
+}
