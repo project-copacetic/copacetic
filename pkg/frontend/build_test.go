@@ -889,9 +889,12 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 	})
 
 	t.Run("ignore-errors returns supplied image for unrelated failures", func(t *testing.T) {
-		manager := &frontendInstallManager{err: installErr}
+		client := &frontendMetadataTestClient{result: gwclient.NewResult()}
+		withClient := *config
+		withClient.Client = client
+		manager := &frontendInstallManager{err: installErr} // names no package
 
-		state, installed, err := installFrontendUpdates(t.Context(), config, manager, report, "", "", true)
+		state, installed, err := installFrontendUpdates(t.Context(), &withClient, manager, report, "", "", true)
 
 		require.NoError(t, err)
 		assert.False(t, installed)
@@ -899,6 +902,8 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		assert.Same(t, report, manager.gotManifest)
 		assert.True(t, manager.gotIgnoreError)
 		requireFrontendStateEqual(t, &suppliedState, &state)
+		require.Len(t, client.warnings, 1)
+		assert.Contains(t, client.warnings[0], "The image is not patched: none of the reported fixes could be applied: libc6")
 	})
 
 	t.Run("ignore-errors returns supplied image if no fix is verified", func(t *testing.T) {
@@ -1356,6 +1361,8 @@ func TestBuildMultiarchKeepsPlatformNoReportDescribes(t *testing.T) {
 				Image: "example.com/app:patched", Report: reports, Scanner: "trivy", Platforms: []string{"linux/amd64"},
 			})
 			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image for linux/amd64 is not patched")
 
 			supplied := "example.com/app@" + digest.FromString("example.com/app:patched").String()
 			require.NotEmpty(t, client.resolved)

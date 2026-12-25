@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,9 +174,7 @@ func (f *Frontend) buildMultiarch(ctx context.Context, opts *types.Options) (*gw
 			platformOpts.Report = report
 			st, err = f.buildPatchedImage(ctx, &platformOpts, &platform)
 		case reportDir:
-			bklog.G(ctx).WithField("component", "copa-frontend").
-				WithField("platform", platforms.Format(platform)).
-				Warn("No report found for platform, skipping patch")
+			warnUser(ctx, f.client, "check reports", fmt.Sprintf("The image for %s is not patched: no report for a supported operating system describes it", platforms.Format(platform)))
 			st, err = f.keepSuppliedImage(ctx, opts, &platform)
 		default:
 			st, err = f.buildPatchedImage(ctx, opts, &platform)

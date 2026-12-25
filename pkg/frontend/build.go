@@ -537,6 +537,13 @@ func installFrontendUpdates(
 			state = *patchedState
 		}
 		installed.OSErrored, installed.OSApplied = errPkgs, pkgmgr.AppliedPackages(pm)
+		if err != nil && manifest != nil && !errors.Is(err, types.ErrNoUpdatesFound) {
+			// A failed installation need not say which packages it concerns.
+			installed.OSApplied = nil
+			for i := range manifest.OSUpdates {
+				installed.OSErrored = append(installed.OSErrored, manifest.OSUpdates[i].Name)
+			}
+		}
 	}
 
 	// Library updates go on top of the OS updates, in the same order as pkg/patch/core.go. The empty
