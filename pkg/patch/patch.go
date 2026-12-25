@@ -210,15 +210,22 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 			opts.Image = source.Reference.String()
 		}
 		image = opts.Image
-		if _, _, _, err := resolvePatchNames(opts); err != nil {
-			return err
-		}
 	}
 
 	// Parse and validate package types early
 	pkgTypesList, err := parsePkgTypes(pkgTypes)
 	if err != nil {
 		return fmt.Errorf("invalid package types: %w", err)
+	}
+
+	// An empty --pkg-types means OS packages. Say so once, because report
+	// parsing reads an empty value as no package types at all.
+	pkgTypes = strings.Join(pkgTypesList, ",")
+	opts.PkgTypes = pkgTypes
+
+	// Reject an invalid --tag or image name before any lookup.
+	if _, _, _, err := resolvePatchNames(opts); err != nil {
+		return err
 	}
 
 	// Validate that library package types require a scanner report
@@ -229,6 +236,11 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 
 	// Handle empty report path - check if image is manifest list or single platform
 	if reportPath == "" {
+		for _, target := range targetPlatforms {
+			if _, err := parseTargetPlatform(target); err != nil {
+				return err
+			}
+		}
 		// Discover platforms from the image reference to determine if it's multi-platform
 		discoveredPlatforms, err := discoverPlatformsForOptions(ctx, opts)
 		if err != nil {
@@ -293,6 +305,12 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 					ReportFile:     "",
 					ShouldPreserve: false,
 				}
+			}
+
+			unknown := patchPlatform.OS == LINUX && patchPlatform.Architecture == ""
+			if patchPlatform.OS != "" && !unknown && !canPatchPlatform(opts, &patchPlatform.Platform) {
+				return fmt.Errorf("image %s is for unsupported platform %s; valid platforms: %s",
+					image, buildkit.FormatPlatform(patchPlatform.Platform), strings.Join(validPlatforms, ", "))
 			}
 
 			if err := rejectPatchedOCITargets(ctx, opts.OCISource, []types.PatchPlatform{patchPlatform}); err != nil {
@@ -443,13 +461,10 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 	platform := common.GetDefaultLinuxPlatform()
 	if len(targetPlatforms) == 1 {
 		target := targetPlatforms[0]
-		parsed, err := platforms.Parse(target)
+		var err error
+		platform, err = parseTargetPlatform(target)
 		if err != nil {
-			return types.PatchPlatform{}, fmt.Errorf("parse platform %q: %w", target, err)
-		}
-		platform = platforms.Normalize(parsed)
-		if !isSupportedPatchPlatform(&platform) {
-			return types.PatchPlatform{}, fmt.Errorf("unsupported platform %q; valid platforms: %s", target, strings.Join(validPlatforms, ", "))
+			return types.PatchPlatform{}, err
 		}
 	} else if updates != nil {
 		reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)

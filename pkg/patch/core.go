@@ -13,6 +13,7 @@ import (
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
@@ -86,6 +87,9 @@ type Result struct {
 	// BuildKit state and config (only set if ReturnState is true)
 	PatchedState *llb.State
 	ConfigData   []byte
+
+	// exported is the manifest that BuildKit exported, if it said which.
+	exported *ispec.Descriptor
 }
 
 // Context wraps the context and gateway client for core operations.

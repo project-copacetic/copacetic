@@ -18,7 +18,7 @@ func TestGetErrorInfoCauses(t *testing.T) {
 		title string
 	}{
 		{"no updates", fmt.Errorf("native Chisel image is current: %w", types.ErrNoUpdatesFound), "No Updates Available"},
-		{"nothing examined", fmt.Errorf("%w: no results", errNothingExamined), "No Platform Patched"},
+		{"nothing examined", nothingExaminedError(&types.Options{Image: "app:1.0"}, nil), "No Platform Patched"},
 		{"end of life", fmt.Errorf("patch: %w: debian 8", errEOLOperatingSystem), "End of Life OS Detected"},
 		{"eol inside an image name", errors.New("failed to resolve ghcr.io/neolab/app: 503"), "Patch Failed"},
 		{"missing command", errors.New("sh: apt-get: not found"), "Patch Failed"},

@@ -2,6 +2,8 @@ package patch
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -899,10 +901,20 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 	}
 
 	log.Debugf("Getting image descriptor for %s...", patchedImageName)
-	patchedDesc, err := utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	var patchedDesc *ispec.Descriptor
+	var err error
+	if pushed {
+		var exported *ispec.Descriptor
+		if patchResult != nil {
+			exported = patchResult.exported
+		}
+		patchedDesc, err = pushedDescriptor(ctx, patchedImageName, exported)
+	} else {
+		patchedDesc, err = utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	}
 	if patchedDesc == nil && err == nil && runtime == imageloader.Docker {
 		var source *buildkit.ImageSource
-		if keeps, storeErr := localStoreKeepsManifests(ctx); !pushed && (storeErr != nil || !keeps) {
+		if keeps, storeErr := localStoreKeepsManifests(ctx); storeErr != nil || !keeps {
 			// A classic Docker store keeps no manifest for the image just loaded
 			// into it, and a same-named registry image is a different object.
 			// Leave the digest unknown; the annotations added below still
@@ -913,7 +925,6 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 			// Older Docker inspection succeeds without exposing a descriptor.
 			// Recover the exported image's exact native archive identity, just as
 			// source capture does, so index assembly retains a real child digest.
-			// A pushed image is identified by its registry manifest.
 			source, err = resolveImageSource(ctx, patchedImageName)
 		}
 		if err == nil && source != nil {
@@ -1143,8 +1154,10 @@ func executePatchBuild(
 	// Currently can only validate updates if updating via scanner
 	var patchedImageDigest string
 	if err == nil && solveResponse != nil {
-		digest := solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
-		patchedImageDigest = digest
+		patchedImageDigest = solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
+		if patchResult != nil {
+			patchResult.exported = exportedDescriptor(solveResponse.ExporterResponse)
+		}
 	}
 	hasValidatedUpdates := validatedManifest != nil &&
 		(len(validatedManifest.OSUpdates) > 0 || len(validatedManifest.LangUpdates) > 0)
@@ -1173,6 +1186,44 @@ func executePatchBuild(
 	}
 
 	return patchResult, platformVEX, err
+}
+
+// exportedDescriptor returns the manifest that BuildKit reports to have exported,
+// or nil if it reports none. The size is 0 if BuildKit reports only the digest.
+func exportedDescriptor(response map[string]string) *ispec.Descriptor {
+	if encoded := response[exptypes.ExporterImageDescriptorKey]; encoded != "" {
+		var desc ispec.Descriptor
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err == nil {
+			err = json.Unmarshal(data, &desc)
+		}
+		if err == nil && desc.Digest.Validate() == nil {
+			// The caller sets the annotations and the platform.
+			return &ispec.Descriptor{MediaType: desc.MediaType, Digest: desc.Digest, Size: desc.Size}
+		}
+		log.Debugf("Ignoring the exporter's image descriptor %q: %v", encoded, err)
+	}
+	if dgst := digest.Digest(response[exptypes.ExporterImageDigestKey]); dgst.Validate() == nil {
+		return &ispec.Descriptor{Digest: dgst}
+	}
+	return nil
+}
+
+// pushedDescriptor returns the descriptor of the image that BuildKit just pushed.
+// A local image of the same name can be an older one, so only the exporter's
+// answer and the registry count.
+func pushedDescriptor(ctx context.Context, patchedImageName string, exported *ispec.Descriptor) (*ispec.Descriptor, error) {
+	if exported == nil {
+		return utils.GetRemoteImageDescriptor(ctx, patchedImageName)
+	}
+	if exported.MediaType != "" && exported.Size > 0 {
+		return exported, nil
+	}
+	named, err := reference.ParseNormalizedNamed(patchedImageName)
+	if err != nil {
+		return nil, fmt.Errorf("parse pushed image name %q: %w", patchedImageName, err)
+	}
+	return utils.GetRemoteImageDescriptor(ctx, reference.TrimNamed(named).Name()+"@"+exported.Digest.String())
 }
 
 // shouldIncludeOSUpdates returns true if OS updates should be included based on package types.
