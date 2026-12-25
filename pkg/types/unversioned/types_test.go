@@ -38,46 +38,24 @@ func TestCombinedSummaryAfterPatch(t *testing.T) {
 	m := &UpdateManifest{
 		OSSummary:      &PatchSummary{Total: 2, Patched: 2},
 		LibrarySummary: &PatchSummary{Total: 6, Patched: 5, Skipped: 1},
-		LangUpdates: LangUpdatePackages{
-			{Name: "minimatch", FixedVersion: "11.0.1", VulnerabilityID: "CVE-1"},
-			{Name: "minimatch", FixedVersion: "11.0.1", VulnerabilityID: "CVE-2"},
-			{Name: "glob", FixedVersion: "14.0.2", VulnerabilityID: "CVE-3"},
-			{Name: "tar", FixedVersion: "7.5.21", VulnerabilityID: "CVE-4"},
-			{Name: "ms", FixedVersion: "2.1.3", VulnerabilityID: "CVE-5"},
-			{Name: "diff", FixedVersion: "", VulnerabilityID: "CVE-6"}, // no applicable fix: already skipped
-		},
 	}
-	s := m.CombinedSummaryAfterPatch(nil, []string{"minimatch", "diff", "tar"})
-	assert.Equal(t, &PatchSummary{Total: 8, Patched: 4, Skipped: 4}, s)
+	validated := &UpdateManifest{
+		OSUpdates:   make(UpdatePackages, 2),
+		LangUpdates: make(LangUpdatePackages, 2),
+	}
+	assert.Equal(t, &PatchSummary{Total: 8, Patched: 4, Skipped: 4}, m.CombinedSummaryAfterPatch(validated))
+	assert.Equal(t, &PatchSummary{Total: 8, Patched: 0, Skipped: 8}, m.CombinedSummaryAfterPatch(nil))
 
-	// Unchanged without errored packages, and the manifest's own summary is untouched.
-	assert.Equal(t, m.CombinedSummary(), m.CombinedSummaryAfterPatch(nil, nil))
-	assert.Equal(t, 5, m.LibrarySummary.Patched)
-	assert.Nil(t, (&UpdateManifest{}).CombinedSummaryAfterPatch(nil, []string{"minimatch"}))
+	validated.LangUpdates = make(LangUpdatePackages, 5)
+	assert.Equal(t, m.CombinedSummary(), m.CombinedSummaryAfterPatch(validated))
+	assert.Equal(t, 5, m.LibrarySummary.Patched, "the manifest's own summary is untouched")
+	assert.Nil(t, (&UpdateManifest{}).CombinedSummaryAfterPatch(validated))
 }
 
-// An OS package the patch reported as not patched is counted as skipped.
-func TestCombinedSummaryAfterPatchCountsOSPackages(t *testing.T) {
-	m := &UpdateManifest{
-		OSSummary: &PatchSummary{Total: 3, Patched: 3},
-		OSUpdates: UpdatePackages{
-			{Name: "musl", FixedVersion: "1.2.5-r3", VulnerabilityID: "CVE-1"},
-			{Name: "musl", FixedVersion: "1.2.5-r3", VulnerabilityID: "CVE-2"},
-			{Name: "zlib", FixedVersion: "1.3.1-r1", VulnerabilityID: "CVE-3"},
-		},
-	}
-	assert.Equal(t, &PatchSummary{Total: 3, Patched: 1, Skipped: 2}, m.CombinedSummaryAfterPatch([]string{"musl"}, nil))
-}
-
-// A failure is counted against the ecosystem it happened in only, even when a
-// package of the same name is updated in the other.
-func TestCombinedSummaryAfterPatchKeepsEcosystemsApart(t *testing.T) {
-	m := &UpdateManifest{
-		OSSummary:      &PatchSummary{Total: 1, Patched: 1},
-		LibrarySummary: &PatchSummary{Total: 1, Patched: 1},
-		OSUpdates:      UpdatePackages{{Name: "tar", FixedVersion: "1.35+dfsg-3.1", VulnerabilityID: "CVE-1"}},
-		LangUpdates:    LangUpdatePackages{{Name: "tar", FixedVersion: "7.5.21", VulnerabilityID: "CVE-2"}},
-	}
-	assert.Equal(t, &PatchSummary{Total: 2, Patched: 1, Skipped: 1}, m.CombinedSummaryAfterPatch(nil, []string{"tar"}))
-	assert.Equal(t, &PatchSummary{Total: 2, Patched: 1, Skipped: 1}, m.CombinedSummaryAfterPatch([]string{"tar"}, nil))
+func TestHasFixes(t *testing.T) {
+	fix, noFix := UpdatePackage{Name: "a", FixedVersion: "1.0.1"}, UpdatePackage{Name: "b"}
+	assert.False(t, (&UpdateManifest{}).HasFixes())
+	assert.False(t, (&UpdateManifest{OSUpdates: UpdatePackages{noFix}, LangUpdates: LangUpdatePackages{noFix}}).HasFixes())
+	assert.True(t, (&UpdateManifest{LangUpdates: LangUpdatePackages{noFix, fix}}).HasFixes())
+	assert.True(t, (&UpdateManifest{OSUpdates: UpdatePackages{fix}}).HasFixes())
 }

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
@@ -18,6 +20,7 @@ import (
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/moby/buildkit/util/progress/progressui"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
@@ -26,7 +29,6 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/patch"
-	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -58,7 +60,10 @@ func Generate(ctx context.Context, opts *types.Options) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ch := make(chan error)
+	// Buffered, because a failure can be sent more than once and only the first
+	// one is read.
+	const senders = 8
+	ch := make(chan error, senders)
 	go func() {
 		ch <- generateWithContext(timeoutCtx, ch, opts)
 	}()
@@ -85,7 +90,6 @@ func generateWithContext(
 	patchedTag := opts.PatchedTag
 	suffix := opts.Suffix
 	workingFolder := opts.WorkingFolder
-	scanner := opts.Scanner
 	ignoreErrors := opts.IgnoreError
 	outputPath := opts.OutputContext
 	bkOpts := buildkit.Opts{
@@ -95,8 +99,6 @@ func generateWithContext(
 		KeyPath:    opts.BkKeyPath,
 	}
 	progress := opts.Progress
-	pkgTypes := opts.PkgTypes
-	libraryPatchLevel := opts.LibraryPatchLevel
 
 	// Parse image reference
 	imageName, err := reference.ParseNormalizedNamed(image)
@@ -112,14 +114,16 @@ func generateWithContext(
 	patchedImageName := fmt.Sprintf("%s:%s", imageName.Name(), patchedTag)
 	log.Infof("Patched image name: %s", patchedImageName)
 
-	// Parse vulnerability report if provided
-	var updates *unversioned.UpdateManifest
-	if reportFile != "" {
-		updates, err = report.TryParseScanReport(reportFile, scanner, pkgTypes, libraryPatchLevel)
-		if err != nil {
-			return err
-		}
+	// Validate the request and parse the vulnerability report if provided
+	platform, updates, err := patch.PrepareSinglePlatform(opts)
+	if err != nil {
+		return err
+	}
+	if updates != nil {
 		log.Debugf("updates to apply: %v", updates)
+		if !updates.HasFixes() {
+			log.Warn("The report has no vulnerability with a fix to install; the generated context leaves the image unchanged.")
+		}
 	}
 
 	// Create buildkit client
@@ -155,7 +159,7 @@ func generateWithContext(
 	}
 
 	// Extract the patch layer using buildkit
-	patchLayer, err := extractPatchLayer(ctx, ch, bkClient, ref, patchedImageName, updates, workingFolder, ignoreErrors, reportFile, opts.Format, opts.Output, progress)
+	patchLayer, err := extractPatchLayer(ctx, ch, bkClient, ref, patchedImageName, platform, updates, workingFolder, ignoreErrors, reportFile, opts.Format, opts.Output, progress)
 	if err != nil {
 		return err
 	}
@@ -170,18 +174,104 @@ func generateWithContext(
 	return createTarStream(image, patchLayer, outputPath)
 }
 
+// patchLayer is what a patch changes in an image: the files it adds or changes,
+// as a tar, and the paths it removes.
+type patchLayer struct {
+	platform  ispec.Platform
+	imageUser string
+	files     []byte
+	removed   *removedPaths
+	remove    removeCommand
+}
+
+// dockerfile returns the Dockerfile that applies the layer to image.
+func (l *patchLayer) dockerfile(image string) (string, error) {
+	var beforeCopy, afterCopy string
+	if l.removed != nil {
+		for _, step := range []struct {
+			paths        []string
+			instructions *string
+		}{{l.removed.retyped, &beforeCopy}, {l.removed.gone, &afterCopy}} {
+			instructions, err := l.remove.instructions(step.paths)
+			if err != nil {
+				return "", err
+			}
+			if *step.instructions, err = asRoot(instructions, l.imageUser); err != nil {
+				return "", err
+			}
+		}
+	}
+	// The files are for one platform only, whatever platform the build targets, and
+	// so is the tool that runs in the image.
+	platform := platforms.Format(l.platform)
+	var toolStage string
+	if l.remove.image != "" && beforeCopy+afterCopy != "" {
+		if image == removeToolStage {
+			image += ":latest" // A name without a tag would mean the stage.
+		}
+		toolStage = fmt.Sprintf("FROM --platform=%s %s AS %s\n", platform, l.remove.image, removeToolStage)
+	}
+	return fmt.Sprintf("%sFROM --platform=%s %s\n%sCOPY patch/ /\n%sLABEL sh.copa.image.patched=%q\n",
+		toolStage, platform, image, beforeCopy, afterCopy, time.Now().UTC().Format(time.RFC3339)), nil
+}
+
+// baseImage is the image the generated Dockerfile starts from.
+type baseImage struct {
+	state llb.State
+	ref   gwclient.Reference
+	user  string
+}
+
+// readBaseImage resolves the image as supplied. For an image Copa patched
+// before, that is not the original the new patch is built on, but it is what the
+// new patch has to change.
+func readBaseImage(ctx context.Context, c gwclient.Client, image string, platform *ispec.Platform) (*baseImage, error) {
+	config, err := buildkit.InitializeBuildkitConfig(ctx, c, image, platform)
+	if err != nil {
+		return nil, err
+	}
+	base := &baseImage{state: config.ImageState}
+	configData := config.ConfigData
+	if config.PatchedConfigData != nil {
+		base.state, configData = config.PatchedImageState, config.PatchedConfigData
+	}
+	var imageConfig ispec.Image
+	if err := json.Unmarshal(configData, &imageConfig); err != nil {
+		return nil, errors.Wrap(err, "failed to parse image config")
+	}
+	if err := buildkit.VerifySuppliedPlatform(ctx, c, config, platform, image); err != nil {
+		return nil, err
+	}
+	base.user = imageConfig.Config.User
+
+	def, err := base.state.Marshal(ctx, llb.Platform(*platform))
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to marshal image state")
+	}
+	res, err := c.Solve(ctx, gwclient.SolveRequest{Definition: def.ToPB(), Evaluate: true})
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to solve image state")
+	}
+	base.ref, err = res.SingleRef()
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to get single ref from image")
+	}
+	return base, nil
+}
+
 func extractPatchLayer(
 	ctx context.Context,
 	ch chan error,
 	bkClient *client.Client,
 	image string,
 	patchedImageName string,
+	patchPlatform *types.PatchPlatform,
 	updates *unversioned.UpdateManifest,
 	workingFolder string,
 	ignoreErrors bool,
 	reportFile, format, output string,
 	progress progressui.DisplayMode,
-) ([]byte, error) {
+) (*patchLayer, error) {
 	dockerConfig := config.LoadDefaultConfigFile(os.Stderr)
 	cfg := authprovider.DockerAuthProviderConfig{AuthConfigProvider: authprovider.LoadAuthConfig(dockerConfig)}
 	attachable := []session.Attachable{authprovider.NewDockerAuthProvider(cfg)}
@@ -195,22 +285,7 @@ func extractPatchLayer(
 	// Variables for VEX generation
 	var pkgType string
 	var validatedManifest *unversioned.UpdateManifest
-	if updates != nil {
-		// create a new manifest with the successfully patched packages
-		validatedManifest = &unversioned.UpdateManifest{
-			Metadata: unversioned.Metadata{
-				OS: unversioned.OS{
-					Type:    updates.Metadata.OS.Type,
-					Version: updates.Metadata.OS.Version,
-				},
-				Config: unversioned.Config{
-					Arch: updates.Metadata.Config.Arch,
-				},
-			},
-			OSUpdates:   []unversioned.UpdatePackage{},
-			LangUpdates: []unversioned.UpdatePackage{},
-		}
-	}
+	layer := &patchLayer{platform: patchPlatform.Platform}
 
 	// Solve options for extracting the diff
 	solveOpt := client.SolveOpt{
@@ -240,23 +315,20 @@ func extractPatchLayer(
 
 	eg.Go(func() error {
 		solveResponse, buildErr := bkClient.Build(ctx, solveOpt, copaProduct, func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
-			// Get default platform
-			platform := common.GetDefaultLinuxPlatform()
-
-			// Create patch platform
-			patchPlatform := types.PatchPlatform{
-				Platform: platform,
+			base, err := readBaseImage(ctx, c, image, &patchPlatform.Platform)
+			if err != nil {
+				ch <- err
+				return nil, err
 			}
 
 			// Setup patch options
 			patchOpts := &patch.Options{
-				ImageName:        image,
-				TargetPlatform:   &patchPlatform,
-				Updates:          updates,
-				ValidatedUpdates: validatedManifest,
-				WorkingFolder:    workingFolder,
-				IgnoreError:      ignoreErrors,
-				ErrorChannel:     ch,
+				ImageName:      image,
+				TargetPlatform: patchPlatform,
+				Updates:        updates,
+				WorkingFolder:  workingFolder,
+				IgnoreError:    ignoreErrors,
+				ErrorChannel:   ch,
 			}
 
 			// Create patch context
@@ -274,23 +346,7 @@ func extractPatchLayer(
 
 			// Update validation data for VEX document generation
 			pkgType = result.PackageType
-			if validatedManifest != nil && result.ValidatedUpdates != nil {
-				// Filter OS and Language updates from ValidatedUpdates
-				for _, update := range result.ValidatedUpdates {
-					if update.Type == "library" {
-						validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, update)
-					} else {
-						validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, update)
-					}
-				}
-			}
-
-			// Get the patched image state from result
-			config, err := buildkit.InitializeBuildkitConfig(ctx, c, image, &platform)
-			if err != nil {
-				ch <- err
-				return nil, err
-			}
+			validatedManifest = result.ValidatedUpdates
 
 			// Create a diff between original and patched states
 			// We need to resolve the result to get the patched state
@@ -308,10 +364,20 @@ func extractPatchLayer(
 				return nil, wrappedErr
 			}
 
-			diffState := llb.Diff(config.ImageState, patchedState)
+			// The exported files say nothing about what the patch removed.
+			layer.imageUser = base.user
+			layer.removed, err = findRemovedPaths(ctx, base.ref, patchedRef)
+			if err != nil {
+				wrappedErr := errors.Wrap(err, "failed to find the files the patch removed")
+				ch <- wrappedErr
+				return nil, wrappedErr
+			}
+			layer.remove = findRemoveCommand(ctx, base.ref, patchedRef)
+
+			diffState := llb.Diff(base.state, patchedState)
 
 			// Export just the diff layer
-			def, err := diffState.Marshal(ctx, llb.Platform(platform))
+			def, err := diffState.Marshal(ctx, llb.Platform(patchPlatform.Platform))
 			if err != nil {
 				wrappedErr := errors.Wrap(err, "failed to marshal diff state")
 				ch <- wrappedErr
@@ -361,12 +427,14 @@ func extractPatchLayer(
 	// Get the patch layer data
 	select {
 	case patchData := <-patchChannel:
-		return patchData, nil
+		layer.files = patchData
+		return layer, nil
 	case <-time.After(5 * time.Second):
 		// Check if we have data in the channel after a timeout
 		select {
 		case patchData := <-patchChannel:
-			return patchData, nil
+			layer.files = patchData
+			return layer, nil
 		default:
 			return nil, errors.New("timeout waiting for patch data")
 		}
@@ -374,16 +442,21 @@ func extractPatchLayer(
 		// Check if we have data even if context is done
 		select {
 		case patchData := <-patchChannel:
-			return patchData, nil
+			layer.files = patchData
+			return layer, nil
 		default:
 			return nil, ctx.Err()
 		}
 	}
 }
 
-func createTarStream(image string, patchLayer []byte, outputPath string) error {
-	if int64(len(patchLayer)) > maxPatchLayerSize {
+func createTarStream(image string, layer *patchLayer, outputPath string) error {
+	if int64(len(layer.files)) > maxPatchLayerSize {
 		return errors.Errorf("patch layer exceeds maximum allowed size of %d bytes", maxPatchLayerSize)
+	}
+	dockerfile, err := layer.dockerfile(image)
+	if err != nil {
+		return err
 	}
 
 	// Open output writer
@@ -400,12 +473,6 @@ func createTarStream(image string, patchLayer []byte, outputPath string) error {
 	tw := tar.NewWriter(w)
 	defer tw.Close()
 
-	// Generate Dockerfile
-	dockerfile := fmt.Sprintf(`FROM %s
-COPY patch/ /
-LABEL sh.copa.image.patched="%s"
-`, image, time.Now().UTC().Format(time.RFC3339))
-
 	// Write Dockerfile
 	dockerfileHeader := &tar.Header{
 		Name:    "Dockerfile",
@@ -421,7 +488,7 @@ LABEL sh.copa.image.patched="%s"
 	}
 
 	// Extract and rewrite the patch layer tar with proper paths
-	tr := tar.NewReader(bytes.NewReader(patchLayer))
+	tr := tar.NewReader(bytes.NewReader(layer.files))
 	hardlinks := make(map[string]*tar.Header)
 	hardlinkTargets := make(map[string]struct{})
 	written := 0
@@ -480,7 +547,7 @@ LABEL sh.copa.image.patched="%s"
 	// Process hardlinks by finding their targets and copying content
 	if len(hardlinks) > 0 {
 		// Re-read the tar to find hardlink targets
-		tr = tar.NewReader(bytes.NewReader(patchLayer))
+		tr = tar.NewReader(bytes.NewReader(layer.files))
 		fileContents := make(map[string][]byte, len(hardlinkTargets))
 
 		for {
@@ -495,7 +562,7 @@ LABEL sh.copa.image.patched="%s"
 			// Store only file contents that are actual hardlink targets. The first
 			// pass has already copied every regular file into the output context;
 			// this second pass only needs bytes for materializing hardlinks as files.
-			if _, needed := hardlinkTargets[hdr.Name]; needed && hdr.Typeflag == tar.TypeReg && hdr.Size > 0 {
+			if _, needed := hardlinkTargets[hdr.Name]; needed && hdr.Typeflag == tar.TypeReg {
 				// Limit file size to 1GB to prevent decompression bombs
 				if hdr.Size > maxFileSize {
 					return errors.Errorf("file %s exceeds maximum allowed size of 1GB", hdr.Name)
