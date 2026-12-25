@@ -154,11 +154,16 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 		langPackageAdvisories = make(map[string][]langAdvisory)
 	}
 
+	// Trivy has a result for the OS packages it scanned even without a finding, but
+	// it names the distribution also if it scanned only libraries.
+	updates.OSNotExamined = includeOS && osType != ""
+
 	for i := range report.Results {
 		r := &report.Results[i]
 
 		// Process OS packages
 		if includeOS && r.Class == "os-pkgs" {
+			updates.OSNotExamined = false
 			for v := range r.Vulnerabilities {
 				vuln := &r.Vulnerabilities[v]
 				osSummary.Total++

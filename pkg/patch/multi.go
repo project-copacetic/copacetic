@@ -659,6 +659,10 @@ func patchPreparedMultiPlatformImage(
 	return nil
 }
 
+// errNothingExamined means that a run selected no platform to patch, so it
+// cannot say whether the image is up to date.
+var errNothingExamined = errors.New("no platform was examined or patched")
+
 // checkOCIDir runs before any platform is patched. For the --oci-dir export
 // of a named image, it rejects a path that is not a directory of its own, such
 // as "." or a parent of the current directory, and decides whether the export
