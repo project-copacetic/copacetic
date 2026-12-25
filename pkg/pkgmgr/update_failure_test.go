@@ -12,6 +12,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/solver/pb"
+	"github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -420,9 +421,13 @@ func TestRPMChrootUpdateCommand(t *testing.T) {
 				rpmDB := filepath.Join(root, "tmp/rootfs/var/lib/rpm")
 				require.NoError(t, os.MkdirAll(rpmDB, 0o700))
 				require.NoError(t, os.WriteFile(filepath.Join(rpmDB, rpmSQLLiteDB), nil, 0o600))
+				refresh := "" // of the metadata that the image can contain
+				if tool == "dnf" {
+					refresh = "case \" $* \" in *\" clean \"*|*\" --refresh \"*) ;; *) echo stale metadata; exit 9;; esac\n"
+				}
 				stubs := map[string]string{
 					"rpm": "exit 0",
-					tool: "case \" $* \" in\n*skip_if_unavailable=0*check-update*) " + tt.strictCheck +
+					tool: refresh + "case \" $* \" in\n*skip_if_unavailable=0*check-update*) " + tt.strictCheck +
 						";;\n*\" up \"*|*\" upgrade \"*) " + tt.upgrade + ";;\nesac",
 				}
 				output, err := runCommand(t, findCommand(t, solvedCommands(t, client), "COPA_CHROOT_DIR"), root, stubs)
@@ -498,14 +503,17 @@ func TestImageToolsUseTheLatestAmazonLinuxRelease(t *testing.T) {
 			definition, err := state.Marshal(t.Context())
 			require.NoError(t, err)
 			var install []string
+			uncached := false
 			for _, raw := range definition.Def {
 				var op pb.Op
 				require.NoError(t, op.Unmarshal(raw))
 				if command := op.GetExec(); command != nil && strings.Contains(strings.Join(command.Meta.Args, " "), " -y && ") {
 					install = command.Meta.Args
+					uncached = definition.Metadata[digest.FromBytes(raw)].IgnoreCache
 				}
 			}
 			require.NotEmpty(t, install)
+			assert.True(t, uncached, "a cached upgrade would miss updates published since")
 			assert.Equal(t, tt.latest, strings.Contains(install[len(install)-1], latest("/usr/bin/"+tt.tool)))
 		})
 	}

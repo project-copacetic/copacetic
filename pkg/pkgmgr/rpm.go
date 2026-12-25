@@ -676,7 +676,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			}
 		}
 
-		const microdnfInstallTemplate = `sh -c '%[1]s update %[2]s -y && %[1]s clean all'`
+		const microdnfInstallTemplate = `sh -c '%[1]s clean all && %[1]s update %[2]s -y && %[1]s clean all'`
 		installCmd = fmt.Sprintf(microdnfInstallTemplate, microdnf, pkgs)
 	default:
 		err := errors.New("unexpected: no package manager tools were found for patching")
@@ -688,7 +688,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		customName = fmt.Sprintf("Installing security updates for %d packages", len(updates))
 	}
 
-	installed := imageStateCurrent.Run(
+	installed := runUpdate(&imageStateCurrent, updates,
 		llb.Shlex(installCmd),
 		llb.WithProxy(utils.GetProxy()),
 		llb.WithCustomName(customName),
@@ -1222,6 +1222,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
                         --setopt=reposdir="${COPA_REPOS_DIR}" \
                         --releasever="${COPA_RELEASE_VER}" \
                         --nogpgcheck \
+                        --refresh \
                         "$@"
                 }
                 output=$(target_dnf upgrade -y %s 2>&1)
