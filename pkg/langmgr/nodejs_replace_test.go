@@ -606,7 +606,8 @@ func TestNpmScopedReplacement(t *testing.T) {
 	}
 }
 
-// The replace step names the copies that go away with a replaced parent.
+// The replace step names the nested tree that goes away with a replaced parent, whose
+// copies need not have an update of their own.
 func TestNpmReplaceRecordsDroppedCopies(t *testing.T) {
 	env := newNpmTestEnv(t)
 	dir := filepath.Dir(env.checkJS)
@@ -638,7 +639,7 @@ func TestNpmReplaceRecordsDroppedCopies(t *testing.T) {
 	require.NoError(t, err, string(out))
 	dropped, err := os.ReadFile(filepath.Join(dir, npmDroppedFile))
 	require.NoError(t, err)
-	assert.Equal(t, "node_modules/parent/node_modules/child\n", string(dropped))
+	assert.Equal(t, "node_modules/parent/node_modules\n", string(dropped))
 	assert.NoDirExists(t, filepath.Join(dir, child))
 }
 
@@ -662,7 +663,7 @@ func TestNpmTargetDroppedWithParent(t *testing.T) {
 			t.Run(fmt.Sprintf("%s inImage=%t", tt.name, inImage), func(t *testing.T) {
 				files := map[string][]byte{
 					"/" + npmSkippedFile: nil, "/" + npmFailedFile: nil,
-					"/" + npmDroppedFile:                         []byte("node_modules/parent/node_modules/child\n"),
+					"/" + npmDroppedFile:                         []byte("node_modules/parent/node_modules\n"),
 					"/app/node_modules/parent/package.json":      []byte(`{"name":"parent","version":"2.0.1"}`),
 					"/copa-app/node_modules/parent/package.json": []byte(`{"name":"parent","version":"2.0.1"}`),
 				}

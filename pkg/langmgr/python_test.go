@@ -990,6 +990,18 @@ func TestGroupPackagesByEnv_SkipsVendoredPackages(t *testing.T) {
 	assert.Equal(t, "pip", venvs["/app/.venv"][0].Name)
 }
 
+func TestGroupPackagesByEnvKeepsUserSitesApart(t *testing.T) {
+	const python311, python312 = "root/.local/lib/python3.11/site-packages", "root/.local/lib/python3.12/site-packages"
+	system, sites := groupPackagesByEnv(unversioned.LangUpdatePackages{
+		{Name: "urllib3", PkgPath: python311 + "/urllib3-1.26.4.dist-info/METADATA"},
+		{Name: "urllib3", PkgPath: python312 + "/urllib3-1.26.4.dist-info/METADATA"},
+	})
+	assert.Empty(t, system)
+	require.Len(t, sites, 2)
+	assert.Len(t, sites["/"+python311], 1)
+	assert.Len(t, sites["/"+python312], 1)
+}
+
 func TestDistInfoNameGlob(t *testing.T) {
 	tests := []struct {
 		name     string

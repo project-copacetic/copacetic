@@ -579,7 +579,7 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	}
 	dropped := func(u *unversioned.UpdatePackage) bool {
 		rel := strings.TrimPrefix(strings.TrimPrefix(nodePackageDirFromPkgPath(u.PkgPath), root), "/")
-		return slices.Contains(droppedDirs, rel)
+		return slices.ContainsFunc(droppedDirs, func(dir string) bool { return strings.HasPrefix(rel, dir+"/") })
 	}
 	candidate := staged
 	if tooling != "" {

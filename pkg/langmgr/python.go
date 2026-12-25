@@ -420,7 +420,8 @@ func splitUnpatchablePython(updates unversioned.LangUpdatePackages) (patchable u
 // Vendored copies (see splitUnpatchablePython) are in neither.
 // Returns:
 //   - system: packages with no PkgPath or a system site-packages PkgPath
-//   - venvs: map from venv root (e.g. "/opt/venv") to the packages found there
+//   - venvs: map from venv root (e.g. "/opt/venv"), or the site-packages directory of
+//     a user installation, to the packages found there
 func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 	system unversioned.LangUpdatePackages,
 	venvs map[string]unversioned.LangUpdatePackages,
@@ -434,6 +435,10 @@ func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 		if root == "" {
 			system = append(system, pkg)
 		} else {
+			if isUserSiteRoot(root) {
+				// Every Python version has its own directory below ~/.local.
+				root = explicitSitePackagesTargetDir(pkg.PkgPath)
+			}
 			venvs[root] = append(venvs[root], pkg)
 		}
 	}
@@ -1210,7 +1215,7 @@ func (pm *pythonManager) upgradeVenvPackages(
 	// Locate pip inside the venv.
 	pipPath := ""
 	candidates := []string{venvRoot + "/bin/pip", venvRoot + "/bin/pip3"}
-	if isUserSiteRoot(venvRoot) {
+	if isUserSiteRoot(deriveVenvRoot(venvRoot)) {
 		// A pip found there installs into the system site-packages if it can write to it.
 		candidates = nil
 	}

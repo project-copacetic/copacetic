@@ -35,9 +35,9 @@ const (
 	// downloaded, one "WARN: failed to download <name>@<version>, skipping" line per
 	// package, read back by readDownloadFailures. Every replace step creates it.
 	npmFailedFile = "failed"
-	// npmDroppedFile (on npmReportMount) lists the directories, relative to the tree's
-	// root, of copies that the last replace step removed along with a parent whose new
-	// version brings its own node_modules.
+	// npmDroppedFile (on npmReportMount) lists the nested node_modules directories,
+	// relative to the tree's root, that the last replace step removed along with a
+	// parent whose new version brings its own.
 	npmDroppedFile = "dropped"
 	// npmScriptsMount is a read-only mount holding the replace step's script, its list
 	// of packages and the check program. They are files rather than arguments so that
@@ -341,8 +341,12 @@ if [ -s "$R/plan" ]; then
     case "$ACT" in
       accept)
         if [ ! -f "$STAGE/package.json" ]; then echo "ERROR: staged copy of $N for $dir is missing" >&2; exit 1; fi
-        if [ -d "$dir/node_modules" ] && [ ! -e "$STAGE/node_modules" ]; then
-          mv "$dir/node_modules" "$STAGE/node_modules" || { echo "ERROR: failed to move $dir/node_modules" >&2; exit 1; }
+        if [ -d "$dir/node_modules" ]; then
+          if [ -e "$STAGE/node_modules" ]; then
+            echo "$dir/node_modules" >> "$R/` + npmDroppedFile + `"
+          else
+            mv "$dir/node_modules" "$STAGE/node_modules" || { echo "ERROR: failed to move $dir/node_modules" >&2; exit 1; }
+          fi
         fi
         { rm -rf "$dir" && mv "$STAGE" "$dir"; } || { echo "ERROR: failed to move $N into $dir" >&2; exit 1; }
         echo "INFO: Replaced $N in $dir" ;;
@@ -353,7 +357,6 @@ if [ -s "$R/plan" ]; then
         # Inside the nested node_modules of a parent replaced by a version that bundles
         # its own: removed along with it.
         rm -rf "$STAGE"
-        echo "$dir" >> "$R/` + npmDroppedFile + `"
         echo "INFO: $dir is removed with its parent package" ;;
       *) echo "ERROR: unexpected dependency check result: $ACT" >&2; exit 1 ;;
     esac
@@ -597,7 +600,7 @@ func (nm *nodejsManager) readSkippedPackages(ctx context.Context, report *npmRep
 	return skippedPackagesFromRead(data, rerr)
 }
 
-// readDroppedDirs returns the directories that the last replace step recorded in
+// readDroppedDirs returns the nested trees that the last replace step recorded in
 // npmDroppedFile.
 func (nm *nodejsManager) readDroppedDirs(ctx context.Context, report *npmReport) ([]string, error) {
 	data, rerr := buildkit.TryExtractFileFromState(ctx, nm.config.Client, &report.state, "/"+npmDroppedFile)
