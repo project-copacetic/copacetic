@@ -178,11 +178,16 @@ func warnIgnoredOptions(ctx context.Context, client gwclient.Client, keys []stri
 	}
 	message := fmt.Sprintf("Copa ignores these options in a BuildKit frontend build: %s. "+
 		"Name the image with the build's --output, and use the Copa CLI to write a VEX document.", strings.Join(keys, ", "))
+	warnUser(ctx, client, "check options", message)
+}
+
+// warnUser shows a warning in the output of the build. The log stays in the builder,
+// and a warning reaches the user only through a build step, so it runs one that does
+// nothing else.
+func warnUser(ctx context.Context, client gwclient.Client, stepName, message string) {
 	bklog.G(ctx).WithField("component", "copa-frontend").Warn(message)
 
-	// The log above stays in the builder. A warning reaches the user only through
-	// a build step, so run one that does nothing.
-	step, err := llb.Scratch().File(llb.Mkfile("/options", 0o644, []byte(message)), llb.WithCustomName("[copa] check options")).Marshal(ctx)
+	step, err := llb.Scratch().File(llb.Mkfile("/warning", 0o644, []byte(message)), llb.WithCustomName("[copa] "+stepName)).Marshal(ctx)
 	if err == nil {
 		_, err = client.Solve(ctx, gwclient.SolveRequest{Definition: step.ToPB(), Evaluate: true})
 	}

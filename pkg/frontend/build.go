@@ -278,7 +278,7 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 			if !opts.IgnoreError {
 				return llb.State{}, errors.New(common.NoOSResults)
 			}
-			bklog.G(ctx).WithField("component", "copa-frontend").Warnf("The image is not patched (ignored): %s", common.NoOSResults)
+			warnUser(ctx, f.client, "check report", "The image is not patched: "+common.NoOSResults)
 		}
 	}
 
@@ -589,7 +589,8 @@ func installFrontendUpdates(
 		if !ignoreErrors {
 			return llb.State{}, false, err
 		}
-		bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Warn("The image is not patched (ignored)")
+		warnUser(ctx, config.Client, "check result", "The image is not patched: "+err.Error())
+		return currentFrontendImageState(config), false, nil
 	}
 
 	// A re-patch keeps the original's layers and one layer with every patch.

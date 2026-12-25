@@ -237,7 +237,7 @@ buildctl build \
 ```
 
 :::note Platform Naming
-Copa uses each report for the platform it declares, whatever the file is named, and without the `platform` option patches the platforms the reports declare. A report that declares no platform is used for the platform its file name names, such as `linux-amd64.json` for `linux/amd64`, so a consistent naming convention is still recommended. A requested platform with no report is kept as supplied.
+Copa reads the `.json` files in the directory and uses each report for the platform it declares, whatever the file is named, and without the `platform` option patches the platforms the reports declare. A report that declares no platform is used for the platform its file name names, such as `linux-amd64.json` for `linux/amd64`, so a consistent naming convention is still recommended. A requested platform with no report is kept as supplied.
 :::
 
 ## Advanced Examples

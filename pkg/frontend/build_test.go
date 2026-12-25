@@ -536,7 +536,13 @@ func TestFrontendResultMetadataUsesPatchedConfigWhenPresent(t *testing.T) {
 
 type frontendMetadataTestClient struct {
 	gwclient.Client
-	result *gwclient.Result
+	result   *gwclient.Result
+	warnings []string
+}
+
+func (c *frontendMetadataTestClient) Warn(_ context.Context, _ digest.Digest, message string, _ gwclient.WarnOpts) error { //nolint:gocritic // the interface passes it by value
+	c.warnings = append(c.warnings, message)
+	return nil
 }
 
 func (c *frontendMetadataTestClient) Solve(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
@@ -770,6 +776,7 @@ func TestRejectTargetedNativeChiselState(t *testing.T) {
 
 type frontendInstallManager struct {
 	state          *llb.State
+	errored        []string
 	err            error
 	calls          int
 	gotManifest    *unversioned.UpdateManifest
@@ -784,7 +791,7 @@ func (m *frontendInstallManager) InstallUpdates(
 	m.calls++
 	m.gotManifest = manifest
 	m.gotIgnoreError = ignoreErrors
-	return m.state, nil, m.err
+	return m.state, m.errored, m.err
 }
 
 func (m *frontendInstallManager) GetPackageType() string {
@@ -894,6 +901,22 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		requireFrontendStateEqual(t, &suppliedState, &state)
 	})
 
+	t.Run("ignore-errors returns supplied image if no fix is verified", func(t *testing.T) {
+		client := &frontendMetadataTestClient{result: gwclient.NewResult()}
+		withClient := *config
+		withClient.Client = client
+		candidate := llb.Image("example.com/candidate")
+		manager := &frontendInstallManager{state: &candidate, errored: []string{"libc6"}}
+
+		state, installed, err := installFrontendUpdates(t.Context(), &withClient, manager, report, "", "", true)
+
+		require.NoError(t, err)
+		assert.False(t, installed)
+		requireFrontendStateEqual(t, &suppliedState, &state)
+		require.Len(t, client.warnings, 1)
+		assert.Contains(t, client.warnings[0], "The image is not patched: none of the reported fixes could be applied: libc6")
+	})
+
 	t.Run("an update that changes nothing is not installed", func(t *testing.T) {
 		// Every fixed version was rejected and errors are ignored, so the
 		// manager returns the supplied image. The re-patch is not squashed,
@@ -915,6 +938,7 @@ func TestInstallFrontendUpdatesLibraryOnlyReport(t *testing.T) {
 	baseState := llb.Scratch().File(llb.Mkfile("/base", 0o644, []byte("base")))
 	suppliedState := llb.Scratch().File(llb.Mkfile("/supplied", 0o644, []byte("supplied")))
 	config := &copabuildkit.Config{
+		Client:            &frontendMetadataTestClient{result: gwclient.NewResult()},
 		ImageState:        baseState,
 		PatchedConfigData: []byte(`{"config":{}}`),
 		PatchedImageState: suppliedState,
@@ -1484,12 +1508,15 @@ func TestFrontendReportsUnappliedFixes(t *testing.T) {
 		result.SetRef(&frontendStatePathReference{
 			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
 		})
-		front := &Frontend{client: &frontendMetadataTestClient{result: result}}
+		client := &frontendMetadataTestClient{result: result}
+		front := &Frontend{client: client}
 		_, err := front.buildFromOptions(t.Context(), &types.Options{
 			Image: "example.com/app:1", Report: report, Scanner: "trivy", PkgTypes: utils.PkgTypeLibrary, IgnoreError: ignoreErrors,
 		})
 		if ignoreErrors {
 			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image is not patched")
 			continue
 		}
 		require.ErrorIs(t, err, common.ErrNothingApplied)
@@ -1504,13 +1531,16 @@ func TestFrontendRejectsReportWithoutOSScan(t *testing.T) {
 		result.SetRef(&frontendStatePathReference{
 			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
 		})
-		front := &Frontend{client: &frontendMetadataTestClient{result: result}}
+		client := &frontendMetadataTestClient{result: result}
+		front := &Frontend{client: client}
 		_, err := front.buildFromOptions(t.Context(), &types.Options{
 			Image: "example.com/app:1", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
 			Scanner: "trivy", PkgTypes: utils.PkgTypeOS, IgnoreError: ignoreErrors,
 		})
 		if ignoreErrors {
 			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image is not patched")
 			continue
 		}
 		require.ErrorContains(t, err, "no results for OS packages")
