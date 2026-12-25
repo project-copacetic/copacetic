@@ -764,6 +764,7 @@ func runJob(ctx context.Context, j *patchJob, reports *reportIndex, outputs *job
 type jobOutputs struct {
 	ociDir, vex string
 	names       map[*patchJob]string // empty for a run with a single job
+	longest     int                  // length of the longest name
 }
 
 const (
@@ -796,6 +797,7 @@ func newJobOutputs(jobs []*patchJob, opts *types.Options) *jobOutputs {
 		}
 		used[name] = struct{}{}
 		outputs.names[j] = name
+		outputs.longest = max(outputs.longest, len(name))
 	}
 	return outputs
 }
@@ -811,7 +813,8 @@ func (o *jobOutputs) paths(j *patchJob) (ociDir, vex string) {
 	if o.vex != "" {
 		extension := filepath.Ext(o.vex)
 		stem := strings.TrimSuffix(filepath.Base(o.vex), extension)
-		if room := maxFileNameLength - len(name) - len(extension) - 1; len(stem) > room {
+		// With the same stem for all jobs, different names stay different files.
+		if room := maxFileNameLength - o.longest - len(extension) - 1; len(stem) > room {
 			stem = stem[:max(room, 0)]
 		}
 		vex = filepath.Join(filepath.Dir(o.vex), stem+"-"+name+extension)

@@ -144,12 +144,13 @@ func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) 
 }
 
 // sharesTagNames reports whether the output of another source tag can have the name of
-// a revision of the job's output. A target template that ends in the source tag gives
-// "<base>-N" also to source tag "<source>-N".
+// the job's output or of a revision of it. A target template that ends in the source tag
+// gives "<base>-N" also to source tag "<source>-N", and one without the source tag gives
+// every source tag the same name.
 func (j *patchJob) sharesTagNames() bool {
 	const revision = "-1"
 	other, err := resolveTargetTag(j.target, j.source.tag+revision)
-	return err != nil || other == j.base.tag+revision
+	return err != nil || other == j.base.tag+revision || other == j.base.tag
 }
 
 // madeFromSource reports whether the image with tag in the job's target repository

@@ -242,3 +242,35 @@ func TestMayBePlatformTag(t *testing.T) {
 		assert.Equal(t, want, mayBePlatformTag(tag, "7.0"), tag)
 	}
 }
+
+// A shortened output name must not make the files of two jobs equal.
+func TestShortenedOutputNamesStayDistinct(t *testing.T) {
+	jobs := []*patchJob{
+		{output: imageRef{repo: "r.io/app", tag: "1-patched"}},
+		{output: imageRef{repo: "a-r.io/app", tag: "1-patched"}},
+	}
+	outputs := newJobOutputs(jobs, &types.Options{Output: strings.Repeat("v", 229) + "-a" + strings.Repeat("s", 9) + ".json"})
+	_, first := outputs.paths(jobs[0])
+	_, second := outputs.paths(jobs[1])
+	assert.NotEqual(t, first, second)
+	assert.LessOrEqual(t, max(len(first), len(second)), maxFileNameLength)
+}
+
+// Every source tag has the same output if the template does not use it.
+func TestConstantTargetTagNeedsTheRecordedSource(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/nginx:release","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
+		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
+	for recorded, want := range map[string]map[string]string{
+		"r.io/nginx:1.0": {},
+		"r.io/nginx:2.0": {"r.io/nginx:1.0": "r.io/nginx:release-1"},
+	} {
+		run := &fakeRun{tags: map[string][]string{"r.io/nginx": {"release"}}, recorded: map[string][]string{"r.io/nginx:release": {recorded}}}
+		run.install(t)
+		require.NoError(t, runBulk(t, `
+target: {tag: release}
+images: [{name: a, image: r.io/nginx, tags: {strategy: list, list: ["1.0"]}}]
+`, &types.Options{Push: true, Report: report, Scanner: "trivy", PkgTypes: "os"}))
+		assert.Equal(t, want, run.patched(), recorded)
+	}
+}
