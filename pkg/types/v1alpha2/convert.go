@@ -51,6 +51,7 @@ func convertToUnversionedUpdatePackages(v1alpha2Updates UpdatePackages) unversio
 			Type:             pkg.Type,
 			Class:            pkg.Class,
 			PkgPath:          pkg.PkgPath,
+			PURL:             pkg.PURL,
 		}
 	}
 	return result
@@ -71,6 +72,7 @@ func convertLangToUnversionedUpdatePackages(v1alpha2LangUpdates LangUpdatePackag
 			Type:             pkg.Type,
 			Class:            pkg.Class,
 			PkgPath:          pkg.PkgPath,
+			PURL:             pkg.PURL,
 		}
 	}
 	return result

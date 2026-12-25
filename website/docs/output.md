@@ -53,16 +53,16 @@ This will generate a VEX Document that looks like:
           "@id": "pkg:oci/azure-cli@sha256:b40133b2ab18d506f54e4d42083cb95f814d8397d7ef95abe28e897c18e3091d",
           "subcomponents": [
             {
-              "@id": "pkg:apk/alpine/libcrypto3@3.1.4-r5?arch=amd64"
+              "@id": "pkg:apk/alpine/libcrypto3@3.1.4-r5?arch=x86_64\u0026distro=3.18.4"
             },
             {
-              "@id": "pkg:apk/alpine/libssl3@3.1.4-r5?arch=amd64"
+              "@id": "pkg:apk/alpine/libssl3@3.1.4-r5?arch=x86_64\u0026distro=3.18.4"
             },
             {
-              "@id": "pkg:apk/alpine/openssl@3.1.4-r5?arch=amd64"
+              "@id": "pkg:apk/alpine/openssl@3.1.4-r5?arch=x86_64\u0026distro=3.18.4"
             },
             {
-              "@id": "pkg:apk/alpine/openssl-dev@3.1.4-r5?arch=amd64"
+              "@id": "pkg:apk/alpine/openssl-dev@3.1.4-r5?arch=x86_64\u0026distro=3.18.4"
             },
             {
               "@id": "pkg:pypi/cryptography@41.0.6"
@@ -75,3 +75,5 @@ This will generate a VEX Document that looks like:
   ]
 }
 ```
+
+Each subcomponent is the vulnerable package as it was in the unpatched image, identified by the package URL from the Trivy report, so that a consumer can match it with a scan or SBOM of that image. For reports without package URLs, Copa builds them in the same form and uses the image's architecture for every OS package.

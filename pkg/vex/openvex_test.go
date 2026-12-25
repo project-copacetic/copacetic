@@ -79,7 +79,7 @@ func TestOpenVex_CreateVEXDocument(t *testing.T) {
       },
       "products": [
         {
-          "@id": "pkg:oci/foo.io/bar:latest",
+          "@id": "pkg:oci/bar?repository_url=foo.io%2Fbar&tag=latest",
           "subcomponents": [
             {
               "@id": "pkg:apk/alpine/test1@1.0?arch=x86_64"
@@ -146,7 +146,7 @@ func TestOpenVex_CreateVEXDocument(t *testing.T) {
       },
       "products": [
         {
-          "@id": "pkg:oci/foo.io/bar:latest",
+          "@id": "pkg:oci/bar?repository_url=foo.io%2Fbar&tag=latest",
           "subcomponents": [
             {
 	              "@id": "pkg:deb/debian/test1@1.0?arch=x86_64"
@@ -166,7 +166,7 @@ func TestOpenVex_CreateVEXDocument(t *testing.T) {
       },
       "products": [
         {
-          "@id": "pkg:oci/foo.io/bar:latest",
+          "@id": "pkg:oci/bar?repository_url=foo.io%2Fbar&tag=latest",
           "subcomponents": [
             {
               "@id": "pkg:deb/debian/test3@1.0?arch=x86_64"
@@ -285,7 +285,7 @@ func TestOpenVex_PurlPerOSType(t *testing.T) {
 
 	cases := []tc{
 		// apk based
-		{name: "alpine->apk", osType: utils.OSTypeAlpine, pkgMgrType: "apk", expectedPurl: "pkg:apk/alpine/pkgA@1.0.0?arch=x86_64"},
+		{name: "alpine->apk", osType: utils.OSTypeAlpine, pkgMgrType: "apk", expectedPurl: "pkg:apk/alpine/pkga@1.0.0?arch=x86_64"},
 		// deb based
 		{name: "debian->deb", osType: utils.OSTypeDebian, pkgMgrType: "deb", expectedPurl: "pkg:deb/debian/pkgA@1.0.0?arch=x86_64"},
 		{name: "ubuntu->deb", osType: utils.OSTypeUbuntu, pkgMgrType: "deb", expectedPurl: "pkg:deb/ubuntu/pkgA@1.0.0?arch=x86_64"},
@@ -358,14 +358,14 @@ func TestOpenVex_DistroQualifier(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Should use InstalledVersion and include distro qualifier.
-	if !strings.Contains(got, "pkg:deb/debian/bsdutils@2.36.1-8+deb11u1") {
+	if !strings.Contains(got, "pkg:deb/debian/bsdutils@2.36.1-8%2Bdeb11u1") {
 		t.Errorf("expected InstalledVersion in PURL, got: %s", got)
 	}
 	if !strings.Contains(got, "distro=debian-11.3") {
 		t.Errorf("expected distro qualifier, got: %s", got)
 	}
 	// Should NOT contain FixedVersion in PURL.
-	if strings.Contains(got, "bsdutils@2.36.1-8+deb11u2") {
+	if strings.Contains(got, "bsdutils@2.36.1-8%2Bdeb11u2") {
 		t.Errorf("PURL should use InstalledVersion not FixedVersion, got: %s", got)
 	}
 

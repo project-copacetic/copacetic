@@ -10,6 +10,7 @@ import (
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/package-url/packageurl-go"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -1521,4 +1522,33 @@ func TestTrivyParserNodeVersion(t *testing.T) {
 			assert.Equal(t, tt.wantYarn, manifest.Metadata.YarnVersion)
 		})
 	}
+}
+
+// TestTrivyParserCarriesPURL checks that OS and library updates keep the
+// package URL Trivy reports.
+func TestTrivyParserCarriesPURL(t *testing.T) {
+	vulnerability := func(name, installed, fixed, purl string) trivyTypes.DetectedVulnerability {
+		parsed, err := packageurl.FromString(purl)
+		require.NoError(t, err)
+		return trivyTypes.DetectedVulnerability{
+			VulnerabilityID: "CVE-1", PkgName: name, InstalledVersion: installed, FixedVersion: fixed,
+			PkgIdentifier: ftypes.PkgIdentifier{PURL: &parsed},
+		}
+	}
+	const (
+		osPURL  = "pkg:rpm/redhat/openssl-libs@1.1.1k-9.el8_7?arch=x86_64&distro=redhat-8.7&epoch=1"
+		libPURL = "pkg:npm/%40babel/runtime@7.0.0"
+	)
+	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
+		{Class: "os-pkgs", Type: "redhat", Vulnerabilities: []trivyTypes.DetectedVulnerability{
+			vulnerability("openssl-libs", "1:1.1.1k-9.el8_7", "1:1.1.1k-12.el8_9", osPURL),
+		}},
+		{Class: utils.LangPackages, Type: utils.NodePackages, Vulnerabilities: []trivyTypes.DetectedVulnerability{
+			vulnerability("@babel/runtime", "7.0.0", "7.0.1", libPURL),
+		}},
+	}}, utils.PatchTypePatch)
+	require.Len(t, manifest.OSUpdates, 1)
+	require.Len(t, manifest.LangUpdates, 1)
+	assert.Equal(t, osPURL, manifest.OSUpdates[0].PURL)
+	assert.Equal(t, libPURL, manifest.LangUpdates[0].PURL)
 }

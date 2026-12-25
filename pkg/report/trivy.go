@@ -82,6 +82,15 @@ func imageToolVersion(config *v1.ConfigFile, name string, historyRe *regexp.Rege
 	return ""
 }
 
+// vulnerabilityPURL returns the package URL Trivy gives the installed package,
+// or "" from versions of Trivy that report none.
+func vulnerabilityPURL(vuln *trivyTypes.DetectedVulnerability) string {
+	if vuln.PkgIdentifier.PURL == nil {
+		return ""
+	}
+	return vuln.PkgIdentifier.PURL.String()
+}
+
 func NewTrivyParser() *TrivyParser {
 	return &TrivyParser{}
 }
@@ -171,6 +180,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 						FixedVersion:     vuln.FixedVersion,
 						InstalledVersion: vuln.InstalledVersion,
 						VulnerabilityID:  vuln.VulnerabilityID,
+						PURL:             vulnerabilityPURL(vuln),
 					})
 				} else {
 					osSummary.Skipped++
@@ -200,6 +210,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 							Class:            string(r.Class),
 							InstalledVersion: vuln.InstalledVersion,
 							PkgPath:          pkgPath,
+							PURL:             vulnerabilityPURL(vuln),
 						}
 						key := packageKey(&update)
 						if _, exists := langPackageFixedVersions[key]; !exists {
@@ -245,6 +256,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 							Class:            string(r.Class),
 							InstalledVersion: vuln.InstalledVersion,
 							PkgPath:          pkgPath,
+							PURL:             vulnerabilityPURL(vuln),
 						}
 						key := packageKey(&update)
 						if _, exists := langPackageFixedVersions[key]; !exists {
