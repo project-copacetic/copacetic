@@ -26,6 +26,7 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		{"python calendar version to a prerelease", utils.PythonPackages, "9.0.0", []string{"24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1"}},
 		{"python highest prerelease covers both", utils.PythonPackages, "22.10.0", []string{"23.10.0rc1", "24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1", "24.7.0rc1"}},
 		{"python release does not satisfy post release", utils.PythonPackages, "1.2.2", []string{"1.2.3.post1"}, utils.PatchTypePatch, []string{"1.2.3.post1"}},
+		{"python epoch is a major upgrade", utils.PythonPackages, "1.2.4", []string{"1!1.2.5"}, utils.PatchTypeMinor, []string{""}},
 		{"python version that is not PEP 440", utils.PythonPackages, "2004d", []string{"2024.1"}, utils.PatchTypeMajor, []string{""}},
 		{"npm prerelease order", utils.NodePackages, "1.2.4-beta.2", []string{"1.2.4-beta.10"}, utils.PatchTypePatch, []string{"1.2.4-beta.10"}},
 		{"npm fix older than installed", utils.NodePackages, "2.0.0", []string{"2.0.0-rc.1"}, utils.PatchTypeMajor, []string{""}},
@@ -67,5 +68,13 @@ func TestAdvisorySatisfiedByGoRelease(t *testing.T) {
 	const advisory = "go1.21.9, go1.22.2"
 	for version, want := range map[string]bool{"1.21.13": true, "go1.21.13": true, "1.21.8": false, "1.22.1": false, "1.22.2": true, "1.23.0": true} {
 		assert.Equal(t, want, AdvisorySatisfied(utils.GoBinary, advisory, version), version)
+	}
+}
+
+// A PEP 440 epoch starts a new order, so an earlier epoch's branches do not count.
+func TestAdvisorySatisfiedWithinEpoch(t *testing.T) {
+	const advisory = "1.2.5, 1!1.3.1"
+	for version, want := range map[string]bool{"1.2.5": true, "1.2.4": false, "1!1.2.4": false, "1!1.3.0": false, "1!1.3.1": true} {
+		assert.Equal(t, want, AdvisorySatisfied(utils.PythonPackages, advisory, version), version)
 	}
 }

@@ -177,6 +177,8 @@ func compareUntyped(a, b string) (int, bool) {
 // "patch", "minor", or "major" based on major/minor version components.
 func classifyVersionUpgrade(installed, candidate versionPartPrefix) string {
 	switch {
+	case installed.epoch != candidate.epoch:
+		return utils.PatchTypeMajor
 	case installed.first == 0 && candidate.first == 0 &&
 		(installed.second != candidate.second || installed.second == 0):
 		// A 0.y change, or any change to 0.0.z, needs explicit major opt-in.
@@ -361,7 +363,7 @@ func advisorySatisfied(compare versionCompare, advisoryFixedVersions, selectedVe
 		}
 		anyComparable = true
 		fixed := parseVersionPartPrefix(part)
-		if fixed.first != selected.first {
+		if fixed.epoch != selected.epoch || fixed.first != selected.first {
 			continue
 		}
 		raise(&highestSameMajor, part)
@@ -387,6 +389,7 @@ func advisorySatisfied(compare versionCompare, advisoryFixedVersions, selectedVe
 }
 
 type versionPartPrefix struct {
+	epoch  int // PEP 440: a higher one starts a new order of versions
 	first  int
 	second int
 	length int
@@ -394,11 +397,13 @@ type versionPartPrefix struct {
 
 func parseVersionPartPrefix(version string) versionPartPrefix {
 	version = strings.TrimPrefix(strings.TrimPrefix(version, "go"), "v")
-	if _, release, hasEpoch := strings.Cut(version, "!"); hasEpoch {
-		version = release // PEP 440 epoch
+	epoch := 0
+	if number, release, hasEpoch := strings.Cut(version, "!"); hasEpoch {
+		epoch, version = parseLeadingInt(number), release
 	}
 	part, rest, found := strings.Cut(version, ".")
 	prefix := versionPartPrefix{
+		epoch:  epoch,
 		first:  parseLeadingInt(part),
 		length: 1,
 	}
