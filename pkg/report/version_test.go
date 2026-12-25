@@ -26,6 +26,7 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		{"python calendar version to a prerelease", utils.PythonPackages, "9.0.0", []string{"24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1"}},
 		{"python highest prerelease covers both", utils.PythonPackages, "22.10.0", []string{"23.10.0rc1", "24.7.0rc1"}, utils.PatchTypeMajor, []string{"24.7.0rc1", "24.7.0rc1"}},
 		{"python release does not satisfy post release", utils.PythonPackages, "1.2.2", []string{"1.2.3.post1"}, utils.PatchTypePatch, []string{"1.2.3.post1"}},
+		{"python uppercase prefix", utils.PythonPackages, "V1.2.3", []string{"2.0.0", "V1.2.4"}, utils.PatchTypePatch, []string{"", "V1.2.4"}},
 		{"python epoch is a major upgrade", utils.PythonPackages, "1.2.4", []string{"1!1.2.5"}, utils.PatchTypeMinor, []string{""}},
 		{"python version that is not PEP 440", utils.PythonPackages, "2004d", []string{"2024.1"}, utils.PatchTypeMajor, []string{""}},
 		{"npm prerelease order", utils.NodePackages, "1.2.4-beta.2", []string{"1.2.4-beta.10"}, utils.PatchTypePatch, []string{"1.2.4-beta.10"}},
@@ -37,6 +38,8 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		{"nuget four-part version", utils.DotNetPackages, "1.2.3.9", []string{"1.2.3.10"}, utils.PatchTypePatch, []string{"1.2.3.10"}},
 		{"nuget four-part prerelease", utils.DotNetPackages, "1.2.3.4-RC.1", []string{"1.2.3.4"}, utils.PatchTypePatch, []string{"1.2.3.4"}},
 		{"nuget prerelease ignores case", utils.DotNetPackages, "1.2.3-RC", []string{"1.2.3-beta"}, utils.PatchTypeMajor, []string{""}},
+		{"nuget prerelease number with a leading zero", utils.DotNetPackages, "1.2.3.4-alpha.1.10", []string{"1.2.3.4-alpha.01.2"}, utils.PatchTypeMajor, []string{""}},
+		{"nuget upgrade after an equal number", utils.DotNetPackages, "1.2.3.4-alpha.01.2", []string{"1.2.3.4-alpha.1.10"}, utils.PatchTypePatch, []string{"1.2.3.4-alpha.1.10"}},
 		{"nuget build metadata", utils.DotNetPackages, "1.2.3+build.5", []string{"1.2.4"}, utils.PatchTypePatch, []string{"1.2.4"}},
 		{"nuget malformed installed version", utils.DotNetPackages, "1.2.3-alpha..1", []string{"1.2.4"}, utils.PatchTypePatch, []string{""}},
 		{"nuget malformed fixed version", utils.DotNetPackages, "1.2.3", []string{"1.2.4-@@@"}, utils.PatchTypeMajor, []string{""}},
@@ -73,6 +76,7 @@ func TestAdvisorySatisfiedByGoRelease(t *testing.T) {
 
 // A PEP 440 epoch starts a new order, so an earlier epoch's branches do not count.
 func TestAdvisorySatisfiedWithinEpoch(t *testing.T) {
+	assert.False(t, AdvisorySatisfied(utils.PythonPackages, "1.2.5, V2.3.1", "V2.3.0"), "the prefix is no part of the branch")
 	const advisory = "1.2.5, 1!1.3.1"
 	for version, want := range map[string]bool{"1.2.5": true, "1.2.4": false, "1!1.2.4": false, "1!1.3.0": false, "1!1.3.1": true} {
 		assert.Equal(t, want, AdvisorySatisfied(utils.PythonPackages, advisory, version), version)

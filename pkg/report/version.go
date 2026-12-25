@@ -143,6 +143,9 @@ func comparePrerelease(a, b string) int {
 		bNum, bErr := strconv.Atoi(bParts[i])
 		switch {
 		case aErr == nil && bErr == nil:
+			if aNum == bNum {
+				continue // written with leading zeros
+			}
 			if aNum < bNum {
 				return -1
 			}
@@ -396,7 +399,7 @@ type versionPartPrefix struct {
 }
 
 func parseVersionPartPrefix(version string) versionPartPrefix {
-	version = strings.TrimPrefix(strings.TrimPrefix(version, "go"), "v")
+	version = strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(version)), "go"), "v")
 	epoch := 0
 	if number, release, hasEpoch := strings.Cut(version, "!"); hasEpoch {
 		epoch, version = parseLeadingInt(number), release
