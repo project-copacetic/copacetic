@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1509,6 +1510,8 @@ func TestTrivyParserNodeVersion(t *testing.T) {
 		{"last config value wins", []string{"NODE_VERSION=18.20.3", "NODE_VERSION=22.1.0"}, nil, "22.1.0", ""},
 		{"newest history entry without config", nil, history, "20.11.1", "1.22.19"},
 		{"partial config value is not replaced by an older one", []string{"NODE_VERSION=22"}, history, "", "1.22.19"},
+		{"prerelease in history", nil, append(slices.Clone(history), v1.History{CreatedBy: "ENV NODE_VERSION=22.0.0-rc.1"}), "", "1.22.19"},
+		{"partial history entry is not replaced by an older one", nil, append(slices.Clone(history), v1.History{CreatedBy: "ENV YARN_VERSION=4"}), "20.11.1", ""},
 		{"neither", nil, nil, "", ""},
 	}
 	for _, tt := range tests {

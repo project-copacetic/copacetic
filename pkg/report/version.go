@@ -2,6 +2,7 @@ package report
 
 import (
 	goversion "go/version"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -111,21 +112,22 @@ func compareNuGet(a, b string) (int, bool) {
 	return comparePrerelease(preA, preB), true
 }
 
+// nuGetVersion matches the numbers and the prerelease of a NuGet version.
+var nuGetVersion = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+){0,3})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+
 func parseNuGet(version string) (numbers [4]uint64, prerelease string, ok bool) {
-	version, _, _ = strings.Cut(version, "+")
-	release, prerelease, hasPrerelease := strings.Cut(version, "-")
-	parts := strings.Split(release, ".")
-	if len(parts) > len(numbers) || (hasPrerelease && prerelease == "") {
+	match := nuGetVersion.FindStringSubmatch(version)
+	if match == nil {
 		return numbers, "", false
 	}
-	for i, part := range parts {
+	for i, part := range strings.Split(match[1], ".") {
 		n, err := strconv.ParseUint(part, 10, 64)
 		if err != nil {
 			return numbers, "", false
 		}
 		numbers[i] = n
 	}
-	return numbers, strings.ToLower(prerelease), true
+	return numbers, strings.ToLower(match[2]), true
 }
 
 // comparePrerelease compares two different SemVer prerelease strings.

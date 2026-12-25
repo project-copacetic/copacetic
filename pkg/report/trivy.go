@@ -18,8 +18,8 @@ import (
 type TrivyParser struct{}
 
 var (
-	nodeVersionRe = regexp.MustCompile(`ENV NODE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)`)
-	yarnVersionRe = regexp.MustCompile(`ENV YARN_VERSION=([0-9]+\.[0-9]+\.[0-9]+)`)
+	nodeVersionRe = regexp.MustCompile(`ENV NODE_VERSION=(\S*)`)
+	yarnVersionRe = regexp.MustCompile(`ENV YARN_VERSION=(\S*)`)
 	fullVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
 	specialPackagePatchLevels = map[string]string{
@@ -66,17 +66,20 @@ func parseTrivyReport(file string) (*trivyTypes.Report, error) {
 // config holds the effective value. Without one, historyRe finds the newest
 // ENV entry in the build history.
 func imageToolVersion(config *v1.ConfigFile, name string, historyRe *regexp.Regexp) string {
+	full := func(value string) string {
+		if fullVersionRe.MatchString(value) {
+			return value
+		}
+		return ""
+	}
 	for _, env := range slices.Backward(config.Config.Env) {
 		if value, ok := strings.CutPrefix(env, name+"="); ok {
-			if fullVersionRe.MatchString(value) {
-				return value
-			}
-			return ""
+			return full(value)
 		}
 	}
 	for i := range slices.Backward(config.History) {
 		if matches := historyRe.FindStringSubmatch(config.History[i].CreatedBy); matches != nil {
-			return matches[1]
+			return full(matches[1])
 		}
 	}
 	return ""

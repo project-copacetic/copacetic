@@ -36,6 +36,9 @@ func TestSelectVersionUsesEcosystemOrder(t *testing.T) {
 		{"nuget four-part version", utils.DotNetPackages, "1.2.3.9", []string{"1.2.3.10"}, utils.PatchTypePatch, []string{"1.2.3.10"}},
 		{"nuget four-part prerelease", utils.DotNetPackages, "1.2.3.4-RC.1", []string{"1.2.3.4"}, utils.PatchTypePatch, []string{"1.2.3.4"}},
 		{"nuget prerelease ignores case", utils.DotNetPackages, "1.2.3-RC", []string{"1.2.3-beta"}, utils.PatchTypeMajor, []string{""}},
+		{"nuget build metadata", utils.DotNetPackages, "1.2.3+build.5", []string{"1.2.4"}, utils.PatchTypePatch, []string{"1.2.4"}},
+		{"nuget malformed installed version", utils.DotNetPackages, "1.2.3-alpha..1", []string{"1.2.4"}, utils.PatchTypePatch, []string{""}},
+		{"nuget malformed fixed version", utils.DotNetPackages, "1.2.3", []string{"1.2.4-@@@"}, utils.PatchTypeMajor, []string{""}},
 		{"installed version unknown", utils.PythonPackages, "", []string{"1.0.1"}, utils.PatchTypeMajor, []string{"1.0.1"}},
 	}
 	for _, tt := range tests {
