@@ -100,7 +100,7 @@ func CanonicalOSType(osType string) string {
 		return OSTypeFedora
 	case strings.Contains(os, OSTypeOracle):
 		return OSTypeOracle
-	case strings.Contains(os, OSTypeArchLinux):
+	case strings.Contains(os, OSTypeArchLinux), strings.Contains(os, "arch linux"), os == "arch":
 		return OSTypeArchLinux
 	default:
 		return ""
