@@ -166,17 +166,21 @@ func (t *goBinaryTarget) accepts(u *unversioned.UpdatePackage, toolchainPatchLev
 func (t *goBinaryTarget) vulnerableTo(u *unversioned.UpdatePackage) bool {
 	if u.Name == goStdlibPackage {
 		current := provenance.ParseGoRelease(t.info.GoVersion)
-		return current == "" || version.Compare(current, provenance.ParseGoRelease(u.FixedVersion)) < 0
+		return current == "" || version.Compare(current, provenance.ParseGoRelease(u.FixedVersion)) < 0 || !satisfiesAdvisory(u, strings.TrimPrefix(current, "go"))
 	}
-	if _, linked := t.info.Dependencies[u.Name]; linked || u.Name != t.info.MainModule() {
-		return false
+	built, linked := t.info.Dependencies[u.Name]
+	if !linked {
+		if u.Name != t.info.MainModule() {
+			return false
+		}
+		_, built, _ = strings.Cut(t.info.Main, "@")
 	}
 	// A local build has no version, such as "(devel)".
-	_, built, _ := strings.Cut(t.info.Main, "@")
 	if !semver.IsValid(built) {
 		return true
 	}
-	return isLessThanGoVersion(built, u.FixedVersion) && (u.InstalledVersion == "" || normalizeGoVersion(built) == normalizeGoVersion(u.InstalledVersion))
+	return (isLessThanGoVersion(built, u.FixedVersion) || !satisfiesAdvisory(u, built)) &&
+		(u.InstalledVersion == "" || normalizeGoVersion(built) == normalizeGoVersion(u.InstalledVersion))
 }
 
 // normalizeGoVersion makes module versions from different sources comparable as strings.

@@ -304,8 +304,15 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 			// Local replacements have no version and prove nothing.
 			if replaced != "" {
 				delete(current.Dependencies, replaced)
-				if len(fields) >= 3 && semver.IsValid(fields[2]) {
+				versioned := len(fields) >= 3 && semver.IsValid(fields[2])
+				if versioned {
 					current.Dependencies[fields[1]] = fields[2]
+				}
+				if !versioned || fields[1] != replaced {
+					if current.Replaced == nil {
+						current.Replaced = make(map[string]string)
+					}
+					current.Replaced[replaced] = fields[1]
 				}
 			}
 		case "build":

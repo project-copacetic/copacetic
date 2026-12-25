@@ -489,6 +489,9 @@ func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
 	}
 	module := goBinaryRow("CVE-1", "", lib, "v1.2.3", "1.2.4")
 	stdlib := goBinaryRow("CVE-2", "", "stdlib", "", "1.21.9")
+	// An advisory can have a fix for each release branch.
+	anyVersion, branches := goBinaryRow("CVE-3", "", lib, "", "1.2.4"), stdlib
+	anyVersion.AdvisoryFixedVersions, branches.AdvisoryFixedVersions = "1.2.4, 1.3.2", "1.21.9, 1.22.2"
 	for name, tt := range map[string]struct {
 		row   unversioned.UpdatePackage
 		other *goBinaryTarget
@@ -502,6 +505,9 @@ func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
 		"unrelated binary":                   {module, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", nil), ""},
 		"compiler outside the minor version": {stdlib, target("/b", "go1.20.1", "github.com/org/b@v1.0.0", nil), "outside the minor version"},
 		"unknown compiler":                   {stdlib, target("/b", "devel", "github.com/org/b@v1.0.0", nil), "is unknown"},
+		"dependency on another branch":       {anyVersion, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", map[string]string{lib: "v1.3.1"}), "already contains v1.3.1"},
+		"dependency with the branch's fix":   {anyVersion, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", map[string]string{lib: "v1.3.2"}), ""},
+		"compiler on another branch":         {branches, target("/b", "go1.22.1", "github.com/org/b@v1.0.0", nil), "already built with go1.22.1"},
 		"compiler with the fix":              {stdlib, target("/b", "go1.22.5", "github.com/org/b@v1.0.0", nil), ""},
 	} {
 		t.Run(name, func(t *testing.T) {

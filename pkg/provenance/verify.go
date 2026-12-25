@@ -60,6 +60,10 @@ func VerifyReplacement(original, rebuilt *BinaryInfo) error {
 	}
 	for _, name := range sortedKeys(original.Dependencies) {
 		before, after := original.Dependencies[name], rebuilt.Dependencies[name]
+		// The version of a replacement does not compare with that of the module.
+		if other, replaced := rebuilt.Replaced[name]; replaced && after == "" {
+			return fmt.Errorf("rebuilt binary has %s in place of %s %s in the original", other, name, before)
+		}
 		if semver.IsValid(before) && semver.IsValid(after) && semver.Compare(after, before) < 0 {
 			return fmt.Errorf("rebuilt binary has %s %s, older than %s in the original", name, after, before)
 		}

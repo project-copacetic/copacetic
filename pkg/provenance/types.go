@@ -50,6 +50,9 @@ type BinaryInfo struct {
 	// Dependencies maps the modules linked into the binary to their versions. A
 	// replaced module is listed as its replacement.
 	Dependencies map[string]string
+	// Replaced maps the modules whose code comes from another module or from a local
+	// directory to that module or directory.
+	Replaced map[string]string
 	// BuildSettings contains build settings (CGO_ENABLED, GOOS, GOARCH, ldflags, etc.).
 	BuildSettings map[string]string
 	// VCS contains version control info (vcs, vcs.revision, vcs.time, vcs.modified).

@@ -35,6 +35,7 @@ func TestBuildSettingsAreCarriedOver(t *testing.T) {
 	require.Len(t, binaries, 1)
 	assert.Equal(t, map[string]string{"github.com/a/plain": "v1.0.0", "github.com/b/fork": "v1.1.0"}, binaries[0].Dependencies,
 		"a replaced module is what replaces it, and a local replacement proves nothing")
+	assert.Equal(t, map[string]string{"github.com/a/forked": "github.com/b/fork", "github.com/a/local": "./local"}, binaries[0].Replaced)
 
 	info := NewDetector().ConvertBinaryInfoToBuildInfo(binaries[0])
 	command, err := NewRebuilder().constructBuildCommand(info, "go", "/output/app")
@@ -108,6 +109,9 @@ func TestVerifyReplacement(t *testing.T) {
 	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) { b.Main, b.ModulePath = "github.com/org/app@(devel)", "github.com/org/app" })), "module")
 	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) { b.ModulePath += "/cmd/other" })), "package")
 	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) { b.Dependencies["golang.org/x/sys"] = "v0.12.0" })), "older")
+	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) {
+		b.Replaced = map[string]string{"gone.example/x": "./x"}
+	})), "./x in place of gone.example/x v1.0.0")
 
 	// "go build main.go" records neither module nor package.
 	anonymous := &BinaryInfo{ModulePath: commandLinePackage}
