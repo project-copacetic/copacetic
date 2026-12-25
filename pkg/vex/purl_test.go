@@ -48,6 +48,12 @@ func TestComponentPURL(t *testing.T) {
 			"pkg:apk/alpine/zlib@1.3.1-r0?arch=armv7&distro=3.20.0",
 		},
 		{
+			"apk on arm without a variant",
+			unversioned.UpdatePackage{Name: "zlib", InstalledVersion: "1.3.1-r0"},
+			"apk", metadata("alpine", "3.20.0", "arm", ""),
+			"pkg:apk/alpine/zlib@1.3.1-r0?arch=armv7&distro=3.20.0",
+		},
+		{
 			"deb",
 			unversioned.UpdatePackage{Name: "bsdutils", InstalledVersion: "1:2.38.1-5+b1"},
 			"deb", metadata("debian", "12.0", "amd64", ""),

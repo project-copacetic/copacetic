@@ -118,12 +118,10 @@ func componentPURL(u *unversioned.UpdatePackage, pkgType string, metadata *unver
 
 func packageArch(pkgType string, config *unversioned.Config) string {
 	arch := config.Arch
-	if config.Variant != "" {
-		// Scanners also write arm/v7 as arm/7.
-		platform := platforms.Normalize(ispec.Platform{Architecture: arch, Variant: config.Variant})
-		if name, ok := packagePURLArch[pkgType][platform.Architecture+"/"+platform.Variant]; ok {
-			return name
-		}
+	// Scanners also write arm/v7 as arm/7, or as arm because it is the default.
+	platform := platforms.Normalize(ispec.Platform{Architecture: arch, Variant: config.Variant})
+	if name, ok := packagePURLArch[pkgType][platform.Architecture+"/"+platform.Variant]; ok {
+		return name
 	}
 	if name, ok := packagePURLArch[pkgType][arch]; ok {
 		return name
