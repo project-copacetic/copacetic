@@ -1502,3 +1502,31 @@ func TestTrivyParserNodeVersion(t *testing.T) {
 		})
 	}
 }
+
+// Packages that share a name but not the ecosystem or the installed version have their
+// own advisories, and get their own fixes.
+func TestPackageInstancesStayApart(t *testing.T) {
+	result := func(pkgType ftypes.LangType, installed, fixed, vulnID string) trivyTypes.Result {
+		return trivyTypes.Result{
+			Class: utils.LangPackages, Type: pkgType,
+			Vulnerabilities: []trivyTypes.DetectedVulnerability{{
+				VulnerabilityID: vulnID, PkgName: "shared", InstalledVersion: installed, FixedVersion: fixed,
+			}},
+		}
+	}
+	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
+		result(utils.NodePackages, "1.2.3", "1.2.4", "CVE-1"),
+		result(utils.PythonPackages, "1.2.3", "1.2.9", "CVE-2"),
+		result(utils.NodePackages, "2.0.0", "2.0.7", "CVE-3"),
+	}}, utils.PatchTypePatch)
+	got := map[string][4]string{}
+	for i := range manifest.LangUpdates {
+		u := &manifest.LangUpdates[i]
+		got[u.VulnerabilityID] = [4]string{u.Type, u.InstalledVersion, u.FixedVersion, u.AdvisoryFixedVersions}
+	}
+	assert.Equal(t, map[string][4]string{
+		"CVE-1": {utils.NodePackages, "1.2.3", "1.2.4", "1.2.4"},
+		"CVE-2": {utils.PythonPackages, "1.2.3", "1.2.9", "1.2.9"},
+		"CVE-3": {utils.NodePackages, "2.0.0", "2.0.7", "2.0.7"},
+	}, got)
+}
