@@ -990,6 +990,18 @@ func TestGroupPackagesByEnv_SkipsVendoredPackages(t *testing.T) {
 	assert.Equal(t, "pip", venvs["/app/.venv"][0].Name)
 }
 
+func TestGroupPackagesByEnvKeepsUserSitesApart(t *testing.T) {
+	const python311, python312 = "root/.local/lib/python3.11/site-packages", "root/.local/lib/python3.12/site-packages"
+	system, sites := groupPackagesByEnv(unversioned.LangUpdatePackages{
+		{Name: "urllib3", PkgPath: python311 + "/urllib3-1.26.4.dist-info/METADATA"},
+		{Name: "urllib3", PkgPath: python312 + "/urllib3-1.26.4.dist-info/METADATA"},
+	})
+	assert.Empty(t, system)
+	require.Len(t, sites, 2)
+	assert.Len(t, sites["/"+python311], 1)
+	assert.Len(t, sites["/"+python312], 1)
+}
+
 func TestDistInfoNameGlob(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1059,4 +1071,128 @@ func TestStaleSitePackagesCleanupScript(t *testing.T) {
 		"requests_toolbelt",
 		"pyyaml_env_tag-0.1.dist-info",
 	}, remaining)
+}
+
+// With a RECORD, exactly the files of the old version go away, whatever the import
+// name is, and nothing outside site-packages does.
+func TestStaleSitePackagesCleanupScriptUsesRecord(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	root := t.TempDir()
+	sp := filepath.Join(root, "site-packages")
+	files := map[string]string{
+		"site-packages/dotenv/__init__.py":                     "",
+		"site-packages/dotenv/removed_upstream.py":             "",
+		"site-packages/dotenv/__pycache__/x.pyc":               "",
+		"site-packages/dotenv/plugin/other_distribution.py":    "",
+		"site-packages/python-dotenv/not_ours.py":              "",
+		"site-packages/six.py":                                 "",
+		"site-packages/dotenv/with,comma.py":                   "",
+		"share/theme.py":                                       "",
+		"bin/dotenv":                                           "",
+		"site-packages/python_dotenv-1.0.1.dist-info/METADATA": "",
+		"site-packages/python_dotenv-1.0.1.dist-info/RECORD": "dotenv/__init__.py,sha256=x,1\ndotenv/removed_upstream.py,,\n" +
+			"\"dotenv/with,comma.py\",sha256=x,1\ndotenv/linked/theme.py,,\n../bin/dotenv,,\ndotenv/../six.py,,\n/etc/hostname,,\npython_dotenv-1.0.1.dist-info/RECORD,,",
+	}
+	for name, content := range files {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), 0o600))
+	}
+	require.NoError(t, os.Symlink(filepath.Join(root, "share"), filepath.Join(sp, "dotenv", "linked")))
+	args := staleSitePackagesCleanupArgs(sp, []string{"python-dotenv==1.2.2"})
+	out, err := exec.Command(args[0], args[1:]...).CombinedOutput() //nolint:gosec // test-controlled args
+	require.NoError(t, err, string(out))
+
+	var remaining []string
+	require.NoError(t, filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(root, p)
+			remaining = append(remaining, rel)
+		}
+		return err
+	}))
+	assert.ElementsMatch(t, []string{
+		"bin/dotenv", "share/theme.py", "site-packages/dotenv/linked", "site-packages/six.py", "site-packages/python-dotenv/not_ours.py",
+		"site-packages/dotenv/plugin/other_distribution.py",
+	}, remaining)
+}
+
+func TestSplitUnpatchablePython(t *testing.T) {
+	const site = "usr/lib/python3.12/site-packages/"
+	row := func(pkgPath, installed, fixed string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "urllib3", PkgPath: pkgPath, InstalledVersion: installed, FixedVersion: fixed, Type: utils.PythonPackages}
+	}
+	for _, tt := range []struct {
+		name   string
+		update unversioned.UpdatePackage
+		reason string
+	}{
+		{"site-packages", row(site+"urllib3-1.26.4.dist-info/METADATA", "1.26.4", "1.26.18"), ""},
+		{"user installation", row("root/.local/lib/python3.11/site-packages/urllib3-1.26.4.dist-info/METADATA", "1.26.4", "1.26.18"), ""},
+		{"no path", row("", "1.26.4", "1.26.18"), ""},
+		{"unknown installed version", row(site, "", "1.26.18"), ""},
+		{"lambda task directory", row("var/task/urllib3-1.26.4.dist-info/METADATA", "1.26.4", "1.26.18"), "not in a site-packages"},
+		{"vendored directory", row("app/vendor/urllib3-1.26.4.dist-info/METADATA", "1.26.4", "1.26.18"), "not in a site-packages"},
+		{"vendored in a package", row(site+"pip/_vendor/urllib3-1.26.4.dist-info/METADATA", "1.26.4", "1.26.18"), `vendored inside "pip"`},
+		{"lower version", row(site, "10.0.0rc1", "9.0.1"), "not older"},
+		{"prerelease of the installed version", row(site, "10.0.0", "10.0.0rc1"), "not older"},
+		{"same version, other spelling", row(site, "1.0", "1.0.0"), "not older"},
+		{"release after prerelease", row(site, "10.0.0rc1", "10.0.0"), ""},
+		{"post release", row(site, "2.6.0", "2.6.0.post1"), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			patchable, unpatchable := splitUnpatchablePython(unversioned.LangUpdatePackages{tt.update})
+			if tt.reason == "" {
+				assert.Len(t, patchable, 1)
+				assert.Empty(t, unpatchable)
+				return
+			}
+			assert.Empty(t, patchable)
+			require.Len(t, unpatchable, 1)
+			assert.Contains(t, unpatchable[0].reason, tt.reason)
+		})
+	}
+}
+
+func TestPythonUnpatchableUpdatesAreReported(t *testing.T) {
+	pm := &pythonManager{config: &buildkit.Config{}}
+	state := llb.Scratch()
+	rows := unversioned.LangUpdatePackages{
+		{Name: "urllib3", PkgPath: "var/task/urllib3-1.26.4.dist-info/METADATA", InstalledVersion: "1.26.4", FixedVersion: "1.26.18", Type: utils.PythonPackages},
+		{Name: "foo", InstalledVersion: "10.0.0rc1", FixedVersion: "9.0.1", Type: utils.PythonPackages},
+		{Name: "bar", InstalledVersion: "1.0", FixedVersion: "not a version", Type: utils.PythonPackages},
+	}
+	got, unpatched, err := pm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: rows}, true)
+	require.NoError(t, err)
+	assert.Same(t, &state, got)
+	assert.ElementsMatch(t, []string{"urllib3", "foo", "bar"}, unpatched)
+	for _, o := range pm.LastTargetOutcomes() {
+		assert.Equal(t, unversioned.TargetStatusSkipped, o.Status, o.Name)
+	}
+}
+
+// A package in a user installation can depend on one in the system site-packages.
+func TestPythonUserSiteEnvironment(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	out, err := exec.Command(python, "-I", "-S", "-c", pythonTargetEnvironment, "/root/.local/lib/python3.11/site-packages", "user").Output()
+	require.NoError(t, err)
+	_, system, _ := strings.Cut(string(out), "\n")
+	require.NotEmpty(t, strings.TrimSpace(system), "the system site-packages directories are listed for a user installation")
+	out, err = exec.Command(python, "-I", "-S", "-c", pythonTargetEnvironment, "/elsewhere").Output()
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(out), "\n"))
+
+	const site = "/root/.local/lib/python3.11/site-packages"
+	reads := 0
+	files := map[string][]byte{"/copa-python-sites": []byte("{}\n/usr/local/lib/python3.11/site-packages\n")}
+	pm := &pythonManager{config: &buildkit.Config{Client: &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}
+	state := llb.Image("app")
+	_, sites := pm.targetPythonEnvironment(t.Context(), &state, site)
+	assert.Equal(t, []string{site, "/usr/local/lib/python3.11/site-packages"}, sites)
+	_, sites = pm.targetPythonEnvironment(t.Context(), &state, "/opt/venv/lib/python3.11/site-packages")
+	assert.Empty(t, sites, "a virtual environment does not see the system packages")
 }
