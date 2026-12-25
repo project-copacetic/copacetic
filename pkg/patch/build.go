@@ -199,7 +199,7 @@ func validateSourcePolicy(sourcePolicy *sourcepolicy.Policy) error {
 		}
 		distro := sourcePolicyDistro(rule.Updates.Identifier)
 		// Mirroring an image of the same distribution replaces nothing.
-		if distro == "" || distro == sourcePolicyDistro(rule.GetSelector().GetIdentifier()) {
+		if distro == "" || distro == selectorDistro(rule.GetSelector()) {
 			continue
 		}
 		repos := distro
@@ -213,6 +213,27 @@ func validateSourcePolicy(sourcePolicy *sourcepolicy.Policy) error {
 	return nil
 }
 
+// selectorDistro returns the unsupported distribution that every image matched by
+// selector belongs to, or "" if there is none or it cannot tell.
+func selectorDistro(selector *sourcepolicy.Selector) string {
+	identifier := selector.GetIdentifier()
+	if selector.GetMatchType() != sourcepolicy.MatchType_REGEX {
+		return sourcePolicyDistro(identifier)
+	}
+	// An alternative can match another distribution, whatever group it is in.
+	distro := ""
+	for i, alternative := range strings.Split(identifier, "|") {
+		// Without the escapes and the anchor, it reads like an image reference.
+		alternative = strings.TrimPrefix(strings.ReplaceAll(alternative, `\`, ""), "^")
+		name := sourcePolicyDistro(alternative)
+		if name == "" || (i > 0 && name != distro) {
+			return ""
+		}
+		distro = name
+	}
+	return distro
+}
+
 // sourcePolicyDistro returns the unsupported distribution that an image's
 // registry or repository path names, or "" if there is none.
 func sourcePolicyDistro(identifier string) string {
@@ -223,6 +244,7 @@ func sourcePolicyDistro(identifier string) string {
 	}
 	repository, _, _ = strings.Cut(repository, "@")
 	if registry, path, found := strings.Cut(repository, "/"); found && strings.ContainsAny(registry, ".:") {
+		registry, _, _ = strings.Cut(registry, ":")
 		if strings.HasSuffix(registry, ".redhat.com") || strings.HasSuffix(registry, ".redhat.io") {
 			return sourcePolicyRedHat
 		}
