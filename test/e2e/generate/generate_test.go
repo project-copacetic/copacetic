@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -219,7 +220,7 @@ func validateTarContents(t *testing.T, tarFile, expectedImage string) {
 			require.NoError(t, err, "failed to read Dockerfile content")
 
 			dockerfileStr := string(dockerfileContent)
-			require.Contains(t, dockerfileStr, fmt.Sprintf("FROM %s", expectedImage), "Dockerfile should contain correct FROM instruction")
+			require.Regexp(t, `(?m)^FROM --platform=linux/\S+ `+regexp.QuoteMeta(expectedImage)+`$`, dockerfileStr, "Dockerfile should contain correct FROM instruction")
 			require.Contains(t, dockerfileStr, "COPY patch/ /", "Dockerfile should contain COPY instruction")
 			require.Contains(t, dockerfileStr, "LABEL sh.copa.image.patched=", "Dockerfile should contain patched label")
 		default:
@@ -360,6 +361,59 @@ func TestGenerateWithVEXOutput(t *testing.T) {
 
 	// clean up
 	removeLocalImage(t, patchedImage)
+}
+
+// TestGenerateRemovesFiles checks that the built image no longer has the files
+// of the version that was replaced, and that the VEX document lists the library.
+func TestGenerateRemovesFiles(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping test in short mode")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("skipping test; docker binary not found in path")
+	}
+	const (
+		image        = "docker.io/library/python:3.12.4-slim"
+		patchedImage = "copa-generate-removes-files-test:patched"
+		sitePackages = "/usr/local/lib/python3.12/site-packages"
+	)
+	dir := t.TempDir()
+	reportFile := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(reportFile, []byte(`{
+		"apiVersion": "v1alpha2",
+		"metadata": {"os": {"type": "debian", "version": "12"}, "config": {"arch": "amd64"}},
+		"osupdates": [],
+		"langupdates": [{
+			"name": "pip", "installedVersion": "24.0", "fixedVersion": "25.0.1", "vulnerabilityID": "CVE-0000-0001",
+			"type": "python-pkg", "class": "lang-pkgs", "pkgPath": "usr/local/lib/python3.12/site-packages/pip-24.0.dist-info/METADATA"
+		}]
+	}`), 0o600))
+	contextFile, vexFile := filepath.Join(dir, "context.tar"), filepath.Join(dir, "vex.json")
+
+	generateCmd := exec.Command(copaPath, "generate", "--image", image, "--platform", "linux/amd64",
+		"--report", reportFile, "--scanner", "native", "--pkg-types", "library",
+		"--output", vexFile, "--output-context", contextFile, "-a="+buildkitAddr)
+	generateCmd.Env = append(os.Environ(), "COPA_EXPERIMENTAL=1")
+	output, err := generateCmd.CombinedOutput()
+	require.NoError(t, err, "failed to generate build context: %s", output)
+
+	context, err := os.Open(contextFile)
+	require.NoError(t, err)
+	defer context.Close()
+	buildCmd := exec.Command("docker", "build", "-t", patchedImage, "-")
+	buildCmd.Stdin = context
+	output, err = buildCmd.CombinedOutput()
+	require.NoError(t, err, "failed to build patched image: %s", output)
+	defer removeLocalImage(t, patchedImage)
+
+	output, err = exec.Command("docker", "run", "--rm", patchedImage, "ls", sitePackages).CombinedOutput()
+	require.NoError(t, err, "failed to list packages: %s", output)
+	require.Contains(t, string(output), "pip-25.0.1.dist-info")
+	require.NotContains(t, string(output), "pip-24.0.dist-info")
+
+	vexDocument, err := os.ReadFile(vexFile)
+	require.NoError(t, err)
+	require.Contains(t, string(vexDocument), "pkg:pypi/pip@24.0")
 }
 
 func removeLocalImage(_ *testing.T, image string) {
