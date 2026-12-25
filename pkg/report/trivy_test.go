@@ -10,9 +10,11 @@ import (
 	ftypes "github.com/aquasecurity/trivy/pkg/fanal/types"
 	trivyTypes "github.com/aquasecurity/trivy/pkg/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/package-url/packageurl-go"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -584,11 +586,11 @@ func TestPkgTypesFiltering(t *testing.T) {
 			description:            "Should only process library packages when OS is excluded",
 		},
 		{
-			name:                   "exclude_both",
+			name:                   "empty_means_os",
 			pkgTypes:               "",
-			expectedOSUpdates:      0,
+			expectedOSUpdates:      1,
 			expectedLibraryUpdates: 0,
-			description:            "Should not process any packages when both are excluded",
+			description:            "Should process OS packages, the default, when no package types are given",
 		},
 	}
 
@@ -1466,4 +1468,87 @@ func writeTempReport(t *testing.T, report *trivyTypes.Report) string {
 	assert.NoError(t, err)
 	assert.NoError(t, f.Close())
 	return f.Name()
+}
+
+// TestGoModulePathsStayApart checks that one module required by two go.mod
+// files is two updates, each with its own versions.
+func TestGoModulePathsStayApart(t *testing.T) {
+	result := func(target, installed, fixed, vulnID string) trivyTypes.Result {
+		return trivyTypes.Result{
+			Target: target, Class: utils.LangPackages, Type: utils.GoModules,
+			Vulnerabilities: []trivyTypes.DetectedVulnerability{{
+				VulnerabilityID: vulnID, PkgName: "golang.org/x/net", InstalledVersion: installed, FixedVersion: fixed,
+			}},
+		}
+	}
+	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
+		result("app/go.mod", "v0.7.0", "0.7.1", "CVE-1"),
+		result("srv/x/go.mod", "v0.10.0", "0.10.1", "CVE-2"),
+	}}, utils.PatchTypePatch)
+	require.Len(t, manifest.LangUpdates, 2)
+	for i, want := range [][3]string{{"app/go.mod", "v0.7.0", "0.7.1"}, {"srv/x/go.mod", "v0.10.0", "0.10.1"}} {
+		got := manifest.LangUpdates[i]
+		assert.Equal(t, want, [3]string{got.PkgPath, got.InstalledVersion, got.FixedVersion})
+	}
+}
+
+func TestTrivyParserNodeVersion(t *testing.T) {
+	history := []v1.History{
+		{CreatedBy: "ENV NODE_VERSION=18.20.3"},
+		{CreatedBy: "ENV YARN_VERSION=1.22.19"},
+		{CreatedBy: "/bin/sh -c #(nop)  ENV NODE_VERSION=20.11.1"},
+		{CreatedBy: "CMD [\"node\"]"},
+	}
+	tests := []struct {
+		name     string
+		env      []string
+		history  []v1.History
+		wantNode string
+		wantYarn string
+	}{
+		{"config wins over history", []string{"PATH=/bin", "NODE_VERSION=22.1.0"}, history, "22.1.0", "1.22.19"},
+		{"last config value wins", []string{"NODE_VERSION=18.20.3", "NODE_VERSION=22.1.0"}, nil, "22.1.0", ""},
+		{"newest history entry without config", nil, history, "20.11.1", "1.22.19"},
+		{"partial config value is not replaced by an older one", []string{"NODE_VERSION=22"}, history, "", "1.22.19"},
+		{"neither", nil, nil, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rep := &trivyTypes.Report{}
+			rep.Metadata.ImageConfig.Config.Env = tt.env
+			rep.Metadata.ImageConfig.History = tt.history
+			manifest := parseReportToManifest(t, rep, utils.PatchTypePatch)
+			assert.Equal(t, tt.wantNode, manifest.Metadata.NodeVersion)
+			assert.Equal(t, tt.wantYarn, manifest.Metadata.YarnVersion)
+		})
+	}
+}
+
+// TestTrivyParserCarriesPURL checks that OS and library updates keep the
+// package URL Trivy reports.
+func TestTrivyParserCarriesPURL(t *testing.T) {
+	vulnerability := func(name, installed, fixed, purl string) trivyTypes.DetectedVulnerability {
+		parsed, err := packageurl.FromString(purl)
+		require.NoError(t, err)
+		return trivyTypes.DetectedVulnerability{
+			VulnerabilityID: "CVE-1", PkgName: name, InstalledVersion: installed, FixedVersion: fixed,
+			PkgIdentifier: ftypes.PkgIdentifier{PURL: &parsed},
+		}
+	}
+	const (
+		osPURL  = "pkg:rpm/redhat/openssl-libs@1.1.1k-9.el8_7?arch=x86_64&distro=redhat-8.7&epoch=1"
+		libPURL = "pkg:npm/%40babel/runtime@7.0.0"
+	)
+	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
+		{Class: "os-pkgs", Type: "redhat", Vulnerabilities: []trivyTypes.DetectedVulnerability{
+			vulnerability("openssl-libs", "1:1.1.1k-9.el8_7", "1:1.1.1k-12.el8_9", osPURL),
+		}},
+		{Class: utils.LangPackages, Type: utils.NodePackages, Vulnerabilities: []trivyTypes.DetectedVulnerability{
+			vulnerability("@babel/runtime", "7.0.0", "7.0.1", libPURL),
+		}},
+	}}, utils.PatchTypePatch)
+	require.Len(t, manifest.OSUpdates, 1)
+	require.Len(t, manifest.LangUpdates, 1)
+	assert.Equal(t, osPURL, manifest.OSUpdates[0].PURL)
+	assert.Equal(t, libPURL, manifest.LangUpdates[0].PURL)
 }

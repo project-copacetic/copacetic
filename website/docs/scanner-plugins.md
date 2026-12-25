@@ -129,6 +129,9 @@ type UpdatePackage struct {
     Class            string `json:"class"`
     // Optional path to the package in the image, same as Trivy's PkgPath ("app/node_modules/lodash/package.json")
     PkgPath          string `json:"pkgPath,omitempty"`
+    // Optional package URL of the installed package, used in VEX documents
+    // ("pkg:deb/debian/tzdata@2023c-5?arch=all&distro=debian-12.0")
+    PURL             string `json:"purl,omitempty"`
 }
 
 type Config struct {

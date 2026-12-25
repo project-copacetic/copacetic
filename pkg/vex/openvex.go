@@ -3,9 +3,7 @@ package vex
 
 import (
 	"bytes"
-	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/openvex/go-vex/pkg/vex"
@@ -90,7 +88,7 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 	// helper closure to add a single update (OS or language) to the VEX doc.
 	// Subcomponent de-duplication is per product so the same package can be
 	// listed once under each platform image that fixed the vulnerability.
-	addUpdate := func(imageProduct vex.Product, osPackagePrefix, osPackageQualifierSuffix string, u *unversioned.UpdatePackage) {
+	addUpdate := func(imageProduct vex.Product, osPkgType string, metadata *unversioned.Metadata, u *unversioned.UpdatePackage) {
 		// skip entries without vulnerability IDs; VEX statements represent fixed vulns
 		if u.VulnerabilityID == "" {
 			log.Debugf("skipping update %s: empty vulnerability id for VEX", u.Name)
@@ -106,34 +104,7 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 			log.Debugf("skipping update %s: fixed version equals installed version (%s)", u.Name, u.FixedVersion)
 			return
 		}
-		langType := u.Type
-
-		// Use InstalledVersion (vulnerable) for BOM-VEX correlation: the subcomponent
-		// PURL should match the input scan/BOM so consumers can map VEX statements back
-		// to the original vulnerability report. Fall back to FixedVersion if unavailable.
-		purlVersion := u.InstalledVersion
-		if purlVersion == "" {
-			purlVersion = u.FixedVersion
-		}
-
-		var componentID string
-		switch langType {
-		case utils.PythonPackages: // treat python-pkg as coming from PyPI for purl standardization
-			componentID = "pkg:pypi/" + u.Name + "@" + purlVersion
-		case utils.NodePackages:
-			npmName := u.Name
-			if strings.HasPrefix(npmName, "@") {
-				npmName = "%40" + npmName[1:]
-			}
-			componentID = "pkg:npm/" + npmName + "@" + purlVersion
-		case utils.GoModules, utils.GoBinary:
-			componentID = "pkg:golang/" + u.Name + "@" + purlVersion
-		case utils.DotNetPackages:
-			componentID = "pkg:nuget/" + u.Name + "@" + purlVersion
-		default:
-			componentID = osPackagePrefix + u.Name + "@" + purlVersion + osPackageQualifierSuffix
-		}
-		subComponent := vex.Subcomponent{Component: vex.Component{ID: componentID}}
+		subComponent := vex.Subcomponent{Component: vex.Component{ID: componentPURL(u, osPkgType, metadata)}}
 		key := vexSubcomponentKey{
 			vulnerabilityID: u.VulnerabilityID,
 			productID:       imageProduct.ID,
@@ -186,17 +157,15 @@ func (o *OpenVex) createMultiVEXDocument(images []ImageUpdates) (*vex.VEX, error
 		}
 		imageProduct := vex.Product{
 			Component: vex.Component{
-				ID: "pkg:oci/" + image.PatchedImageName,
+				ID: productPURL(image.PatchedImageName),
 			},
 		}
 		pt := utils.CanonicalPkgManagerType(image.PkgType) // base OS package manager type (apk, deb, rpm)
-		osPackagePrefix := "pkg:" + pt + "/" + image.Updates.Metadata.OS.Type + "/"
-		osPackageQualifierSuffix := osPackageQualifiers(image.Updates)
 		for i := range image.Updates.OSUpdates {
-			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, &image.Updates.OSUpdates[i])
+			addUpdate(imageProduct, pt, &image.Updates.Metadata, &image.Updates.OSUpdates[i])
 		}
 		for i := range image.Updates.LangUpdates {
-			addUpdate(imageProduct, osPackagePrefix, osPackageQualifierSuffix, &image.Updates.LangUpdates[i])
+			addUpdate(imageProduct, pt, &image.Updates.Metadata, &image.Updates.LangUpdates[i])
 		}
 	}
 
@@ -207,13 +176,4 @@ type vexSubcomponentKey struct {
 	vulnerabilityID string
 	productID       string
 	componentID     string
-}
-
-func osPackageQualifiers(updates *unversioned.UpdateManifest) string {
-	// Build PURL qualifiers: arch is always present, distro added when OS version is known.
-	qualifiers := "?arch=" + url.QueryEscape(updates.Metadata.Config.Arch)
-	if updates.Metadata.OS.Version != "" {
-		qualifiers += "&distro=" + url.QueryEscape(updates.Metadata.OS.Type+"-"+updates.Metadata.OS.Version)
-	}
-	return qualifiers
 }
