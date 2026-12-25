@@ -209,9 +209,6 @@ func updateAllClient(marker, failureLogPath, failureLog string) *mocks.MockGWCli
 // With --ignore-errors a failed upgrade is reported, not swallowed.
 func TestUpdateAllWarnsAboutIgnoredFailure(t *testing.T) {
 	for _, flow := range updateAllFlows {
-		if flow.name == "dnf" {
-			continue // fails the build, even with --ignore-errors
-		}
 		t.Run(flow.name, func(t *testing.T) {
 			logPath := ignoredFailureLog
 			if flow.solvesBefore > 0 {
@@ -507,7 +504,7 @@ func TestImageToolsUseTheLatestAmazonLinuxRelease(t *testing.T) {
 			for _, raw := range definition.Def {
 				var op pb.Op
 				require.NoError(t, op.Unmarshal(raw))
-				if command := op.GetExec(); command != nil && strings.Contains(strings.Join(command.Meta.Args, " "), " -y && ") {
+				if command := op.GetExec(); command != nil && strings.HasPrefix(command.Meta.Args[len(command.Meta.Args)-1], "if ") {
 					install = command.Meta.Args
 					uncached = definition.Metadata[digest.FromBytes(raw)].IgnoreCache
 				}
@@ -516,5 +513,40 @@ func TestImageToolsUseTheLatestAmazonLinuxRelease(t *testing.T) {
 			assert.True(t, uncached, "a cached upgrade would miss updates published since")
 			assert.Equal(t, tt.latest, strings.Contains(install[len(install)-1], latest("/usr/bin/"+tt.tool)))
 		})
+	}
+}
+
+// A failed upgrade fails the build. With --ignore-errors, what it installed stays, and
+// the metadata cache is removed in both cases.
+func TestImageToolUpgradeFailure(t *testing.T) {
+	for _, tool := range []string{"dnf", "microdnf", "yum"} {
+		for _, ignoreErrors := range []bool{false, true} {
+			client := updateAllClient(rpmUpdatesMarker, ignoredFailureLog, "")
+			rm := &rpmManager{config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, rpmTools: rpmToolPaths{tool: "/usr/bin/" + tool}}
+			state, _, err := rm.installUpdates(t.Context(), nil, ignoreErrors)
+			require.NoError(t, err)
+			definition, err := state.Marshal(t.Context())
+			require.NoError(t, err)
+			var upgrade *pb.ExecOp
+			for _, raw := range definition.Def {
+				var op pb.Op
+				require.NoError(t, op.Unmarshal(raw))
+				if command := op.GetExec(); command != nil && strings.Contains(command.Meta.Args[len(command.Meta.Args)-1], "; else ") {
+					upgrade = command
+				}
+			}
+			require.NotNil(t, upgrade)
+			root := t.TempDir()
+			output, err := runCommand(t, upgrade, root, map[string]string{
+				tool: `case "$*" in *clean*) touch cleaned;; *upgrade*|*update*) rm -f cleaned; echo conflict; exit 1;; esac`,
+			})
+			assert.Equal(t, ignoreErrors, err == nil, output)
+			assert.FileExists(t, filepath.Join(root, "cleaned"))
+			if ignoreErrors {
+				logged, err := os.ReadFile(filepath.Join(root, resultsPath, ignoredFailureLog))
+				require.NoError(t, err)
+				assert.Contains(t, string(logged), "conflict")
+			}
+		}
 	}
 }

@@ -622,7 +622,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	}
 
 	// Install patches using available rpm managers in order of preference
-	var installCmd string
+	var upgradeCmd, cleanCmd string
 	switch {
 	case rm.rpmTools["tdnf"] != "" || rm.rpmTools["dnf"] != "":
 		dnfTooling := rm.rpmTools["tdnf"]
@@ -642,8 +642,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			imageStateCurrent = stateWithCheck
 		}
 
-		const dnfInstallTemplate = `sh -c '%[1]s upgrade --refresh %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(dnfInstallTemplate, dnfTooling, pkgs)
+		upgradeCmd, cleanCmd = fmt.Sprintf("%s upgrade --refresh %s -y", dnfTooling, pkgs), dnfTooling+" clean all"
 	case rm.rpmTools["yum"] != "":
 		if updates == nil {
 			stateWithCheck, err := rm.checkForUpgrades(ctx, checkUpdatesCmd(rm.rpmTools["yum"], "fast", false))
@@ -657,8 +656,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			imageStateCurrent = stateWithCheck
 		}
 
-		const yumInstallTemplate = `sh -c '%[1]s upgrade %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(yumInstallTemplate, rm.rpmTools["yum"], pkgs)
+		upgradeCmd, cleanCmd = fmt.Sprintf("%s upgrade %s -y", rm.rpmTools["yum"], pkgs), rm.rpmTools["yum"]+" clean all"
 	case rm.rpmTools["microdnf"] != "":
 		microdnf := rm.imageTool(rm.rpmTools["microdnf"])
 		if updates == nil {
@@ -676,29 +674,25 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 			}
 		}
 
-		const microdnfInstallTemplate = `sh -c '%[1]s clean all && %[1]s update %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(microdnfInstallTemplate, microdnf, pkgs)
+		upgradeCmd, cleanCmd = fmt.Sprintf("%[1]s clean all && %[1]s update %[2]s -y", microdnf, pkgs), microdnf+" clean all"
 	default:
 		err := errors.New("unexpected: no package manager tools were found for patching")
 		return nil, nil, err
 	}
-	// Determine the custom name based on whether we're updating specific packages or all
-	customName := "Installing security updates"
-	if updates != nil {
-		customName = fmt.Sprintf("Installing security updates for %d packages", len(updates))
-	}
-
-	installed := runUpdate(&imageStateCurrent, updates,
-		llb.Shlex(installCmd),
-		llb.WithProxy(utils.GetProxy()),
-		llb.WithCustomName(customName),
-	).Root()
-
-	// Validate no errors were encountered if updating all
-	if updates == nil && !ignoreErrors {
-		installed = installed.Run(
-			buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-			llb.WithCustomName("Validating package updates")).Root()
+	var installed llb.State
+	if updates == nil {
+		var err error
+		// Clean up after a failure as well, since it can be ignored.
+		upgradeAllCmd := fmt.Sprintf("if %[1]s; then %[2]s; else %[2]s; false; fi", upgradeCmd, cleanCmd)
+		if installed, err = upgradeAll(ctx, rm.config.Client, &imageStateCurrent, upgradeAllCmd, ignoreErrors); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		installed = imageStateCurrent.Run(
+			buildkit.Sh(upgradeCmd+" && "+cleanCmd),
+			llb.WithProxy(utils.GetProxy()),
+			llb.WithCustomName(fmt.Sprintf("Installing security updates for %d packages", len(updates))),
+		).Root()
 	}
 
 	// Write results.manifest to host for post-patch validation

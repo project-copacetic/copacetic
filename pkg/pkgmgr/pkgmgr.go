@@ -447,6 +447,8 @@ const ignoredFailureLog = "copa-ignored-failure.log"
 func upgradeAll(ctx context.Context, c client.Client, before *llb.State, cmd string, ignoreErrors bool) (llb.State, error) {
 	opts := []llb.RunOption{
 		llb.WithProxy(utils.GetProxy()),
+		// A cached upgrade would miss updates published since.
+		llb.IgnoreCache,
 		llb.WithCustomName("Upgrading all packages"),
 	}
 	if !ignoreErrors {
