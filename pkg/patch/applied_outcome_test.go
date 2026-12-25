@@ -74,3 +74,18 @@ func TestVEXWithholdsGoModuleStillInBinary(t *testing.T) {
 		assert.Equal(t, claimed, strings.Contains(document, "CVE-1"), status)
 	}
 }
+
+// NuGet IDs ignore case, so another spelling is another copy of the same package.
+func TestVEXWithholdsNuGetPackageInAnotherSpelling(t *testing.T) {
+	fixed := unversioned.UpdatePackage{
+		Name: "Newtonsoft.Json", Type: utils.DotNetPackages, PkgPath: "a/app.deps.json", VulnerabilityID: "CVE-1",
+		InstalledVersion: "12.0.3", FixedVersion: "13.0.1",
+	}
+	open := fixed
+	open.Name, open.PkgPath = "newtonsoft.json", "b/app.deps.json"
+	validated := validatedUpdateManifest(&unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{fixed, open}}, nil, nil, []unversioned.TargetOutcome{
+		{Name: fixed.Name, Type: fixed.Type, PkgPath: fixed.PkgPath, InstalledVersion: "12.0.3", ObservedVersion: "13.0.1", Status: unversioned.TargetStatusVerified},
+		{Name: open.Name, Type: open.Type, PkgPath: open.PkgPath, InstalledVersion: "12.0.3", Status: unversioned.TargetStatusFailed},
+	}, []string{utils.DotNetPackages})
+	assert.Empty(t, validated.LangUpdates)
+}

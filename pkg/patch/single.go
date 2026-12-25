@@ -1209,12 +1209,14 @@ var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
 type vexComponent struct{ ecosystem, name, version string }
 
 // vexComponentOf returns the component of an update, so that every spelling of a
-// Python name, and a Go module in a binary and in a go.mod file, count as one.
+// Python or NuGet name, and a Go module in a binary and in a go.mod file, count as one.
 func vexComponentOf(u *unversioned.UpdatePackage) vexComponent {
 	c := vexComponent{u.Type, u.Name, u.InstalledVersion}
 	switch u.Type {
 	case utils.PythonPackages:
 		c.name = strings.ToLower(pythonNameSeparators.ReplaceAllString(u.Name, "-"))
+	case utils.DotNetPackages:
+		c.name = strings.ToLower(u.Name)
 	case utils.GoModules, utils.GoBinary:
 		c.ecosystem, c.name = "golang", strings.ToLower(u.Name)
 		c.version = strings.TrimPrefix(u.InstalledVersion, "v")
