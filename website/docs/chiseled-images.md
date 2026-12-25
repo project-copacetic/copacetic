@@ -227,9 +227,10 @@ supplied context are rejected.
 
 ### Bulk configuration
 
-Only bulk jobs for native images with `/var/lib/chisel/manifest.wall` are
-comprehensive-update-only and must run without a report. Bulk jobs for other
-supported image layouts may use a report directory. Set a default Chisel
+Bulk jobs for native images with `/var/lib/chisel/manifest.wall` are
+comprehensive-update-only: the report directory must not hold a report of such a
+source image. Reports of patched images are never used to patch, and bulk jobs
+for other supported image layouts may use a report of their source image. Set a default Chisel
 release at the top level and override it for individual images when necessary:
 
 ```yaml

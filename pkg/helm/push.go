@@ -7,6 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 
 	"github.com/project-copacetic/copacetic/pkg/utils"
@@ -15,12 +19,29 @@ import (
 // PackageAndPushFunc is replaceable in tests.
 var PackageAndPushFunc = packageAndPush
 
+// chartExists reports whether the registry already has ociRef. A lookup that
+// fails, for example because only helm has the credentials, counts as no.
+var chartExists = func(ctx context.Context, ociRef string) bool {
+	ref, err := name.ParseReference(strings.TrimPrefix(ociRef, "oci://"))
+	if err != nil {
+		return false
+	}
+	_, err = remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	return err == nil
+}
+
 // PackageAndPush delegates to the configured chart publisher.
 func PackageAndPush(ctx context.Context, ch *Chart, ociRef string) (string, error) {
 	return PackageAndPushFunc(ctx, ch, ociRef)
 }
 
+// packageAndPush publishes a wrapper chart unless it is already published. Its
+// version identifies its content, and a registry may refuse to replace a tag.
 func packageAndPush(ctx context.Context, ch *Chart, ociRef string) (string, error) {
+	if chartExists(ctx, ociRef) {
+		log.Infof("%s is already published", ociRef)
+		return ociRef, nil
+	}
 	tmpDir, err := utils.MkdirTemp("copa-chart-push-*")
 	if err != nil {
 		return "", fmt.Errorf("create chart package directory: %w", err)

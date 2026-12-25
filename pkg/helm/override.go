@@ -1,6 +1,11 @@
 package helm
 
-import "strings"
+import (
+	"sort"
+	"strings"
+
+	"github.com/distribution/reference"
+)
 
 // OverrideSpec defines a tag variant substitution for chart-discovered images.
 // From and To are substrings of the image tag (e.g., From: "distroless-libc", To: "debian").
@@ -10,10 +15,8 @@ type OverrideSpec struct {
 }
 
 // ApplyOverrides applies tag variant overrides to a list of chart-discovered images.
-// The overrides map key is an image name pattern (e.g., "timberio/vector").
-// Matching is performed as an exact key match first, then as a suffix match to
-// handle images prefixed with a registry (e.g., "docker.io/timberio/vector").
-// Returns a new slice with overrides applied (input is not mutated).
+// The overrides map key is a repository, see MatchRepositoryPattern.
+// Returns a new slice of the same length and order (input is not mutated).
 func ApplyOverrides(images []ChartImage, overrides map[string]OverrideSpec) []ChartImage {
 	if images == nil {
 		return nil
@@ -30,28 +33,64 @@ func ApplyOverrides(images []ChartImage, overrides map[string]OverrideSpec) []Ch
 	return result
 }
 
-// MatchRepositoryPattern checks if a repository matches a pattern key using
-// exact match first, then suffix matching to handle registry prefixes.
-// For example, pattern "nginx" matches repository "docker.io/library/nginx".
-func MatchRepositoryPattern(repository, pattern string) bool {
-	if repository == pattern {
-		return true
+// CanonicalRepository returns the one spelling of a repository name, so that
+// "nginx" and "docker.io/library/nginx" compare equal. A string that is not a
+// valid name is returned unchanged.
+func CanonicalRepository(repository string) string {
+	named, err := reference.ParseNormalizedNamed(repository)
+	if err != nil {
+		return repository
 	}
-	return strings.HasSuffix(repository, "/"+pattern)
+	return named.Name()
+}
+
+// MatchRepositoryPattern reports whether pattern names repository. A pattern
+// without a registry also matches the same complete path in any registry:
+// "timberio/vector" matches "ghcr.io/timberio/vector", but "nginx" does not
+// match "quay.io/acme/nginx".
+func MatchRepositoryPattern(repository, pattern string) bool {
+	return sameRepository(repository, pattern) || samePathInOtherRegistry(repository, pattern)
+}
+
+func sameRepository(a, b string) bool {
+	return CanonicalRepository(a) == CanonicalRepository(b)
+}
+
+func samePathInOtherRegistry(repository, pattern string) bool {
+	if hasRegistry(pattern) {
+		return false
+	}
+	named, err := reference.ParseNormalizedNamed(repository)
+	return err == nil && reference.Path(named) == pattern
+}
+
+func hasRegistry(repository string) bool {
+	first, _, found := strings.Cut(repository, "/")
+	return found && (strings.ContainsAny(first, ".:") || first == "localhost")
+}
+
+// matchRepositoryKey finds the entry whose key names repository, preferring a
+// key for exactly that repository over one written without a registry.
+func matchRepositoryKey[V any](repository string, entries map[string]V) (V, bool) {
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, matches := range []func(string, string) bool{sameRepository, samePathInOtherRegistry} {
+		for _, key := range keys {
+			if matches(repository, key) {
+				return entries[key], true
+			}
+		}
+	}
+	var none V
+	return none, false
 }
 
 // matchOverride finds the override that applies to the given image repository.
-// It tries an exact map key match first, then a suffix match to handle registry prefixes.
 func matchOverride(repository string, overrides map[string]OverrideSpec) (OverrideSpec, bool) {
-	if o, ok := overrides[repository]; ok {
-		return o, true
-	}
-	for key, o := range overrides {
-		if MatchRepositoryPattern(repository, key) {
-			return o, true
-		}
-	}
-	return OverrideSpec{}, false
+	return matchRepositoryKey(repository, overrides)
 }
 
 // applyOverride performs the From/To substring replacement on the image tag.

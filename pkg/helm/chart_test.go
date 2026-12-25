@@ -78,7 +78,7 @@ func TestDiscoverChartImages(t *testing.T) {
 	RenderChart = func(context.Context, *Chart) (string, error) {
 		return "apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - image: nginx:1\n", nil
 	}
-	images, err := DiscoverChartImages(context.Background(), &Chart{Metadata: Metadata{Name: "app"}}, nil)
+	images, err := DiscoverChartImages(context.Background(), &Chart{Metadata: Metadata{Name: "app"}})
 	require.NoError(t, err)
 	assert.Equal(t, []ChartImage{{Repository: "nginx", Tag: "1"}}, images)
 }
@@ -87,7 +87,7 @@ func TestDiscoverChartImagesPropagatesRenderError(t *testing.T) {
 	orig := RenderChart
 	t.Cleanup(func() { RenderChart = orig })
 	RenderChart = func(context.Context, *Chart) (string, error) { return "", errors.New("render failed") }
-	_, err := DiscoverChartImages(context.Background(), &Chart{Metadata: Metadata{Name: "app"}}, nil)
+	_, err := DiscoverChartImages(context.Background(), &Chart{Metadata: Metadata{Name: "app"}})
 	require.ErrorContains(t, err, "render failed")
 }
 

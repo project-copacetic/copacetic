@@ -12,8 +12,10 @@ import (
 
 func TestPackageAndPushUsesHelmCLI(t *testing.T) {
 	chart := &Chart{Metadata: Metadata{Name: "app", Version: "1.0.0", Dependencies: []Dependency{{Name: "source", Version: "1.0.0"}}}, Archive: testChartArchive(t, "source", "1.0.0", "")}
-	orig := RunHelm
-	t.Cleanup(func() { RunHelm = orig })
+	orig, origExists := RunHelm, chartExists
+	t.Cleanup(func() { RunHelm, chartExists = orig, origExists })
+	published := false
+	chartExists = func(context.Context, string) bool { return published }
 	var pushed string
 	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
 		switch args[0] {
@@ -31,6 +33,11 @@ func TestPackageAndPushUsesHelmCLI(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "oci://example.com/charts/app:1.0.0", ref)
 	assert.Equal(t, "oci://example.com/charts", pushed)
+
+	published, pushed = true, ""
+	_, err = PackageAndPush(context.Background(), chart, "oci://example.com/charts/app:1.0.0")
+	require.NoError(t, err)
+	assert.Empty(t, pushed, "a published chart version must not be replaced")
 }
 
 func TestWriteChartDirectoryEmbedsDependency(t *testing.T) {

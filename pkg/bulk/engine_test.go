@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/project-copacetic/copacetic/pkg/helm"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -197,20 +196,8 @@ func TestResolveChiselRelease(t *testing.T) {
 func TestResolveChartImagesWithCharts_RespectsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := resolveChartImagesWithCharts(ctx, []ChartSpec{{Name: "chart", Version: "1.0.0", Repository: "oci://example.com/charts"}}, nil)
+	_, err := resolveChartImagesWithCharts(ctx, []ChartSpec{{Name: "chart", Version: "1.0.0", Repository: "oci://example.com/charts"}}, nil)
 	require.ErrorIs(t, err, context.Canceled)
-}
-
-func TestMergeImageSpecsPreservesDiscoveredTags(t *testing.T) {
-	config := PatchConfig{Images: []ImageSpec{{
-		Name: "redis", Image: "redis", Tags: TagStrategy{Strategy: StrategyList, List: []string{"7.0"}},
-	}}}
-	merged := mergeImageSpecs(&config, []ImageSpec{
-		{Name: "redis", Image: "redis", Tags: TagStrategy{Strategy: StrategyList, List: []string{"7.2"}}},
-		{Name: "redis", Image: "redis", Tags: TagStrategy{Strategy: StrategyList, List: []string{"7.0"}}},
-	})
-	require.Len(t, merged.Images, 1)
-	assert.Equal(t, []string{"7.0", "7.2"}, merged.Images[0].Tags.List)
 }
 
 func TestPatchFromConfigRequiresExperimentalModeForCharts(t *testing.T) {
@@ -227,20 +214,4 @@ charts:
 	require.NoError(t, err)
 	err = PatchFromConfig(context.Background(), path, &types.Options{})
 	require.ErrorContains(t, err, "COPA_EXPERIMENTAL=1")
-}
-
-func TestGenerateAndPushPatchedChartsRejectsFailedChartImage(t *testing.T) {
-	resolution := chartResolution{
-		Spec:  ChartSpec{Name: "app", Version: "1.0.0", Repository: "oci://example.com/charts"},
-		Chart: &helm.Chart{Metadata: helm.Metadata{Name: "app", Version: "1.0.0"}},
-		Images: []helm.ChartImage{
-			{Repository: "nginx", Tag: "1.0"},
-			{Repository: "redis", Tag: "7.0"},
-		},
-	}
-	mappings := []ChartImageMapping{{OriginalRepo: "nginx", OriginalTag: "1.0", PatchedRepo: "nginx", PatchedTag: "1.0-patched"}}
-	config := PatchConfig{ChartTarget: &ChartTargetSpec{Registry: "oci://example.com/patched"}}
-
-	err := generateAndPushPatchedCharts(context.Background(), []chartResolution{resolution}, mappings, map[string]struct{}{"redis:7.0": {}}, &config)
-	require.ErrorContains(t, err, "not publishing wrapper")
 }
