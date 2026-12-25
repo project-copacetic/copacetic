@@ -187,6 +187,29 @@ func amazonLinuxMajorVersion(osVersion string) string {
 	return major
 }
 
+// amazonLinuxReleaseVer returns the release that dnf updates Amazon Linux from.
+// Amazon Linux 2023 pins its repositories to a dated release, which has no
+// updates; "latest" is the only alias its mirrors accept.
+func amazonLinuxReleaseVer(osVersion string) string {
+	if major := amazonLinuxMajorVersion(osVersion); major == "1" || major == "2" {
+		return major
+	}
+	return "latest"
+}
+
+// imageTool returns the shell command that runs one of the image's own dnf
+// variants against the release that has its updates. If the image pins the release
+// in /etc/dnf/vars, dnf obeys only the flag and older versions of microdnf only the
+// environment variable.
+func (rm *rpmManager) imageTool(path string) string {
+	if rm.osType == utils.OSTypeAmazon {
+		if release := amazonLinuxReleaseVer(rm.osVersion); release == "latest" {
+			return fmt.Sprintf("DNF_VAR_releasever=%[1]s %[2]s --releasever=%[1]s", release, path)
+		}
+	}
+	return path
+}
+
 // getChrootToolImage returns a tooling image suitable for chroot-based patching
 // of RPM images that lack their own package management tools. The tooling image
 // must contain dnf. We use the target image's own repo configuration via
@@ -425,6 +448,8 @@ func (rm *rpmManager) probeRPMStatus(ctx context.Context, toolImage string, plat
 			`/usr/sbin/busybox`, `sh`, `-c`, `
                 while IFS= read -r tool; do
                     tool_path="$($BUSYBOX which "$tool")"
+                    # Minimal images can link dnf to microdnf, which lacks some commands.
+                    case "$tool:$($BUSYBOX readlink -f "$tool_path")" in dnf:*/microdnf|yum:*/microdnf) tool_path="" ;; esac
                     echo "${tool}:${tool_path:-notfound}" >> "${RESULTS_PATH}/${RPM_TOOLS_OUTPUT_FILENAME}"
                 done < "$TOOL_LIST_PATH"
 
@@ -602,7 +627,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 	case rm.rpmTools["tdnf"] != "" || rm.rpmTools["dnf"] != "":
 		dnfTooling := rm.rpmTools["tdnf"]
 		if dnfTooling == "" {
-			dnfTooling = rm.rpmTools["dnf"]
+			dnfTooling = rm.imageTool(rm.rpmTools["dnf"])
 		}
 		if updates == nil {
 			stateWithCheck, err := rm.checkForUpgrades(ctx, checkUpdatesCmd(dnfTooling, "--refresh -y", rm.rpmTools["tdnf"] != ""))
@@ -635,8 +660,12 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		const yumInstallTemplate = `sh -c '%[1]s upgrade %[2]s -y && %[1]s clean all'`
 		installCmd = fmt.Sprintf(yumInstallTemplate, rm.rpmTools["yum"], pkgs)
 	case rm.rpmTools["microdnf"] != "":
+		microdnf := rm.imageTool(rm.rpmTools["microdnf"])
 		if updates == nil {
-			checkCmd := rm.rpmTools["microdnf"] + " install dnf -y || exit 1\n" + checkUpdatesCmd("dnf", "--refresh -y", false)
+			// microdnf-dnf only links dnf to microdnf, and dnf conflicts with it.
+			checkCmd := "if rpm -q microdnf-dnf >/dev/null 2>&1; then rpm -e --nodeps microdnf-dnf; fi\n" +
+				microdnf + " install dnf -y || exit 1\n" +
+				checkUpdatesCmd(rm.imageTool("dnf"), "--refresh -y", false)
 			// The check installs dnf, so the upgrade can't run on top of it without
 			// leaving dnf in the patch layer.
 			if _, err := rm.checkForUpgrades(ctx, checkCmd); err != nil {
@@ -648,7 +677,7 @@ func (rm *rpmManager) installUpdates(ctx context.Context, updates unversioned.Up
 		}
 
 		const microdnfInstallTemplate = `sh -c '%[1]s update %[2]s -y && %[1]s clean all'`
-		installCmd = fmt.Sprintf(microdnfInstallTemplate, rm.rpmTools["microdnf"], pkgs)
+		installCmd = fmt.Sprintf(microdnfInstallTemplate, microdnf, pkgs)
 	default:
 		err := errors.New("unexpected: no package manager tools were found for patching")
 		return nil, nil, err
@@ -1213,12 +1242,7 @@ func (rm *rpmManager) dnfChrootInstallUpdates(ctx context.Context, updates unver
 		releaseVer = parts[0] + "." + parts[1]
 	}
 	if rm.osType == utils.OSTypeAmazon {
-		// Amazon Linux 2023 pins its repositories to a dated release, which has
-		// no updates; "latest" is the only alias its mirrors accept.
-		releaseVer = amazonLinuxMajorVersion(rm.osVersion)
-		if releaseVer != "1" && releaseVer != "2" {
-			releaseVer = "latest"
-		}
+		releaseVer = amazonLinuxReleaseVer(rm.osVersion)
 	}
 
 	run := runUpdate(&toolingBase, updates,

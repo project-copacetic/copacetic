@@ -466,3 +466,47 @@ func TestAptCheckFailsWhenRepositoriesAreUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// A dated Amazon Linux 2023 release never receives updates.
+func TestImageToolsUseTheLatestAmazonLinuxRelease(t *testing.T) {
+	latest := func(tool string) string { return "DNF_VAR_releasever=latest " + tool + " --releasever=latest " }
+	for _, tt := range []struct {
+		osType, osVersion, tool string
+		latest                  bool
+	}{
+		{utils.OSTypeAmazon, "2023", "dnf", true},
+		{utils.OSTypeAmazon, "2023.6.20241010 (Amazon Linux)", "dnf", true},
+		{utils.OSTypeAmazon, "2023", "microdnf", true},
+		{utils.OSTypeAmazon, "2", "dnf", false},
+		{utils.OSTypeRocky, "9.4", "dnf", false},
+	} {
+		t.Run(tt.osType+" "+tt.osVersion+" "+tt.tool, func(t *testing.T) {
+			client := updateAllClient(rpmUpdatesMarker, "", "")
+			rm := &rpmManager{
+				config: &buildkit.Config{Client: client, ImageState: llb.Scratch()},
+				osType: tt.osType, osVersion: tt.osVersion, rpmTools: rpmToolPaths{tt.tool: "/usr/bin/" + tt.tool},
+			}
+			state, _, err := rm.installUpdates(t.Context(), nil, false)
+			require.NoError(t, err)
+			tool := "/usr/bin/dnf"
+			if tt.tool == "microdnf" {
+				tool = "dnf" // installed for the check
+			}
+			check := findCommand(t, solvedCommands(t, client), "check-update").Meta.Args
+			assert.Equal(t, tt.latest, strings.Contains(check[len(check)-1], latest(tool)+"-q check-update"))
+
+			definition, err := state.Marshal(t.Context())
+			require.NoError(t, err)
+			var install []string
+			for _, raw := range definition.Def {
+				var op pb.Op
+				require.NoError(t, op.Unmarshal(raw))
+				if command := op.GetExec(); command != nil && strings.Contains(strings.Join(command.Meta.Args, " "), " -y && ") {
+					install = command.Meta.Args
+				}
+			}
+			require.NotEmpty(t, install)
+			assert.Equal(t, tt.latest, strings.Contains(install[len(install)-1], latest("/usr/bin/"+tt.tool)))
+		})
+	}
+}
