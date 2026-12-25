@@ -578,6 +578,7 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 		if err != nil {
 			return nil, err
 		}
+		eolType := osType
 		if !explicitNative {
 			// No vulnerability report provided - detect OS from image.
 			fileBytes, extractErr := common.ExtractOSReleaseFromState(ctx, c, &config.ImageState)
@@ -591,13 +592,14 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 			}
 			osType = osInfo.Type
 			osVersion = osInfo.Version
+			eolType = osInfo.EOLType
 		}
 
 		// Local and Git release overrides do not encode an Ubuntu version. The
 		// native Chisel flow validates and materializes those definitions later,
 		// so only run the EOL lookup when a concrete version is available.
 		if osVersion != "" {
-			isEOL, eolDate, checkErr := utils.CheckEOSL(osType, osVersion)
+			isEOL, eolDate, checkErr := utils.CheckEOSL(eolType, osVersion)
 			if checkErr != nil {
 				log.Warnf("Failed to check EOL status for %s %s: %v. Patch attempt will proceed.", osType, osVersion, checkErr)
 			} else if isEOL {
@@ -620,8 +622,10 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 		})
 	}
 
-	// Use OS information from the vulnerability report
-	if opts.Updates.Metadata.OS.Type == "" || opts.Updates.Metadata.OS.Version == "" {
+	// Use OS information from the vulnerability report. Arch Linux is a rolling
+	// release and has no version.
+	rolling := utils.CanonicalOSType(opts.Updates.Metadata.OS.Type) == utils.OSTypeArchLinux
+	if opts.Updates.Metadata.OS.Type == "" || (opts.Updates.Metadata.OS.Version == "" && !rolling) {
 		return nil, fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version)
 	}
 	return pkgmgr.GetPackageManagerWithOptions(opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version, config, opts.WorkingFolder, pkgmgr.PackageManagerOptions{
