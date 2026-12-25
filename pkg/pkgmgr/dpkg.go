@@ -1704,6 +1704,16 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 	return []byte(data.String()), nil
 }
 
+// aptStrictUpdate refreshes the package lists and fails if a repository is
+// unreachable, in which case a plain apt-get update succeeds. Finding no upgrades only
+// counts after a strict update.
+const aptStrictUpdate = "apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update"
+
+// selectUpdatesCmd selects the packages to update in the tooling container.
+func selectUpdatesCmd() string {
+	return fmt.Sprintf("%[1]s || exit $?\nif [ ! -e %[2]s ]; then %[3]s && %[1]s; fi", dpkgSelectUpdatesScriptPath, dpkgUpdatesMarkerPath, aptStrictUpdate)
+}
+
 // Patch a regular debian image with:
 //   - sh and apt-get installed on the image
 //   - valid dpkg status on the image
@@ -1725,17 +1735,17 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 	// Only check for upgradable packages when updating all (no specific updates list).
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		// apt-get update succeeds when a repository is unreachable, so finding
-		// no upgrades only counts if a strict update succeeds too.
 		checkUpgradable := fmt.Sprintf(`plan=$(apt-get -s upgrade) || exit $?
 if ! echo "$plan" | grep -q "^Inst"; then
-  apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update || exit $?
+  %s || exit $?
   plan=$(apt-get -s upgrade) || exit $?
 fi
-if echo "$plan" | grep -q "^Inst"; then touch %s; fi`, updatesAvailableMarker)
+if echo "$plan" | grep -q "^Inst"; then touch %s; fi`, aptStrictUpdate, updatesAvailableMarker)
 		aptGetUpdated = aptGetUpdated.Run(
 			buildkit.Sh(checkUpgradable),
 			llb.WithProxy(utils.GetProxy()),
+			// A cached success says nothing about the repositories now.
+			llb.IgnoreCache,
 			llb.WithCustomName("Checking for upgradable packages"),
 		).Root()
 
@@ -1920,7 +1930,9 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 	// downgrading packages sourced from a PPA, private archive, or newer image.
 	if updates == nil {
 		updated = updated.Run(
-			buildkit.Sh(dpkgSelectUpdatesScriptPath),
+			buildkit.Sh(selectUpdatesCmd()),
+			llb.WithProxy(utils.GetProxy()),
+			llb.IgnoreCache,
 			llb.WithCustomName("Analyzing packages for updates"),
 		).Root()
 		if _, err := buildkit.TryExtractFileFromState(ctx, dm.config.Client, &updated, dpkgUpdatesMarkerPath); err != nil {

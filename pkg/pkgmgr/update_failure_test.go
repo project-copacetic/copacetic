@@ -550,3 +550,28 @@ func TestImageToolUpgradeFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalAptSelectionFailsWhenRepositoriesAreUnavailable(t *testing.T) {
+	for _, tt := range []struct {
+		name, selection, update string
+		updates, fails          bool
+	}{
+		{name: "updates", selection: "touch $ROOT/updates.txt", update: "exit 100", updates: true},
+		{name: "updates only after a strict refresh", selection: "[ ! -e $ROOT/refreshed ] || touch $ROOT/updates.txt", update: "touch $ROOT/refreshed", updates: true},
+		{name: "no updates", update: "exit 0"},
+		{name: "repository unavailable", update: "exit 100", fails: true},
+		{name: "selection failed", selection: "exit 1", fails: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			command := &pb.ExecOp{Meta: &pb.Meta{Args: []string{strings.ReplaceAll(selectUpdatesCmd(), dpkgSelectUpdatesScriptPath, "select-updates")}}}
+			output, err := runCommand(t, command, root, map[string]string{
+				"select-updates": tt.selection,
+				"apt-get":        "case \"$*\" in *Error-Mode=any*update*) " + tt.update + ";; esac",
+			})
+			assert.Equal(t, tt.fails, err != nil, output)
+			_, statErr := os.Stat(filepath.Join(root, dpkgUpdatesMarkerPath))
+			assert.Equal(t, tt.updates, statErr == nil, output)
+		})
+	}
+}
