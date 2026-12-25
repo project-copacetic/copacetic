@@ -890,10 +890,10 @@ func (gm *golangManager) detectGoModules(ctx context.Context, currentState *llb.
 	return paths, nil
 }
 
-// detectGoWorkspace checks for go.work files (Go 1.18+ workspaces).
-func (gm *golangManager) detectGoWorkspace(ctx context.Context, currentState *llb.State) (string, error) {
+// detectGoWorkspaces returns the common locations that have a go.work file.
+func (gm *golangManager) detectGoWorkspaces(ctx context.Context, currentState *llb.State) []string {
 	findCmd := `sh -c 'for dir in /app /go/src /usr/src/app /workspace /src /opt/app; do ` +
-		`if [ -f "$dir/go.work" ]; then echo "$dir" > ` + goWorkDetectFile + `; exit 0; fi; ` +
+		`if [ -f "$dir/go.work" ]; then echo "$dir" >> ` + goWorkDetectFile + `; fi; ` +
 		`done'`
 
 	detected := currentState.Run(
@@ -904,14 +904,11 @@ func (gm *golangManager) detectGoWorkspace(ctx context.Context, currentState *ll
 	pathBytes, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &detected, goWorkDetectFile)
 	if err != nil {
 		log.Debug("No go.work file detected")
-		return "", nil
+		return nil
 	}
-
-	workPath := strings.TrimSpace(string(pathBytes))
-	if workPath != "" {
-		log.Debugf("Detected go.work workspace at: %s", workPath)
-	}
-	return workPath, nil
+	dirs := strings.Fields(string(pathBytes))
+	log.Debugf("Detected go.work workspaces at: %v", dirs)
+	return dirs
 }
 
 // goWorkspaces are the go.work files that matter for the modules of an image.
@@ -956,18 +953,15 @@ func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State,
 			found.order = append(found.order, dir)
 		}
 	}
-	detectedPath, _ := gm.detectGoWorkspace(ctx, state)
-	if detectedPath != "" {
-		ws, err := gm.readGoWorkspace(ctx, state, detectedPath)
-		switch {
-		case err == nil:
-			add(path.Clean(detectedPath), ws)
-		case !ignoreErrors:
+	for _, dir := range gm.detectGoWorkspaces(ctx, state) {
+		ws, err := gm.readGoWorkspace(ctx, state, dir)
+		if err == nil {
+			add(path.Clean(dir), ws)
+		} else if !ignoreErrors {
 			return nil, err
-		default:
-			detectedPath = ""
 		}
 	}
+	detected := slices.Clone(found.order)
 	above := make(map[string]*goWorkspace) // by directory; nil without a go.work file
 	broken := make(map[string]bool)        // directories whose go.work file cannot be read
 	for _, modDir := range modDirs {
@@ -1007,10 +1001,12 @@ func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State,
 				break
 			}
 		}
-		if _, ok := found.of[modDir]; !ok && detectedPath != "" {
-			dir := path.Clean(detectedPath)
-			if slices.Contains(found.byDir[dir].memberDirs, path.Clean(modDir)) {
-				found.of[modDir] = dir
+		if _, ok := found.of[modDir]; !ok {
+			for _, dir := range detected {
+				if slices.Contains(found.byDir[dir].memberDirs, path.Clean(modDir)) {
+					found.of[modDir] = dir
+					break
+				}
 			}
 		}
 	}
@@ -1072,15 +1068,15 @@ func (gm *golangManager) workspaceMembers(ctx context.Context, state *llb.State,
 	return members, nil
 }
 
-// workspaceGoVersion returns the version of an updated module that a build of the
-// workspace selects, or "" if no member requires it. The go command builds all
+// workspaceGoVersions returns the versions of an updated module that a build of the
+// workspace can select, or none if no member requires it. The go command builds all
 // members with one version of each module, the highest that any member requires,
 // and with the replacements of all. A member itself takes the place of its module.
-func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned.UpdatePackage) (string, error) {
+func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, u *unversioned.UpdatePackage) (versions []string, err error) {
 	selected := ""
 	for _, member := range members {
 		if member.Module != nil && member.Module.Mod.Path == u.Name {
-			return "", fmt.Errorf("module %s is the workspace member in %s, whose contents are unversioned; cannot verify that requested version %s was applied",
+			return nil, fmt.Errorf("module %s is the workspace member in %s, whose contents are unversioned; cannot verify that requested version %s was applied",
 				u.Name, path.Dir(member.Syntax.Name), u.FixedVersion)
 		}
 		for _, r := range member.Require {
@@ -1090,7 +1086,7 @@ func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned
 		}
 	}
 	if selected == "" {
-		return "", nil
+		return nil, nil
 	}
 	// A dependency that no member lists can raise the version further, to one that is
 	// replaced. Without the module graph, every such replacement has to be proven.
@@ -1100,16 +1096,17 @@ func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned
 				if err := verifyReplacementVersion(rep, file, u.Name, u.FixedVersion); err != nil {
 					return err
 				}
+				versions = append(versions, rep.New.Version)
 			}
 		}
 		return nil
 	}
 	if err := raised(ws.replacements, "go.work"); err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, member := range members {
 		if err := raised(member.Replace, member.Syntax.Name); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	rep, file := governingReplacement(ws.replacements, u.Name, selected), "go.work"
@@ -1119,9 +1116,9 @@ func workspaceGoVersion(ws *goWorkspace, members []*modfile.File, u *unversioned
 		}
 	}
 	if rep == nil {
-		return selected, nil
+		return append(versions, selected), nil
 	}
-	return rep.New.Version, verifyReplacementVersion(rep, file, u.Name, u.FixedVersion)
+	return append(versions, rep.New.Version), verifyReplacementVersion(rep, file, u.Name, u.FixedVersion)
 }
 
 // goModuleTarget is a module that has to end up with some of the updates.
@@ -1250,10 +1247,9 @@ func (gm *golangManager) verifyGoModules(
 				if err != nil || !slices.Contains(workspaces.byDir[root].memberDirs, target.dir) {
 					continue
 				}
-				var selected string
-				if selected, err = workspaceGoVersion(workspaces.byDir[root], members[root], u); selected != "" {
-					versions = append(versions, selected)
-				}
+				var selected []string
+				selected, err = workspaceGoVersions(workspaces.byDir[root], members[root], u)
+				versions = append(versions, selected...)
 			}
 			if err != nil {
 				failed = append(failed, key)
@@ -1881,6 +1877,12 @@ func (gm *golangManager) upgradePackagesWithTooling(
 	return &state, failed, nil
 }
 
+// stagedGoPath returns where a directory of the image goes in the tooling container if
+// it has to keep its place next to others. Below a directory of their own, files from the
+// image cannot replace the tools. An absolute path in a go.mod or go.work file does not
+// resolve there, so that such a module cannot be updated.
+func stagedGoPath(dir string) string { return path.Join("/copa-go-src", dir) }
+
 // vendorGoWorkspaces replaces the vendor directory next to each go.work file whose
 // members were updated. The go command refuses one that does not match them.
 func (gm *golangManager) vendorGoWorkspaces(
@@ -1906,9 +1908,9 @@ func (gm *golangManager) vendorGoWorkspaces(
 		if gm.config.Platform != nil {
 			opts = append(opts, llb.Platform(*gm.config.Platform))
 		}
-		// The paths in go.work can be relative, so everything stays where it is.
+		// The paths in go.work can be relative, so everything keeps its place.
 		tooling := llb.Image(toolingImage, opts...).AddEnv("PATH", toolingGoPath).File(
-			llb.Copy(state, path.Join(root, "go.work*"), root+"/", &llb.CopyInfo{CreateDestPath: true, AllowWildcard: true}),
+			llb.Copy(state, path.Join(root, "go.work*"), stagedGoPath(root)+"/", &llb.CopyInfo{CreateDestPath: true, AllowWildcard: true}),
 		)
 		local, err := gm.localGoReplacements(ctx, &state, root, workspaces.byDir[root].replacements)
 		if err != nil {
@@ -1926,17 +1928,17 @@ func (gm *golangManager) vendorGoWorkspaces(
 			local = append(local, dirs...)
 		}
 		for _, dir := range utils.DeduplicateStringSlice(append(local, members...)) {
-			tooling = tooling.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+			tooling = tooling.File(llb.Copy(state, dir, stagedGoPath(dir), &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 		}
-		tooling = tooling.Dir(root).Run(
+		tooling = tooling.Dir(stagedGoPath(root)).Run(
 			llb.Args([]string{"sh", "-c", goVendorScript("go work vendor")}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
-		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, modulesFile); err != nil {
+		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, stagedGoPath(modulesFile)); err != nil {
 			// The members do not match the vendored sources, so none of them can be kept.
 			return llb.State{}, &goVendorError{members: members, err: fmt.Errorf("failed to update the vendor directory of the workspace at %s: %w", root, err)}
 		}
-		state = state.File(llb.Rm(vendorDir).Copy(tooling, vendorDir, vendorDir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+		state = state.File(llb.Rm(vendorDir).Copy(tooling, stagedGoPath(vendorDir), vendorDir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 	}
 	return state, nil
 }
@@ -1986,7 +1988,7 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	// The image's own environment is not part of the state.
 	toolingState = toolingState.AddEnv("PATH", toolingGoPath)
 
-	// A replacement with a relative path needs the module where it is in the image.
+	// A replacement with a relative path needs the module at its place next to it.
 	parsed, err := modfile.Parse(target.goModPath, target.beforeGoModData, nil)
 	if err != nil {
 		return llb.State{}, nil, fmt.Errorf("failed to parse %s: %w", target.goModPath, err)
@@ -1997,10 +1999,10 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	}
 	workDir := "/workspace"
 	if len(local) > 0 {
-		workDir = modPath
+		workDir = stagedGoPath(modPath)
 	}
 	for _, dir := range local {
-		toolingState = toolingState.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
+		toolingState = toolingState.File(llb.Copy(state, dir, stagedGoPath(dir), &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 	}
 
 	// The Go source, if the image has it, says which requirements are in use.
@@ -2010,7 +2012,8 @@ func (gm *golangManager) updateGoModuleWithTooling(
 			CopyDirContentsOnly: true,
 			AllowWildcard:       true,
 			AllowEmptyWildcard:  true,
-			IncludePatterns:     []string{"go.mod", "go.sum", "**/*.go"},
+			// A nested go.mod file shows that the source below it is another module.
+			IncludePatterns: []string{"go.mod", "go.sum", "**/go.mod", "**/*.go"},
 		}),
 	)
 

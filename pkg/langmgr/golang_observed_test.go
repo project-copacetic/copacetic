@@ -340,6 +340,7 @@ func TestWorkspaceVendorDirectoryIsUpdated(t *testing.T) {
 		}
 		if vendored {
 			files["/app/vendor/modules.txt"] = []byte("## workspace\n")
+			files[stagedGoPath("/app/vendor/modules.txt")] = []byte("## workspace\n")
 		}
 		if tt.inImage {
 			// Go updates the module through its nearest workspace, and /app is another one.
@@ -365,7 +366,7 @@ func TestWorkspaceVendorDirectoryIsUpdated(t *testing.T) {
 				removed = removed || action.GetRm().GetPath() == "/app/vendor"
 			}
 		}
-		assert.Equal(t, vendored, strings.Contains(commands, "/app: sh -c go work vendor"), commands)
+		assert.Equal(t, vendored, strings.Contains(commands, "/copa-go-src/app: sh -c go work vendor"), commands)
 		assert.Equal(t, vendored, removed)
 	}
 }
@@ -406,6 +407,34 @@ func TestUnreadableGoMetadataKeepsOtherModules(t *testing.T) {
 			assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{
 				"srv/bad/go.mod": unversioned.TargetStatusFailed, "srv/good/go.mod": unversioned.TargetStatusVerified,
 			}, got)
+		})
+	}
+}
+
+// A build can start in every workspace that uses a module, wherever it is.
+func TestEveryWorkspaceIsVerified(t *testing.T) {
+	for name, tt := range map[string]struct {
+		second string
+		want   unversioned.TargetOutcomeStatus
+	}{
+		"second workspace has the fix": {"", unversioned.TargetStatusVerified},
+		"second workspace replaces it": {"replace example.org/lib => example.org/lib v1.2.3\n", unversioned.TargetStatusFailed},
+		// A dependency can raise the version to one that is replaced.
+		"replacement on another branch": {"replace example.org/lib v1.5.0 => example.org/lib v1.3.1\n", unversioned.TargetStatusFailed},
+		"replacement with the fix":      {"replace example.org/lib v1.5.0 => example.org/lib v1.3.2\n", unversioned.TargetStatusVerified},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gm := observedTestManager(map[string][]byte{
+				goCheckFile: []byte("ok"), goWorkDetectFile: []byte("/app\n/opt/app\n"),
+				"/app/go.work": []byte("go 1.24.0\nuse ../svc\n"), "/opt/app/go.work": []byte("go 1.24.0\nuse ../../svc\n" + tt.second),
+				"/svc/go.mod": []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"),
+			})
+			state := llb.Scratch()
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+				Name: "example.org/lib", Type: utils.GoModules, PkgPath: "svc/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: "1.2.4, 1.3.2",
+			}}}, true)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, gm.LastTargetOutcomes()[0].Status)
 		})
 	}
 }

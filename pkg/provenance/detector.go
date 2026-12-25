@@ -101,9 +101,9 @@ cat > "$HELPER" << 'ENDHELPER'
 bin="$1"
 OUTPUT="$2"
 GO_BIN="$3"
+NAME="${4:-${bin#/target}}"
 if [ -n "$bin" ] && [ -f "$bin" ]; then
-    realpath="${bin#/target}"
-    printf '=== BINARY: %%s ===\n' "$realpath" >> "$OUTPUT"
+    printf '=== BINARY: %%s ===\n' "$NAME" >> "$OUTPUT"
     filemode=$(stat -c '%%a' "$bin" 2>/dev/null || stat -f '%%Lp' "$bin" 2>/dev/null || echo "755")
     fileowner=$(stat -c '%%u:%%g' "$bin" 2>/dev/null || echo "0:0")
     printf '=== FILEMODE: %%s ===\n' "$filemode" >> "$OUTPUT"
@@ -131,12 +131,33 @@ for dir in /target/usr/local/bin /target/usr/bin /target/bin /target/sbin /targe
     fi
 done
 
-# Binaries named by the report can be anywhere. A symlink that leaves the image
-# would describe a file of this container instead.
+# resolve follows symlinks in the path of a file as in the image, so that an absolute one
+# starts at the root of the image and none leaves it.
+resolve() {
+    rest="$1" cur="" links=0
+    while [ -n "$rest" ]; do
+        name="${rest%%%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+        case "$name" in
+            ""|.) continue ;;
+            ..) cur="${cur%%/*}"; continue ;;
+        esac
+        if [ -L "/target$cur/$name" ]; then
+            links=$((links + 1))
+            if [ "$links" -gt 40 ]; then return 1; fi
+            link="$(readlink "/target$cur/$name")"
+            case "$link" in /*) cur="" ;; esac
+            rest="$link/$rest"
+        else
+            cur="$cur/$name"
+        fi
+    done
+    printf '%%s\n' "$cur"
+}
+
+# Binaries named by the report can be anywhere.
 for f in "$@"; do
-    case "$(realpath "/target$f" 2>/dev/null)" in
-        /target/*) "$HELPER" "/target$f" "$OUTPUT" "$GO_BIN" ;;
-    esac
+    if file="$(resolve "$f")"; then "$HELPER" "/target$file" "$OUTPUT" "$GO_BIN" "$f"; fi
 done
 
 # Ensure file exists even if no binaries found
