@@ -151,6 +151,8 @@ Due to the nature of app-level patching, it may not be as comprehensive as OS-le
 
 Copa installs the selected versions without automatically upgrading their dependencies. It checks runtime requirements before accepting the result. For an explicit system site-packages directory, if some updates require missing or incompatible dependencies, Copa retries the remaining updates once from the original image and reports the excluded packages as skipped. If validation still fails, Copa discards the candidate.
 
+Copa skips an update whose fixed version is not newer than the installed one, and reports the package as unpatched.
+
 #### Python Version Compatibility
 
 Copa does not check whether the updated Python packages are compatible with the Python version in the image. For example, if you update a package that requires Python 3.12 to a version that is not compatible with Python 3.11, you may encounter runtime or dependency resolution errors.
@@ -167,7 +169,7 @@ Trivy provides vulnerability data for Python dependencies using [GitHub Security
 
 When the target interpreter owns the reported system package directory, Copa uses its pip to regenerate console commands. If the tooling fallback encounters a package that supplies console commands, it rejects the update because the correct launcher path cannot be guaranteed.
 
-Copa supports packages managed by `pip`, including virtual environments identified by the report. It does not manage environments through Conda or Poetry. With `--ignore-errors`, Copa retains the prior state for a failed batch and reports its packages as unpatched.
+Copa supports packages managed by `pip` in a `site-packages` or `dist-packages` directory, including virtual environments and user installations (`pip install --user`) identified by the report. A copy in any other directory, such as one made by `pip install --target` for AWS Lambda, is reported as unpatched, because nothing in the image says which Python uses it. It does not manage environments through Conda or Poetry. With `--ignore-errors`, Copa retains the prior state for a failed batch and reports its packages as unpatched.
 
 #### Replacing PyPI
 
@@ -569,8 +571,8 @@ When a report omits the path, Copa requires exactly one application manifest aft
 
 ##### Patching Process
 
-1. Copa locates the application manifest and extracts the framework version (for example, `8.0.11`).
-2. **SDK Container**: Creates temporary SDK container with matching framework version, with a default of `8.0` (e.g., `mcr.microsoft.com/dotnet/sdk:8.0.11`)
+1. Copa locates the application manifest and reads the target framework from `runtimeTarget.name` (for example, `.NETCoreApp,Version=v8.0`). If the manifest does not name a .NET or .NET Core framework, the application is left unpatched.
+2. **SDK Container**: Creates a temporary SDK container for that framework (e.g., `mcr.microsoft.com/dotnet/sdk:8.0`). For frameworks before 8.0, the 8.0 SDK builds for the older framework
 3. **Build Fixed Packages**: Creates temp project with `PackageReference` entries for fixed versions, runs `dotnet publish` to download and compile
 4. **DLL Replacement**: Copies patched DLLs to app directory, only replacing files that already exist (won't add new DLLs)
 5. **Metadata Update**: Uses `jq` to merge package entries from the generated `deps.json` into the original, preserving correct `sha512`, `hashPath`, `assemblyVersion`, and `fileVersion` metadata

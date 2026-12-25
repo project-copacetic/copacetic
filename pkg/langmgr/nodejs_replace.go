@@ -35,6 +35,10 @@ const (
 	// downloaded, one "WARN: failed to download <name>@<version>, skipping" line per
 	// package, read back by readDownloadFailures. Every replace step creates it.
 	npmFailedFile = "failed"
+	// npmDroppedFile (on npmReportMount) lists the directories, relative to the tree's
+	// root, of copies that the last replace step removed along with a parent whose new
+	// version brings its own node_modules.
+	npmDroppedFile = "dropped"
 	// npmScriptsMount is a read-only mount holding the replace step's script, its list
 	// of packages and the check program. They are files rather than arguments so that
 	// the size of a step does not depend on the number of packages (ARG_MAX).
@@ -271,7 +275,7 @@ fi
 # The image's own npm ships the semver module that check.js needs to compare versions.
 SEMVER="${NPM_GLOBAL_ROOT:-/nonexistent}/npm/node_modules/semver"
 cd -- "$ROOT" || exit 1
-{ : >> "$R/` + npmSkippedFile + `" && : >> "$R/` + npmFailedFile + `" && : > "$R/plan"; } || exit 1
+{ : >> "$R/` + npmSkippedFile + `" && : >> "$R/` + npmFailedFile + `" && : > "$R/` + npmDroppedFile + `" && : > "$R/plan"; } || exit 1
 
 # copy_info prints the compatibility key of an installed copy and whether its
 # version is lower than the given one (1 or 0); it fails if package.json is unreadable.
@@ -349,6 +353,7 @@ if [ -s "$R/plan" ]; then
         # Inside the nested node_modules of a parent replaced by a version that bundles
         # its own: removed along with it.
         rm -rf "$STAGE"
+        echo "$dir" >> "$R/` + npmDroppedFile + `"
         echo "INFO: $dir is removed with its parent package" ;;
       *) echo "ERROR: unexpected dependency check result: $ACT" >&2; exit 1 ;;
     esac
@@ -589,6 +594,13 @@ func (nm *nodejsManager) readSkippedPackages(ctx context.Context, report *npmRep
 		return nil, nil
 	}
 	data, rerr := buildkit.TryExtractFileFromState(ctx, nm.config.Client, &report.state, "/"+npmSkippedFile)
+	return skippedPackagesFromRead(data, rerr)
+}
+
+// readDroppedDirs returns the directories that the last replace step recorded in
+// npmDroppedFile.
+func (nm *nodejsManager) readDroppedDirs(ctx context.Context, report *npmReport) ([]string, error) {
+	data, rerr := buildkit.TryExtractFileFromState(ctx, nm.config.Client, &report.state, "/"+npmDroppedFile)
 	return skippedPackagesFromRead(data, rerr)
 }
 
