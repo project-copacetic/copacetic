@@ -431,6 +431,10 @@ func (nm *nodejsManager) InstallUpdates(
 		return currentState, errPkgsReported, nil
 	}
 
+	// A parent can bring the fixed version of a package whose own update was left out.
+	fixed := func(name string) bool { return nm.verifiedEverywhere(updatesToAttempt, name) }
+	skipped, failedDownloads = slices.DeleteFunc(skipped, fixed), slices.DeleteFunc(failedDownloads, fixed)
+
 	if len(failedDownloads) > 0 {
 		errPkgsReported = append(errPkgsReported, failedDownloads...)
 		if !ignoreErrors {
@@ -514,6 +518,15 @@ func (nm *nodejsManager) upgradePackages(
 		state = next
 	}
 	return &state, nil
+}
+
+// verifiedEverywhere reports whether every update of the named package is verified.
+func (nm *nodejsManager) verifiedEverywhere(updates unversioned.LangUpdatePackages, name string) bool {
+	return !slices.ContainsFunc(updates, func(u unversioned.UpdatePackage) bool {
+		return u.Name == name && !slices.ContainsFunc(nm.targetOutcomes, func(o unversioned.TargetOutcome) bool {
+			return o.Name == name && o.PkgPath == u.PkgPath && o.InstalledVersion == u.InstalledVersion && o.Status == unversioned.TargetStatusVerified
+		})
+	})
 }
 
 // Only conventional system prefixes imply global ownership. Applications

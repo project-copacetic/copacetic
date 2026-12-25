@@ -693,3 +693,37 @@ func TestNpmTargetDroppedWithParent(t *testing.T) {
 		}
 	}
 }
+
+// A parent can bring a fixed copy of a package whose own update could not be used.
+func TestNpmFailureOfPackageFixedByParent(t *testing.T) {
+	child := unversioned.UpdatePackage{Name: "child", InstalledVersion: "1.0.0", FixedVersion: "1.0.1", PkgPath: "app/node_modules/parent/node_modules/child/package.json", Type: utils.NodePackages}
+	parent := unversioned.UpdatePackage{Name: "parent", InstalledVersion: "2.0.0", FixedVersion: "2.0.1", PkgPath: "app/node_modules/parent/package.json", Type: utils.NodePackages}
+	other := child
+	other.PkgPath = "app/node_modules/child/package.json"
+	for _, tt := range []struct {
+		name, record, content string
+		rows                  unversioned.LangUpdatePackages
+		unpatched             bool
+	}{
+		{"download failed", npmFailedFile, "WARN: failed to download child@1.0.1, skipping\n", unversioned.LangUpdatePackages{child, parent}, false},
+		{"rejected", npmSkippedFile, "child\n", unversioned.LangUpdatePackages{child, parent}, false},
+		{"rejected, another copy remains", npmSkippedFile, "child\n", unversioned.LangUpdatePackages{child, parent, other}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string][]byte{
+				npmCheckFile: []byte("ok"), "/" + npmSkippedFile: nil, "/" + npmFailedFile: nil,
+				"/" + npmDroppedFile:                                       []byte("node_modules/parent/node_modules\n"),
+				"/app/node_modules/parent/package.json":                    []byte(`{"name":"parent","version":"2.0.1"}`),
+				"/app/node_modules/parent/node_modules/child/package.json": []byte(`{"name":"child","version":"1.0.1"}`),
+				"/app/node_modules/child/package.json":                     []byte(`{"name":"child","version":"1.0.0"}`),
+			}
+			files["/"+tt.record] = []byte(tt.content)
+			reads := 0
+			nm := &nodejsManager{config: &buildkit.Config{Client: &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}
+			state := llb.Image("app")
+			_, unpatched, err := nm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: tt.rows}, false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.unpatched, slices.Contains(unpatched, "child"))
+		})
+	}
+}
