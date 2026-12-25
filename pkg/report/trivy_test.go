@@ -14,7 +14,6 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -1468,28 +1467,6 @@ func writeTempReport(t *testing.T, report *trivyTypes.Report) string {
 	assert.NoError(t, err)
 	assert.NoError(t, f.Close())
 	return f.Name()
-}
-
-// TestGoModulePathsStayApart checks that one module required by two go.mod
-// files is two updates, each with its own versions.
-func TestGoModulePathsStayApart(t *testing.T) {
-	result := func(target, installed, fixed, vulnID string) trivyTypes.Result {
-		return trivyTypes.Result{
-			Target: target, Class: utils.LangPackages, Type: utils.GoModules,
-			Vulnerabilities: []trivyTypes.DetectedVulnerability{{
-				VulnerabilityID: vulnID, PkgName: "golang.org/x/net", InstalledVersion: installed, FixedVersion: fixed,
-			}},
-		}
-	}
-	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
-		result("app/go.mod", "v0.7.0", "0.7.1", "CVE-1"),
-		result("srv/x/go.mod", "v0.10.0", "0.10.1", "CVE-2"),
-	}}, utils.PatchTypePatch)
-	require.Len(t, manifest.LangUpdates, 2)
-	for i, want := range [][3]string{{"app/go.mod", "v0.7.0", "0.7.1"}, {"srv/x/go.mod", "v0.10.0", "0.10.1"}} {
-		got := manifest.LangUpdates[i]
-		assert.Equal(t, want, [3]string{got.PkgPath, got.InstalledVersion, got.FixedVersion})
-	}
 }
 
 func TestTrivyParserNodeVersion(t *testing.T) {

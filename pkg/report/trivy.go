@@ -188,12 +188,11 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 				for v := range r.Vulnerabilities {
 					vuln := &r.Vulnerabilities[v]
 					libSummary.Total++
-					// For Go results, Trivy puts the binary or go.mod path in the Result's Target
+					// For gobinary results, Trivy puts the binary path in the Result's Target
 					// field but may leave PkgPath empty (especially for stdlib vulns).
-					// Fall back to Target so Copa can locate the binary for rebuilding and
-					// keeps modules required by several go.mod files apart.
+					// Fall back to Target so Copa can locate the binary for rebuilding.
 					pkgPath := vuln.PkgPath
-					if pkgPath == "" && (r.Type == utils.GoBinary || r.Type == utils.GoModules) {
+					if pkgPath == "" && r.Type == utils.GoBinary {
 						pkgPath = string(r.Target)
 					}
 					if vuln.FixedVersion != "" {
