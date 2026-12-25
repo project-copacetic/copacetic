@@ -538,7 +538,7 @@ func validateTag(repo, tag string) error {
 // sameWork reports whether two jobs for the same source image also have the
 // same destination and settings.
 func (j *patchJob) sameWork(other *patchJob) bool {
-	return j.base.key() == other.base.key() &&
+	return j.base.key() == other.base.key() && j.sharesTagNames() == other.sharesTagNames() &&
 		j.chiselRelease == other.chiselRelease && slices.Equal(j.platforms, other.platforms)
 }
 

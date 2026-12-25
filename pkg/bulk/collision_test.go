@@ -274,3 +274,37 @@ images: [{name: a, image: r.io/nginx, tags: {strategy: list, list: ["1.0"]}}]
 		assert.Equal(t, want, run.patched(), recorded)
 	}
 }
+
+func TestSharesTagNames(t *testing.T) {
+	for template, want := range map[string]bool{
+		"":                            false,
+		"{{ .SourceTag }}-patched":    false,
+		"{{ .SourceTag }}-patched-2":  false,
+		"copa-{{ .SourceTag }}.fixed": false,
+		"{{ .SourceTag }}":            true,
+		"copa-{{ .SourceTag }}":       true,
+		"{{ .SourceTag }}-2":          true,
+		"{{ .SourceTag }}-1-1":        true,
+		"release":                     true,
+		`{{ if eq .SourceTag "7.0" }}x{{ else }}{{ .SourceTag }}-patched{{ end }}`: true,
+	} {
+		j := &patchJob{source: imageRef{repo: "r.io/app", tag: "7.0"}, target: TargetSpec{Tag: template}}
+		tag, err := resolveTargetTag(j.target, j.source.tag)
+		require.NoError(t, err)
+		j.base = imageRef{repo: "r.io/app", tag: tag}
+		assert.Equal(t, want, j.sharesTagNames(), template)
+	}
+}
+
+// One entry proves the source of an existing image by its tag, and the other does not.
+func TestSameOutputWithDifferentProofIsACollision(t *testing.T) {
+	run := &fakeRun{}
+	run.install(t)
+	err := runBulk(t, `
+images:
+  - {name: a, image: r.io/nginx, tags: {strategy: list, list: ["1.0"]}}
+  - {name: b, image: r.io/nginx, tags: {strategy: list, list: ["1.0"]}, target: {tag: 1.0-patched}}
+`, &types.Options{Push: true})
+	require.ErrorContains(t, err, "would all be written to r.io/nginx:1.0-patched")
+	assert.Empty(t, run.jobs)
+}

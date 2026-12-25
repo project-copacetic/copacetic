@@ -144,13 +144,22 @@ func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) 
 }
 
 // sharesTagNames reports whether the output of another source tag can have the name of
-// the job's output or of a revision of it. A target template that ends in the source tag
-// gives "<base>-N" also to source tag "<source>-N", and one without the source tag gives
-// every source tag the same name.
+// the job's output or of a revision of it, which is "<base>-N". It cannot if the target
+// template puts something after the source tag that has more than digits and hyphens:
+// "<source>-N-patched" is no "<source>-patched-N". With the template "{{ .SourceTag }}-2",
+// however, source tag "7.0-2" gives "7.0-2-2", the second revision of "7.0-2".
 func (j *patchJob) sharesTagNames() bool {
-	const revision = "-1"
-	other, err := resolveTargetTag(j.target, j.source.tag+revision)
-	return err != nil || other == j.base.tag+revision || other == j.base.tag
+	const probe = "copa-probe"
+	output, err := resolveTargetTag(j.target, probe)
+	if err != nil {
+		return true
+	}
+	i := strings.LastIndex(output, probe)
+	if i < 0 {
+		return true // Every source tag has the same output.
+	}
+	prefix, suffix := output[:i], output[i+len(probe):]
+	return prefix+j.source.tag+suffix != j.base.tag || strings.Trim(suffix, "-0123456789") == ""
 }
 
 // madeFromSource reports whether the image with tag in the job's target repository
