@@ -149,10 +149,10 @@ func TestOpenVex_CreateVEXDocument(t *testing.T) {
           "@id": "pkg:oci/bar?repository_url=foo.io%2Fbar&tag=latest",
           "subcomponents": [
             {
-	              "@id": "pkg:deb/debian/test1@1.0?arch=x86_64"
+	              "@id": "pkg:deb/debian/test1@1.0?arch=amd64"
             },
             {
-              "@id": "pkg:deb/debian/test2@1.0?arch=x86_64"
+              "@id": "pkg:deb/debian/test2@1.0?arch=amd64"
             }
           ]
         }
@@ -169,7 +169,7 @@ func TestOpenVex_CreateVEXDocument(t *testing.T) {
           "@id": "pkg:oci/bar?repository_url=foo.io%2Fbar&tag=latest",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/test3@1.0?arch=x86_64"
+              "@id": "pkg:deb/debian/test3@1.0?arch=amd64"
             }
           ]
         }
@@ -287,8 +287,8 @@ func TestOpenVex_PurlPerOSType(t *testing.T) {
 		// apk based
 		{name: "alpine->apk", osType: utils.OSTypeAlpine, pkgMgrType: "apk", expectedPurl: "pkg:apk/alpine/pkga@1.0.0?arch=x86_64"},
 		// deb based
-		{name: "debian->deb", osType: utils.OSTypeDebian, pkgMgrType: "deb", expectedPurl: "pkg:deb/debian/pkgA@1.0.0?arch=x86_64"},
-		{name: "ubuntu->deb", osType: utils.OSTypeUbuntu, pkgMgrType: "deb", expectedPurl: "pkg:deb/ubuntu/pkgA@1.0.0?arch=x86_64"},
+		{name: "debian->deb", osType: utils.OSTypeDebian, pkgMgrType: "deb", expectedPurl: "pkg:deb/debian/pkgA@1.0.0?arch=amd64"},
+		{name: "ubuntu->deb", osType: utils.OSTypeUbuntu, pkgMgrType: "deb", expectedPurl: "pkg:deb/ubuntu/pkgA@1.0.0?arch=amd64"},
 		// rpm based
 		{name: "cbl-mariner->rpm", osType: utils.OSTypeCBLMariner, pkgMgrType: "rpm", expectedPurl: "pkg:rpm/cbl-mariner/pkgA@1.0.0?arch=x86_64"},
 		{name: "azurelinux->rpm", osType: utils.OSTypeAzureLinux, pkgMgrType: "rpm", expectedPurl: "pkg:rpm/azurelinux/pkgA@1.0.0?arch=x86_64"},

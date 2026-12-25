@@ -60,6 +60,18 @@ func TestComponentPURL(t *testing.T) {
 			"pkg:deb/debian/bsdutils@2.38.1-5%2Bb1?arch=amd64&distro=debian-12.0&epoch=1",
 		},
 		{
+			"deb with another name of the architecture",
+			unversioned.UpdatePackage{Name: "zlib1g", InstalledVersion: "1.2.13-1"},
+			"deb", metadata("debian", "12.0", "x86_64", ""),
+			"pkg:deb/debian/zlib1g@1.2.13-1?arch=amd64&distro=debian-12.0",
+		},
+		{
+			"apk with another name of the architecture",
+			unversioned.UpdatePackage{Name: "zlib", InstalledVersion: "1.3.1-r0"},
+			"apk", metadata("alpine", "3.20.0", "aarch64", ""),
+			"pkg:apk/alpine/zlib@1.3.1-r0?arch=aarch64&distro=3.20.0",
+		},
+		{
 			"deb on arm v7",
 			unversioned.UpdatePackage{Name: "zlib1g", InstalledVersion: "1.2.13-1"},
 			"deb", metadata("debian", "12.0", "arm", "v7"),
