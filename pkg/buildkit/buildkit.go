@@ -35,6 +35,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -737,6 +738,35 @@ func TryGetManifestFromLocalWithContext(ctx context.Context, ref name.Reference)
 	return descriptor, err
 }
 
+// LocalDaemonImage reads an image from the selected local Docker daemon. A
+// descriptor from TryGetManifestFromLocal has no registry to read blobs from,
+// so its config and layers must be read this way.
+func LocalDaemonImage(ctx context.Context, ref name.Reference) (v1.Image, error) {
+	cli, err := connhelpers.NewDockerClient()
+	if err != nil {
+		return nil, fmt.Errorf("connect to the local docker daemon: %w", err)
+	}
+	image, err := getImageFromDaemon(ref, daemon.WithContext(ctx), daemon.WithClient(cli))
+	if err != nil {
+		cli.Close()
+		return nil, err
+	}
+	// The image reads its layers through the client when they are needed.
+	context.AfterFunc(ctx, func() { cli.Close() })
+	return image, nil
+}
+
+// ImageConfigFile parses an image's stored config. ConfigFile on an image from
+// the local daemon is rebuilt from docker inspect instead, which drops the
+// platform variant and fails for an image without a creation time.
+func ImageConfigFile(image v1.Image) (*v1.ConfigFile, error) {
+	raw, err := image.RawConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	return v1.ParseConfigFile(bytes.NewReader(raw))
+}
+
 func getManifestFromLocal(ctx context.Context, ref name.Reference) (*remote.Descriptor, v1.Hash, bool, error) {
 	imageName := ref.String()
 	log.Debugf("Attempting to get manifest from local daemon for %s", imageName)
@@ -803,7 +833,7 @@ func getManifestFromLocal(ctx context.Context, ref name.Reference) (*remote.Desc
 		}
 	}
 
-	img, err := getImageFromDaemon(ref, daemon.WithContext(ctx))
+	img, err := LocalDaemonImage(ctx, ref)
 	if err != nil {
 		return nil, v1.Hash{}, false, fmt.Errorf("failed to get image from local daemon: %w", err)
 	}
@@ -904,6 +934,7 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 	// child of the referenced remote index; reconcile that single local platform
 	// with a remote index only after confirming the descriptor digest matches.
 	var desc *remote.Descriptor
+	fromDaemon := false
 	if locals, ok, localErr := localImagePlatforms(ctx, manifestRef); ok {
 		if len(locals) == 0 {
 			return nil, fmt.Errorf("image %q found in local daemon but no usable platforms could be discovered", manifestRef)
@@ -966,6 +997,7 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 			}
 			log.Debugf("Successfully fetched descriptor from remote registry for %s", manifestRef)
 		} else {
+			fromDaemon = true
 			log.Debugf("Successfully fetched descriptor from local daemon for %s", manifestRef)
 		}
 	}
@@ -985,12 +1017,17 @@ func DiscoverPlatformsFromReferenceWithContext(ctx context.Context, manifestRef 
 	}
 
 	// For single-platform images, try to get the image config to extract platform information
-	img, err := desc.Image()
+	var img v1.Image
+	if fromDaemon {
+		img, err = LocalDaemonImage(ctx, ref)
+	} else {
+		img, err = desc.Image()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error getting image %w", err)
 	}
 
-	config, err := img.ConfigFile()
+	config, err := ImageConfigFile(img)
 	if err != nil {
 		return nil, fmt.Errorf("error getting image config %w", err)
 	}
@@ -3839,7 +3876,7 @@ func exportPreservedPlatformsToOutput(
 				if err != nil {
 					return nil, fmt.Errorf("failed to parse preserved descriptor reference: %w", err)
 				}
-				img, err = getImageFromDaemon(platformRef, daemon.WithContext(ctx))
+				img, err = LocalDaemonImage(ctx, platformRef)
 				if err != nil {
 					return nil, fmt.Errorf("failed to get preserved descriptor %s from local daemon: %w", mdesc.Digest, err)
 				}
@@ -3922,7 +3959,7 @@ func exportPreservedPlatformsToOutput(
 		// Materialize single-platform image blobs
 		var img v1.Image
 		if isLocal {
-			img, err = getImageFromDaemon(ref, daemon.WithContext(ctx))
+			img, err = LocalDaemonImage(ctx, ref)
 		} else {
 			img, err = desc.Image()
 		}

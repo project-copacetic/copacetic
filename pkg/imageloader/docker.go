@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	dockerClient "github.com/moby/moby/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
@@ -23,25 +22,12 @@ type dockerAPIClient interface {
 type dockerLoader struct{ cli dockerAPIClient }
 
 func probeDocker(ctx context.Context) (Loader, bool) {
-	opts := []dockerClient.Opt{
-		dockerClient.FromEnv,
-	}
-
-	// If DOCKER_HOST is not set, try to resolve from docker context
-	if os.Getenv(dockerClient.EnvOverrideHost) == "" {
-		addr, err := connhelpers.AddrFromDockerContext()
-		if err != nil {
-			log.WithError(err).Error("Error loading docker context, falling back to env")
-		} else if addr != "" {
-			opts = append(opts, dockerClient.WithHost(addr))
-		}
-	}
-
-	cli, err := dockerClient.New(opts...)
+	cli, err := connhelpers.NewDockerClient()
 	if err != nil {
 		return nil, false
 	}
 	if _, err = cli.Ping(ctx, dockerClient.PingOptions{}); err != nil {
+		cli.Close()
 		return nil, false
 	}
 	return &dockerLoader{cli: cli}, true
@@ -50,6 +36,9 @@ func probeDocker(ctx context.Context) (Loader, bool) {
 // Load streams the tarball into either Docker or Podman.
 func (d *dockerLoader) Load(ctx context.Context, tar io.Reader, _ string) error {
 	log.Debug("Loading image stream using Docker API client")
+	if cli, ok := d.cli.(io.Closer); ok {
+		defer cli.Close() // closes only idle connections, so the loader stays usable
+	}
 	resp, err := d.cli.ImageLoad(ctx, tar, dockerClient.ImageLoadWithQuiet(false))
 	if err != nil {
 		return fmt.Errorf("docker ImageLoad: %w", err)
