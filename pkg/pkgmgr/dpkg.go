@@ -1706,8 +1706,11 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 
 // aptStrictUpdate refreshes the package lists and fails if a repository is
 // unreachable, in which case a plain apt-get update succeeds. Finding no upgrades only
-// counts after a strict update.
-const aptStrictUpdate = "apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update"
+// counts after a strict update. Versions of apt before 2.1, as in Debian 10, ignore the
+// option and only warn.
+const aptStrictUpdate = `{ output=$(LC_ALL=C apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update 2>&1); status=$?; echo "$output"
+  if [ "$status" -eq 0 ]; then case "$output" in *"Failed to fetch"*|*"failed to download"*) status=100;; esac; fi
+  (exit "$status"); }`
 
 // selectUpdatesCmd selects the packages to update in the tooling container.
 func selectUpdatesCmd() string {
