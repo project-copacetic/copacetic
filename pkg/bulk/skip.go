@@ -73,8 +73,8 @@ type existingPatchTags struct {
 // discoverExistingPatchTags finds the tags "<baseTag>" and "<baseTag>-N" in the
 // repository, without architecture-specific tags such as "<baseTag>-386".
 //
-// isRevision is nil if only Copa can have made a tag of the form "<baseTag>-N".
-// Otherwise it decides whether the latest one is a patched image of this source.
+// isRevision is nil if only Copa can have made these tags. Otherwise it decides
+// whether the latest one, also "<baseTag>" itself, is a patched image of this source.
 func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string) (bool, error)) (existingPatchTags, error) {
 	repository, err := name.NewRepository(repo)
 	if err != nil {
@@ -109,7 +109,7 @@ func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string)
 	})
 
 	if isRevision != nil {
-		for len(matching) > 0 && matching[len(matching)-1].tag != baseTag {
+		for len(matching) > 0 {
 			latest := matching[len(matching)-1].tag
 			ok, err := isRevision(latest)
 			if err != nil {
@@ -145,19 +145,20 @@ func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) 
 }
 
 // madeFromSource reports whether the image with tag in the job's target repository
-// records the job's source as the image it was made from.
+// records the job's source as the image it was made from. The platforms of an index
+// that record another source belong to that one, so the tag is not the job's alone.
 func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) {
 	recorded, err := recordedBaseImages(ctx, imageRef{repo: j.base.repo, tag: tag}.String())
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(recorded, func(base string) bool {
+	return len(recorded) > 0 && !slices.ContainsFunc(recorded, func(base string) bool {
 		named, err := reference.ParseNormalizedNamed(base)
 		if err != nil {
-			return false
+			return true
 		}
 		tagged, ok := named.(reference.Tagged)
-		return ok && imageRef{repo: named.Name(), tag: tagged.Tag()}.key() == j.source.key()
+		return !ok || imageRef{repo: named.Name(), tag: tagged.Tag()}.key() != j.source.key()
 	}), nil
 }
 
@@ -622,8 +623,15 @@ func evaluatePatchAction(repo string, existing existingPatchTags, scanner string
 		log.Warnf("Cannot tell which platforms the reports of '%s' have to cover, so it is patched again: %v", imageRef, err)
 		return patchNext
 	}
+	checked := make(map[string]struct{}, len(required.platforms))
 	for i := range required.platforms {
 		platform := platformName(&required.platforms[i])
+		if _, twice := checked[platform]; twice {
+			// They differ in something that a report does not say, such as the OS version.
+			log.Infof("'%s' has several images for %s, and a report does not say which one it covers, so it is patched again", imageRef, platform)
+			return patchNext
+		}
+		checked[platform] = struct{}{}
 		_, ok := covered[platform]
 		if !ok && required.single {
 			_, ok = covered[""]

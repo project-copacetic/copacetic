@@ -64,6 +64,7 @@ func TestPlatformTagKeepsSkippedImage(t *testing.T) {
 	run := &fakeRun{
 		platforms: map[string][]string{"team-a/redis:7.0": {"amd64", "arm64"}},
 		tags:      map[string][]string{"ghcr.io/me/redis": {"7.0-amd64"}},
+		recorded:  map[string][]string{"ghcr.io/me/redis:7.0-amd64": {"team-b/redis:7.0-amd64"}},
 	}
 	run.install(t)
 	err := runBulk(t, `
@@ -76,7 +77,7 @@ images:
 	assert.Empty(t, run.jobs)
 
 	// The same holds if that image is due for another patch, which gets a new tag.
-	run = &fakeRun{platforms: run.platforms, tags: run.tags}
+	run = &fakeRun{platforms: run.platforms, tags: run.tags, recorded: run.recorded}
 	run.install(t)
 	err = runBulk(t, `
 target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}"}
@@ -99,12 +100,13 @@ images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
 		name, suffix string
 		platforms    []string
 		tags         []string
-		recorded     string // source of the existing image
+		recorded     string // sources of the platforms of the existing image
 		wantErr      string
 	}{
 		{name: "unrelated", platforms: both, tags: []string{"7.0-amd64"}, wantErr: "would replace ghcr.io/me/redis:7.0-amd64, which was not made from it"},
 		{name: "other source", platforms: both, tags: []string{"7.0-arm64"}, recorded: "team-b/redis:7.0", wantErr: "would replace ghcr.io/me/redis:7.0-arm64"},
 		{name: "from an incomplete run", platforms: both, tags: []string{"7.0-amd64"}, recorded: "docker.io/team-a/redis:7.0"},
+		{name: "index of several sources", platforms: both, tags: []string{"7.0-amd64"}, recorded: "team-a/redis:7.0 team-b/redis:7.0", wantErr: "would replace ghcr.io/me/redis:7.0-amd64"},
 		{name: "single platform", platforms: []string{"amd64"}, tags: []string{"7.0-amd64"}},
 		{name: "another architecture", platforms: both, tags: []string{"7.0-s390x", "7.0-alpine"}},
 		{
@@ -117,7 +119,7 @@ images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
 			run := &fakeRun{
 				platforms: map[string][]string{"team-a/redis:7.0": tt.platforms},
 				tags:      map[string][]string{"ghcr.io/me/redis": tt.tags},
-				recorded:  map[string][]string{"ghcr.io/me/redis:" + tt.tags[0]: {tt.recorded}},
+				recorded:  map[string][]string{"ghcr.io/me/redis:" + tt.tags[0]: strings.Fields(tt.recorded)},
 			}
 			run.install(t)
 			err := runBulk(t, fmt.Sprintf(config, tt.suffix), &types.Options{Push: true})

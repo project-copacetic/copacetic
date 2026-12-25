@@ -182,14 +182,19 @@ func reportPlatform(manifest *unversioned.UpdateManifest) string {
 // checkSourceReportsCover fails if the reports of the latest patched image list a
 // fix that the source reports do not list for the same platform.
 func checkSourceReportsCover(sourcePaths, latestPaths []string, opts *types.Options) error {
-	type finding struct{ platform, id, name, pkgType, fix string }
+	type finding struct{ platform, id, name, pkgType, path, fix string }
 	key := func(platform string, update *unversioned.UpdatePackage) finding {
 		// The advisory's own versions do not depend on the installed version.
 		fix := update.AdvisoryFixedVersions
 		if fix == "" {
 			fix = update.FixedVersion
 		}
-		return finding{platform, update.VulnerabilityID, update.Name, update.Type, fix}
+		// Some paths have the installed version, which patching changes.
+		path := update.PkgPath
+		if update.InstalledVersion != "" {
+			path = strings.ReplaceAll(path, update.InstalledVersion, "*")
+		}
+		return finding{platform, update.VulnerabilityID, update.Name, update.Type, path, fix}
 	}
 	known := make(map[finding]struct{})
 	covered := make(map[string]bool)

@@ -614,6 +614,10 @@ func patchPreparedMultiPlatformImage(
 	if opts.OCIDir != "" && opts.OCISource != nil {
 		return writeOCIVEX(ctx, opts, resultsInPlatformOrder(platforms, patchResults), patchedImageName.String())
 	}
+	if patched == 0 {
+		// The layout has the original image.
+		return types.ErrNoUpdatesFound
+	}
 	return nil
 }
 

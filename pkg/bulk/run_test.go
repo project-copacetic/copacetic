@@ -319,6 +319,47 @@ images: [{name: ubi, image: quay.io/ubi, tags: {strategy: list, list: ["9.4"]}}]
 	}
 }
 
+// The base tag itself can be another source's image, such as a mirror of it.
+func TestBulkDoesNotSkipForAnotherSourcesImage(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"ghcr.io/me/redis:7.0","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
+		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
+	for recorded, want := range map[string]map[string]string{
+		"team-a/redis:7.0": {},
+		"team-b/redis:7.0": {"team-a/redis:7.0": "ghcr.io/me/redis:7.0-1"},
+		"":                 {"team-a/redis:7.0": "ghcr.io/me/redis:7.0-1"},
+	} {
+		run := &fakeRun{
+			platforms: map[string][]string{"team-a/redis:7.0": {"amd64"}},
+			tags:      map[string][]string{"ghcr.io/me/redis": {"7.0"}},
+			recorded:  map[string][]string{"ghcr.io/me/redis:7.0": strings.Fields(recorded)},
+		}
+		run.install(t)
+		require.NoError(t, runBulk(t, `
+target: {registry: ghcr.io/me, tag: "{{ .SourceTag }}"}
+images: [{name: a, image: team-a/redis, tags: {strategy: list, list: ["7.0"]}}]
+`, &types.Options{Push: true, Report: report, Scanner: "trivy", PkgTypes: "os"}))
+		assert.Equal(t, want, run.patched(), recorded)
+	}
+}
+
+func TestSourceReportCoversEachInstallation(t *testing.T) {
+	dir := t.TempDir()
+	report := func(name, path, installed string) string {
+		file := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(file, []byte(fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":"app:1.0","Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
+			`"Results":[{"Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[{"VulnerabilityID":"CVE-1","PkgName":"urllib3","PkgPath":%q,"InstalledVersion":%q,"FixedVersion":"1.26.9"}]}]}`,
+			path, installed)), 0o600))
+		return file
+	}
+	source := report("source.json", "a/site-packages/urllib3-1.26.4.dist-info/METADATA", "1.26.4")
+	opts := &types.Options{Scanner: "trivy", PkgTypes: "library", LibraryPatchLevel: "patch"}
+	upgraded := report("upgraded.json", "a/site-packages/urllib3-1.26.5.dist-info/METADATA", "1.26.5")
+	require.NoError(t, checkSourceReportsCover([]string{source}, []string{upgraded}, opts))
+	elsewhere := report("elsewhere.json", "b/site-packages/urllib3-1.26.4.dist-info/METADATA", "1.26.4")
+	require.ErrorContains(t, checkSourceReportsCover([]string{source}, []string{elsewhere}, opts), "does not list the fix for CVE-1 in urllib3")
+}
+
 func TestBulkOutputPaths(t *testing.T) {
 	run := &fakeRun{}
 	run.install(t)

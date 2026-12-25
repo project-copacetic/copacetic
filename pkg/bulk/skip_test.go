@@ -781,6 +781,7 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 		{name: "selected platform is missing", image: two, reports: []string{amd64}, selected: []string{"linux/s390x"}},
 		{name: "preserved platforms need no report", image: append([]types.PatchPlatform{platform("windows", "amd64"), platform("linux", "mips64le")}, one...), reports: []string{amd64}, want: true},
 		{name: "amd64 level", image: append([]types.PatchPlatform{{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64", Variant: "v2"}}}, one...), reports: []string{amd64}},
+		{name: "two OS versions of one platform", image: append([]types.PatchPlatform{{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64", OSVersion: "2"}}}, one...), reports: []string{amd64}},
 		{name: "Windows report", image: two, reports: []string{windows}, selected: []string{"linux/amd64"}, pkgTypes: "library"},
 		{name: "Windows report without an architecture", image: one, reports: []string{windowsNoArch}, pkgTypes: "library"},
 		{name: "Windows as the distribution", image: one, reports: []string{windowsFamily}, pkgTypes: "library"},

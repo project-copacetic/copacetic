@@ -352,7 +352,7 @@ func TestReportDirectoryOutcomes(t *testing.T) {
 				assert.NoDirExists(t, opts.OCIDir)
 				return
 			}
-			require.NoError(t, err)
+			require.ErrorIs(t, err, types.ErrNoUpdatesFound)
 			assert.Equal(t, image.digests, layoutDigests(t, opts.OCIDir))
 		})
 	}
