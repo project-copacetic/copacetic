@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	buildkitclient "github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/util/progress/progressui"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -206,15 +210,22 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 			opts.Image = source.Reference.String()
 		}
 		image = opts.Image
-		if _, _, _, err := resolvePatchNames(opts); err != nil {
-			return err
-		}
 	}
 
 	// Parse and validate package types early
 	pkgTypesList, err := parsePkgTypes(pkgTypes)
 	if err != nil {
 		return fmt.Errorf("invalid package types: %w", err)
+	}
+
+	// An empty --pkg-types means OS packages. Say so once, because report
+	// parsing reads an empty value as no package types at all.
+	pkgTypes = strings.Join(pkgTypesList, ",")
+	opts.PkgTypes = pkgTypes
+
+	// Reject an invalid --tag or image name before any lookup.
+	if _, _, _, err := resolvePatchNames(opts); err != nil {
+		return err
 	}
 
 	// Validate that library package types require a scanner report
@@ -225,6 +236,11 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 
 	// Handle empty report path - check if image is manifest list or single platform
 	if reportPath == "" {
+		for _, target := range targetPlatforms {
+			if _, err := parseTargetPlatform(target); err != nil {
+				return err
+			}
+		}
 		// Discover platforms from the image reference to determine if it's multi-platform
 		discoveredPlatforms, err := discoverPlatformsForOptions(ctx, opts)
 		if err != nil {
@@ -289,6 +305,12 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 					ReportFile:     "",
 					ShouldPreserve: false,
 				}
+			}
+
+			unknown := patchPlatform.OS == LINUX && patchPlatform.Architecture == ""
+			if patchPlatform.OS != "" && !unknown && !canPatchPlatform(opts, &patchPlatform.Platform) {
+				return fmt.Errorf("image %s is for unsupported platform %s; valid platforms: %s",
+					image, buildkit.FormatPlatform(patchPlatform.Platform), strings.Join(validPlatforms, ", "))
 			}
 
 			if err := rejectPatchedOCITargets(ctx, opts.OCISource, []types.PatchPlatform{patchPlatform}); err != nil {
@@ -439,13 +461,10 @@ func resolveSingleReportPlatformWithUpdates(targetPlatforms []string, updates *u
 	platform := common.GetDefaultLinuxPlatform()
 	if len(targetPlatforms) == 1 {
 		target := targetPlatforms[0]
-		parsed, err := platforms.Parse(target)
+		var err error
+		platform, err = parseTargetPlatform(target)
 		if err != nil {
-			return types.PatchPlatform{}, fmt.Errorf("parse platform %q: %w", target, err)
-		}
-		platform = platforms.Normalize(parsed)
-		if !isSupportedPatchPlatform(&platform) {
-			return types.PatchPlatform{}, fmt.Errorf("unsupported platform %q; valid platforms: %s", target, strings.Join(validPlatforms, ", "))
+			return types.PatchPlatform{}, err
 		}
 	} else if updates != nil {
 		reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
@@ -491,41 +510,66 @@ func displaySingleArchPlan(opts *types.Options, platform *types.PatchPlatform) {
 	fmt.Fprintln(os.Stderr, tui.RenderPatchingPlan(plan))
 }
 
-// getErrorInfo maps common errors to styled error info.
+// errEOLOperatingSystem means that --exit-on-eol stopped the patch.
+var errEOLOperatingSystem = errors.New("exiting due to EOL operating system")
+
+// getErrorInfo maps common errors to styled error info. It matches typed causes
+// first. Message text decides only for errors that BuildKit reports as text, and
+// never for a failed command, whose text says nothing about the image.
 func getErrorInfo(err error) tui.ErrorInfo {
 	errStr := err.Error()
+	var registryErr *transport.Error
+	registryStatus := 0
+	if errors.As(err, &registryErr) {
+		registryStatus = registryErr.StatusCode
+	}
+	buildkitText := errStr
+	if strings.Contains(errStr, "did not complete successfully: exit code") {
+		buildkitText = ""
+	}
 
-	// Check for common error patterns and provide helpful hints
 	switch {
-	case containsIgnoreCase(errStr, "no updates found"):
+	case errors.Is(err, types.ErrNoUpdatesFound):
 		return tui.ErrorInfo{
 			Title:   "No Updates Available",
 			Message: "No package updates were found for the specified vulnerabilities",
 			Hint:    "The image may already be up-to-date or the vulnerabilities may not have fixes available",
 		}
-	case containsIgnoreCase(errStr, "failed to connect") || containsIgnoreCase(errStr, "connection refused"):
+	case errors.Is(err, errNothingExamined):
+		return tui.ErrorInfo{
+			Title:   "No Platform Patched",
+			Message: errStr,
+			Hint:    "Check that the image has a supported platform and that a scan report names it",
+		}
+	case errors.Is(err, common.ErrNothingApplied):
+		return tui.ErrorInfo{
+			Title:   "Nothing Patched",
+			Message: errStr,
+			Hint:    "The image still has the reported vulnerabilities, and no patched image was written",
+		}
+	case errors.Is(err, errEOLOperatingSystem):
+		return tui.ErrorInfo{
+			Title:   "End of Life OS Detected",
+			Message: errStr,
+			Hint:    "Consider upgrading to a supported OS version",
+		}
+	case errors.Is(err, syscall.ECONNREFUSED) || containsIgnoreCase(buildkitText, "failed to connect") || containsIgnoreCase(buildkitText, "connection refused"):
 		return tui.ErrorInfo{
 			Title:   "Connection Failed",
 			Message: errStr,
 			Hint:    "Check that BuildKit is running (docker buildx create --use) and accessible",
 		}
-	case containsIgnoreCase(errStr, "not found") || containsHTTPStatus(errStr, "404"):
+	case registryStatus == http.StatusNotFound || containsHTTPStatus(buildkitText, "404") || imageNotFoundText.MatchString(buildkitText):
 		return tui.ErrorInfo{
 			Title:   "Resource Not Found",
 			Message: errStr,
 			Hint:    "Check that the image name is correct and accessible",
 		}
-	case containsIgnoreCase(errStr, "unauthorized") || containsHTTPStatus(errStr, "401"):
+	case registryStatus == http.StatusUnauthorized || containsIgnoreCase(buildkitText, "unauthorized") || containsHTTPStatus(buildkitText, "401"):
 		return tui.ErrorInfo{
 			Title:   "Authentication Failed",
 			Message: errStr,
 			Hint:    "Try logging in with 'docker login' first",
-		}
-	case containsIgnoreCase(errStr, "EOL") || containsIgnoreCase(errStr, "end of life"):
-		return tui.ErrorInfo{
-			Title:   "End of Life OS Detected",
-			Message: errStr,
-			Hint:    "Consider upgrading to a supported OS version",
 		}
 	default:
 		return tui.ErrorInfo{
@@ -535,6 +579,10 @@ func getErrorInfo(err error) tui.ErrorInfo {
 		}
 	}
 }
+
+// imageNotFoundText is BuildKit's error for an image that its registry or image
+// store does not have, such as "failed to solve: example.com/app:1.0: not found".
+var imageNotFoundText = regexp.MustCompile(`(?i)manifest unknown|failed to (solve|resolve source metadata for \S+): \S+: not found`)
 
 // containsHTTPStatus reports whether s mentions the HTTP status code as its own
 // token. A plain substring match would also hit digests and other hex strings

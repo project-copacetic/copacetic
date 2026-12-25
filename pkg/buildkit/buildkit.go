@@ -631,12 +631,16 @@ func DiscoverPlatformsFromReport(reportDir, scanner string) ([]types.PatchPlatfo
 	return discoverPlatformsFromReport(reportDir, scanner, false)
 }
 
-// DiscoverPlatformsFromReportStrict rejects reports that ordinary named-image
-// discovery skips. OCI input must not silently preserve a requested target.
+// DiscoverPlatformsFromReportStrict rejects reports for an unsupported OS,
+// which ordinary named-image discovery skips with a warning.
 func DiscoverPlatformsFromReportStrict(reportDir, scanner string) ([]types.PatchPlatform, error) {
 	return discoverPlatformsFromReport(reportDir, scanner, true)
 }
 
+// discoverPlatformsFromReport returns the Linux platform each report describes.
+// The architecture is empty when the report does not state one. A report with
+// no OS family is kept: a language-only image, such as one built from scratch,
+// has none.
 func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]types.PatchPlatform, error) {
 	var platforms []types.PatchPlatform
 
@@ -655,23 +659,26 @@ func discoverPlatformsFromReport(reportDir, scanner string, strict bool) ([]type
 			return nil, fmt.Errorf("error parsing report %w", err)
 		}
 
-		// use this to confirm that os type (ex/Debian) is linux based and supported since report.Metadata.OS.Type gives specific like "debian" rather than "linux"
-		supported := isSupportedOsType(report.Metadata.OS.Type)
-		if strict {
-			supported = IsSupportedOSType(report.Metadata.OS.Type)
+		// The OS type is a distribution such as "debian" rather than "linux".
+		unsupportedOS := ""
+		if osType := strings.TrimSpace(report.Metadata.OS.Type); osType != "" && !IsSupportedOSType(osType) {
+			unsupportedOS = osType
+		} else if imageOS := report.ForeignOS(); imageOS != "" {
+			unsupportedOS = imageOS
 		}
-		if !supported {
+		if unsupportedOS != "" {
 			if strict {
-				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", report.Metadata.OS.Type, filePath)
+				return nil, fmt.Errorf("unsupported scan report OS %q in report %s", unsupportedOS, filePath)
 			}
+			log.Warnf("Ignoring report %s: Copa cannot patch OS %q", filePath, unsupportedOS)
 			continue
 		}
 
 		platform := types.PatchPlatform{
 			Platform: specs.Platform{
 				OS:           linux,
-				Architecture: report.Metadata.Config.Arch,
-				Variant:      report.Metadata.Config.Variant,
+				Architecture: strings.TrimSpace(report.Metadata.Config.Arch),
+				Variant:      strings.TrimSpace(report.Metadata.Config.Variant),
 			},
 			ReportFile:     filePath,
 			ShouldPreserve: false, // This platform has a report, so it should be patched
@@ -1078,6 +1085,13 @@ func DiscoverPlatformsWithContext(ctx context.Context, manifestRef, reportDir, s
 		// include all platforms from original manifest, patching only those with reports
 		reportSet := make(map[string]string, len(p2))
 		for _, pl := range p2 {
+			if pl.Architecture == "" {
+				if len(p) != 1 {
+					return nil, fmt.Errorf("report %s does not state its architecture, so it cannot be matched to one of the %d platforms of %s; "+
+						"generate it with a scanner that records the architecture, or pass that file with --report and select its platform with --platform", pl.ReportFile, len(p), manifestRef)
+				}
+				pl.Platform = p[0].Platform
+			}
 			key := reportPlatformKey(&pl.Platform)
 			if _, exists := reportSet[key]; exists {
 				return nil, fmt.Errorf("multiple reports target platform %s", FormatPlatform(specs.Platform{OS: pl.OS, Architecture: pl.Architecture, Variant: pl.Variant}))
@@ -1088,6 +1102,12 @@ func DiscoverPlatformsWithContext(ctx context.Context, manifestRef, reportDir, s
 		matchCounts := make(map[string]int, len(p))
 		for _, pl := range p {
 			matchCounts[reportPlatformKey(&pl.Platform)]++
+		}
+
+		for _, pl := range p2 {
+			if pl.Architecture != "" && matchCounts[reportPlatformKey(&pl.Platform)] == 0 {
+				log.Warnf("Report %s is not used: %s has no platform %s", pl.ReportFile, manifestRef, FormatPlatform(pl.Platform))
+			}
 		}
 
 		for _, pl := range p {
@@ -2657,7 +2677,7 @@ func createOCILayoutFromStates(ctx context.Context, outputDir string, results []
 			platformStates = append(platformStates, *result.PatchedState)
 			platformSpecs = append(platformSpecs, platform.Platform)
 			platformMetadata = append(platformMetadata, ociPlatformExportMetadata(result, outputTag))
-		} else if len(exportOpts.state.sources) > 0 {
+		} else {
 			return fmt.Errorf("missing OCI patch result for platform %s", FormatPlatform(platform.Platform))
 		}
 	}
@@ -3479,7 +3499,7 @@ func createMixedOCILayout(
 				preservedManifests = append(preservedManifests, entry)
 			}
 		case preservedSourceRef == nil:
-			log.Warn("Could not determine original image reference for preserved platforms, skipping preserved platforms export")
+			return fmt.Errorf("cannot export preserved platforms: the original image reference is unknown")
 		default:
 			// Preserved platforms intentionally keep their original descriptors and
 			// layer blobs, even when compression options are set for patched platforms.

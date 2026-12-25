@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
 	exptypes "github.com/moby/buildkit/exporter/containerimage/exptypes"
@@ -483,6 +484,27 @@ func TestOCIExportRejectsUnplaceableResults(t *testing.T) {
 			)
 			require.ErrorContains(t, err, tc.wantErr)
 			assert.NoDirExists(t, output)
+		})
+	}
+}
+
+// A named image's results are matched by their platform tag suffix. A platform
+// left without a result must fail the export instead of vanishing from it.
+func TestNamedOCIExportRejectsMissingResult(t *testing.T) {
+	stubOCIExporter(t, nil)
+	ref, err := reference.ParseNormalizedNamed("example.com/app:patched-amd64")
+	require.NoError(t, err)
+	first, second := ociExportAMD64, ociExportAMD64
+	first.OSVersion, second.OSVersion = "1", "2"
+	for name, platforms := range map[string][]types.PatchPlatform{
+		"no result":       {{Platform: ociExportAMD64}, {Platform: ociExportARM64}},
+		"same tag suffix": {{Platform: first}, {Platform: second}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := llb.Scratch()
+			err := CreateOCILayoutFromResultsWithContext(t.Context(), filepath.Join(t.TempDir(), "output"),
+				[]types.PatchResult{{OriginalRef: ref, PatchedRef: ref, PatchedState: &state}}, platforms, OCILayoutExportOptions{})
+			require.ErrorContains(t, err, "missing OCI patch result for platform")
 		})
 	}
 }

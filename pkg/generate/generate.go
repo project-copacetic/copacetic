@@ -195,22 +195,6 @@ func extractPatchLayer(
 	// Variables for VEX generation
 	var pkgType string
 	var validatedManifest *unversioned.UpdateManifest
-	if updates != nil {
-		// create a new manifest with the successfully patched packages
-		validatedManifest = &unversioned.UpdateManifest{
-			Metadata: unversioned.Metadata{
-				OS: unversioned.OS{
-					Type:    updates.Metadata.OS.Type,
-					Version: updates.Metadata.OS.Version,
-				},
-				Config: unversioned.Config{
-					Arch: updates.Metadata.Config.Arch,
-				},
-			},
-			OSUpdates:   []unversioned.UpdatePackage{},
-			LangUpdates: []unversioned.UpdatePackage{},
-		}
-	}
 
 	// Solve options for extracting the diff
 	solveOpt := client.SolveOpt{
@@ -250,13 +234,12 @@ func extractPatchLayer(
 
 			// Setup patch options
 			patchOpts := &patch.Options{
-				ImageName:        image,
-				TargetPlatform:   &patchPlatform,
-				Updates:          updates,
-				ValidatedUpdates: validatedManifest,
-				WorkingFolder:    workingFolder,
-				IgnoreError:      ignoreErrors,
-				ErrorChannel:     ch,
+				ImageName:      image,
+				TargetPlatform: &patchPlatform,
+				Updates:        updates,
+				WorkingFolder:  workingFolder,
+				IgnoreError:    ignoreErrors,
+				ErrorChannel:   ch,
 			}
 
 			// Create patch context
@@ -274,16 +257,7 @@ func extractPatchLayer(
 
 			// Update validation data for VEX document generation
 			pkgType = result.PackageType
-			if validatedManifest != nil && result.ValidatedUpdates != nil {
-				// Filter OS and Language updates from ValidatedUpdates
-				for _, update := range result.ValidatedUpdates {
-					if update.Type == "library" {
-						validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, update)
-					} else {
-						validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, update)
-					}
-				}
-			}
+			validatedManifest = result.ValidatedUpdates
 
 			// Get the patched image state from result
 			config, err := buildkit.InitializeBuildkitConfig(ctx, c, image, &platform)

@@ -28,7 +28,7 @@ supported for images that use `/var/lib/chisel/manifest.wall`. See
 [Ubuntu Chiseled Images](./chiseled-images.md#platforms-and-provenance).
 
 :::note
-Any platform not listed above (such as `windows/amd64`) is not supported by Copa for patching. However, they'll be always be preserved as is if they exist in the original manifest.
+Any platform not listed above (such as `windows/amd64`) is not supported by Copa for patching. If it exists in the original manifest, it is always preserved as is, and naming it with `--platform` is an error. The amd64 microarchitecture levels that some images publish as separate platforms, such as `linux/amd64/v2`, are patched when no `--platform` or report selects other platforms.
 :::
 
 ## Multi-Platform Patching Strategies
@@ -96,7 +96,7 @@ These flags are essential for multi-platform patching:
 | ----------------- | --------------------------------------------------------------- | ------------------------------------ |
 | `--platform`      | Specifies which platforms to patch from manifest list           | `--platform linux/amd64,linux/arm64` |
 | `--report`        | One report file or a directory of platform-specific reports      | `--report ./platform-reports/`       |
-| `--ignore-errors` | Continue patching other platforms if one fails                  | `--ignore-errors`                    |
+| `--ignore-errors` | Continue patching other platforms if one fails, and keep the failed platform's original image | `--ignore-errors`                    |
 | `--push`          | Push all manifests and index/manifest list to registry          | `--push`                             |
 | `--input-oci-layout` | Read the source image from a local [OCI Image Layout](./oci-layouts.md) | `--input-oci-layout ./input-layout`  |
 | `--oci-dir`       | Export the patched image as an OCI layout directory (required with `--input-oci-layout`) | `--oci-dir ./output-directory`       |
@@ -107,7 +107,14 @@ These flags are essential for multi-platform patching:
 
 - **Report and platform flags**: With one report file, pass zero or one `--platform` value; an explicit value is honored and must match the report architecture, while multiple values are rejected. If it is omitted, Copa determines the platform from the report metadata and uses the host's default Linux platform only as a fallback. With a report directory, platforms are determined from the reports and `--platform` is ignored. Without a report, `--platform` can select any subset of discovered platforms.
 
-- **Platform preservation**: When using `--platform`, only specified platforms are patched; others are preserved unchanged in a pushed index or an OCI layout.
+- **Platform preservation**: When using `--platform`, only specified platforms are patched; others are preserved unchanged in a pushed index or an OCI layout. A specified platform that the image does not have is skipped with a warning, unless none of them is available. `linux/arm` means `linux/arm/v7`, also when the image index omits the variant.
+
+- **Failed platforms**: By default, Copa fails without publishing an index if any platform fails. With `--ignore-errors`, a platform that fails keeps its original, unpatched manifest in the pushed index, the OCI layout, and the printed `docker buildx imagetools create` command, so no platform disappears from the image. The summary lists it as `Ignored` with the message `Patch failed, original preserved` and the cause, and the VEX document makes no claim for it. If no platform is patched and at least one fails, Copa returns an error and writes no output, even if the others are up to date.
+- **Fixes that cannot be applied**: If a platform's report lists fixes and Copa cannot apply any of them, the platform keeps its original manifest, and the summary lists it as `Not Patched` with the reason. If this leaves no patched platform, Copa returns an error and writes no output.
+
+- **Nothing to examine**: If no platform can be patched, for example because no report in the directory matches a supported platform of the image, Copa returns an error that gives the reason for each platform and writes no output. It does not report such an image as up to date. A Trivy report that covers only libraries (`--pkg-types library`) says nothing about OS packages either. An image whose examined platforms need no updates is up to date: Copa exits successfully, and pushes no patched tag, as for a single-platform image. `--oci-dir` is still written.
+
+- **Reports in a directory**: A report matches a platform by the architecture and variant it records. A language-only report, which names no OS distribution, is matched the same way, but only counts when `--pkg-types` includes `library`. Copa ignores, with a warning, a report for an OS it cannot patch or for a platform the image does not have. A report that records no architecture is an error unless the image has only one platform.
 
 - **VEX output**: `--output` writes one VEX document for the run, with one product per platform image Copa patched. Preserved and already up-to-date platforms are not included. See [VEX Output](output.md).
 
@@ -156,7 +163,7 @@ linux/amd64     Patched  docker.io/library/nginx:1.27.1-patched-amd64     Succes
 linux/arm/v7    Patched  docker.io/library/nginx:1.27.1-patched-arm-v7    Successfully patched image (linux/arm/v7)
 linux/arm64     Patched  docker.io/library/nginx:1.27.1-patched-arm64     Successfully patched image (linux/arm64)
 linux/386       Error    -                                                Emulation is not enabled for platform linux/386
-linux/mips64le  Patched  docker.io/library/nginx:1.27.1-patched-mips64le  Successfully patched image (linux/mips64le)
+linux/mips64le  Not Patched  docker.io/library/nginx:1.27.1 (original reference)  Unsupported patch platform
 linux/ppc64le   Patched  docker.io/library/nginx:1.27.1-patched-ppc64le   Successfully patched image (linux/ppc64le)
 linux/s390x     Patched  docker.io/library/nginx:1.27.1-patched-s390x     Successfully patched image (linux/s390x)
 ```
