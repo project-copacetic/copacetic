@@ -81,12 +81,8 @@ func getDockerTransport(addr string) (transport.Doer, error) {
 // lookups and image loading must both use it, so that they mean one image store.
 func NewDockerClient() (*dockerclient.Client, error) {
 	if os.Getenv(dockerclient.EnvOverrideHost) == "" {
-		opts, err := dockerContextOpts()
-		if err != nil {
-			return nil, err
-		}
-		if opts != nil {
-			return dockerclient.New(opts...)
+		if cli, err := dockerContextClient(); cli != nil || err != nil {
+			return cli, err
 		}
 	}
 	return dockerclient.New(dockerclient.FromEnv)
@@ -98,8 +94,25 @@ func CheckDockerContext() error {
 	if os.Getenv(dockerclient.EnvOverrideHost) != "" {
 		return nil
 	}
-	_, err := dockerContextOpts()
-	return err
+	cli, err := dockerContextClient()
+	if cli == nil || err != nil {
+		return err
+	}
+	return cli.Close()
+}
+
+// dockerContextClient returns a client for the selected docker context, or nil for
+// the default context.
+func dockerContextClient() (*dockerclient.Client, error) {
+	opts, err := dockerContextOpts()
+	if opts == nil || err != nil {
+		return nil, err
+	}
+	cli, err := dockerclient.New(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("the selected docker context cannot be used: %w", err)
+	}
+	return cli, nil
 }
 
 // dockerContextOpts returns the client options of the selected docker context, with
@@ -108,17 +121,23 @@ func CheckDockerContext() error {
 // used is an error. The exception is a current context that does not exist: its name
 // often comes with a config.json that was copied for its registry credentials.
 func dockerContextOpts() ([]dockerclient.Opt, error) {
+	name := os.Getenv("DOCKER_CONTEXT")
+	explicit := name != ""
+	if name == "default" {
+		return nil, nil
+	}
 	dir := os.Getenv(dockerconfig.EnvOverrideConfigDir)
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
+			if explicit {
+				return nil, fmt.Errorf("docker context %q: cannot find the docker configuration: %w", name, err)
+			}
 			log.WithError(err).Debug("Cannot find the docker configuration, using the default docker endpoint")
 			return nil, nil
 		}
 		dir = filepath.Join(home, ".docker")
 	}
-	name := os.Getenv("DOCKER_CONTEXT")
-	explicit := name != ""
 	if !explicit {
 		config, err := dockerconfig.Load(dir)
 		if err != nil {

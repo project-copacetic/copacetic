@@ -82,7 +82,7 @@ func TestGetDockerTransportKeepsGivenAddress(t *testing.T) {
 // Lookups and loading use the endpoint that the docker CLI would use.
 func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 	config := t.TempDir()
-	hosts := map[string]string{"current": "tcp://current:2375", "selected": "tcp://selected:2375", "remote": "ssh://user@remote"}
+	hosts := map[string]string{"current": "tcp://current:2375", "selected": "tcp://selected:2375", "remote": "ssh://user@remote", "broken": "unix://"}
 	for name, host := range hosts {
 		dir := filepath.Join(config, "contexts", "meta", digest.FromString(name).Encoded())
 		require.NoError(t, os.MkdirAll(dir, 0o755))
@@ -102,6 +102,7 @@ func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 		{name: "default context by name", context: "default", config: config, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
 		{name: "missing current context", config: copied, path: os.Getenv("PATH"), want: dockerclient.DefaultDockerHost},
 		{name: "missing context", context: "missing", config: config, path: os.Getenv("PATH"), wantErr: `docker context "missing"`},
+		{name: "context with an unusable endpoint", context: "broken", config: config, path: os.Getenv("PATH"), wantErr: "docker context"},
 		{name: "DOCKER_HOST with a missing context", host: "tcp://host:2375", context: "missing", config: config, path: os.Getenv("PATH"), want: "tcp://host:2375"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,6 +120,17 @@ func TestNewDockerClientFollowsDockerCLI(t *testing.T) {
 			defer cli.Close()
 			assert.Equal(t, tc.want, cli.DaemonHost())
 		})
+	}
+}
+
+// Without a home directory there is no configuration to find a context in.
+func TestDockerContextWithoutHome(t *testing.T) {
+	for _, env := range []string{"HOME", "DOCKER_HOST", "DOCKER_CONFIG"} {
+		t.Setenv(env, "")
+	}
+	for name, wantErr := range map[string]bool{"": false, "default": false, "remote": true} {
+		t.Setenv("DOCKER_CONTEXT", name)
+		assert.Equal(t, wantErr, CheckDockerContext() != nil, name)
 	}
 }
 

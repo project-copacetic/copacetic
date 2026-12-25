@@ -746,7 +746,14 @@ func LocalDaemonImage(ctx context.Context, ref name.Reference) (v1.Image, error)
 	if err != nil {
 		return nil, fmt.Errorf("connect to the local docker daemon: %w", err)
 	}
-	return getImageFromDaemon(ref, daemon.WithContext(ctx), daemon.WithClient(cli))
+	image, err := getImageFromDaemon(ref, daemon.WithContext(ctx), daemon.WithClient(cli))
+	if err != nil {
+		cli.Close()
+		return nil, err
+	}
+	// The image reads its layers through the client when they are needed.
+	context.AfterFunc(ctx, func() { cli.Close() })
+	return image, nil
 }
 
 // ImageConfigFile parses an image's stored config. ConfigFile on an image from
