@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/moby/buildkit/client/llb"
+	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/provenance"
@@ -238,9 +239,16 @@ func appendIncompatibleIfNeeded(modulePath, version string) string {
 // step still fails loudly if the patched module graph cannot produce a
 // working binary.
 //
-// Without any Go source, tidy would take every requirement for unused.
+// Without any Go source of its own, tidy would take every requirement for unused.
 func buildGoUpdateCmd(modPath, allGetCmd string) string {
-	return fmt.Sprintf(`sh -c 'cd %s && %s && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd)
+	return fmt.Sprintf(`sh -c 'cd %s && %s && if find . -name vendor -prune -o -name "*.go" -print | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd)
+}
+
+// goVendorScript returns the shell command that updates the vendor directory with
+// vendor, which is "go mod vendor" or "go work vendor". Go vendors only what the source
+// next to it imports, so without that source it would empty the directory.
+func goVendorScript(vendor string) string {
+	return vendor + ` && { find vendor -name "*.go" | grep -q . || { echo "the image lacks the source that uses the vendor directory" >&2; exit 1; }; }`
 }
 
 // verifyGoModUpdates confirms that the requested version bumps are reflected in
@@ -911,14 +919,37 @@ type goWorkspaces struct {
 	byDir map[string]*goWorkspace
 	order []string          // keys of byDir, in the order to update them
 	of    map[string]string // the workspace in which to update each module directory that has one
+	// unreadable are the module directories that have to stay as they are, because the
+	// metadata of the module or of its workspace cannot be read. It is empty unless
+	// errors are ignored.
+	unreadable map[string]bool
+}
+
+// dropUnreadable removes the workspaces with an unreadable member. The go command
+// refuses them, so their other members have to stay as they are, too.
+func (w *goWorkspaces) dropUnreadable() {
+	for {
+		i := slices.IndexFunc(w.order, func(root string) bool {
+			return slices.ContainsFunc(w.byDir[root].memberDirs, func(dir string) bool { return w.unreadable[dir] })
+		})
+		if i < 0 {
+			return
+		}
+		root := w.order[i]
+		for _, dir := range w.byDir[root].memberDirs {
+			w.unreadable[dir] = true
+		}
+		w.order = slices.Delete(w.order, i, i+1)
+		delete(w.byDir, root)
+	}
 }
 
 // findGoWorkspaces returns the workspaces of the module directories. As for the go
 // command, a module belongs to the nearest go.work file in a directory above it, if
 // that uses the module. A workspace in one of the searched locations counts also
 // for modules it uses from elsewhere, because a build can start there.
-func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State, modDirs []string) (*goWorkspaces, error) {
-	found := &goWorkspaces{byDir: make(map[string]*goWorkspace), of: make(map[string]string, len(modDirs))}
+func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State, modDirs []string, ignoreErrors bool) (*goWorkspaces, error) {
+	found := &goWorkspaces{byDir: make(map[string]*goWorkspace), of: make(map[string]string, len(modDirs)), unreadable: make(map[string]bool)}
 	add := func(dir string, ws *goWorkspace) {
 		if found.byDir[dir] == nil {
 			found.byDir[dir] = ws
@@ -928,12 +959,17 @@ func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State,
 	detectedPath, _ := gm.detectGoWorkspace(ctx, state)
 	if detectedPath != "" {
 		ws, err := gm.readGoWorkspace(ctx, state, detectedPath)
-		if err != nil {
+		switch {
+		case err == nil:
+			add(path.Clean(detectedPath), ws)
+		case !ignoreErrors:
 			return nil, err
+		default:
+			detectedPath = ""
 		}
-		add(path.Clean(detectedPath), ws)
 	}
 	above := make(map[string]*goWorkspace) // by directory; nil without a go.work file
+	broken := make(map[string]bool)        // directories whose go.work file cannot be read
 	for _, modDir := range modDirs {
 		for dir := path.Clean(modDir); ; dir = path.Dir(dir) {
 			ws, known := above[dir]
@@ -948,10 +984,17 @@ func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State,
 					if errors.Is(err, errEmptyGoWorkspace) {
 						ws = &goWorkspace{}
 					} else if err != nil {
-						return nil, err
+						if !ignoreErrors {
+							return nil, err
+						}
+						log.Errorf("Leaving the modules below %s as they are: %v", dir, err)
+						ws, broken[dir] = &goWorkspace{}, true
 					}
 				}
 				above[dir] = ws
+			}
+			if broken[dir] {
+				found.unreadable[path.Clean(modDir)] = true
 			}
 			if ws != nil {
 				if slices.Contains(ws.memberDirs, path.Clean(modDir)) {
@@ -1088,7 +1131,8 @@ type goModuleTarget struct {
 }
 
 // planGoModules finds the modules that the updates concern, and their workspaces.
-func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, updates unversioned.LangUpdatePackages) ([]goModuleTarget, *goWorkspaces, error) {
+// With ignoreErrors, a module that cannot be read does not affect the others.
+func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, updates unversioned.LangUpdatePackages, ignoreErrors bool) ([]goModuleTarget, *goWorkspaces, error) {
 	detected, err := gm.detectGoModules(ctx, state)
 	dirs := withReportedGoModules(detected, updates)
 	if err != nil || len(dirs) == 0 {
@@ -1098,7 +1142,7 @@ func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, up
 	for i := range dirs {
 		dirs[i] = path.Clean(dirs[i])
 	}
-	workspaces, err := gm.findGoWorkspaces(ctx, state, dirs)
+	workspaces, err := gm.findGoWorkspaces(ctx, state, dirs, ignoreErrors)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1132,9 +1176,17 @@ func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, up
 			!slices.ContainsFunc(applicable, func(u unversioned.UpdatePackage) bool { return goModDir(&u) != "" }) {
 			continue
 		}
+		if workspaces.unreadable[dir] {
+			continue
+		}
 		found, err := gm.collectGoVerifyTargets(ctx, state, dir, false, updates)
 		if err != nil {
-			return nil, nil, err
+			if !ignoreErrors {
+				return nil, nil, err
+			}
+			log.Errorf("Leaving the module at %s as it is: %v", dir, err)
+			workspaces.unreadable[dir] = true
+			continue
 		}
 		for _, target := range found {
 			if root := workspaces.of[dir]; root != "" {
@@ -1143,6 +1195,18 @@ func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, up
 			targets = append(targets, goModuleTarget{goVerifyTarget: target, dir: dir})
 		}
 	}
+	if ignoreErrors {
+		for _, root := range workspaces.order {
+			if _, err := gm.workspaceMembers(ctx, state, workspaces.byDir[root], nil); err != nil {
+				log.Errorf("Leaving the workspace at %s as it is: %v", root, err)
+				for _, dir := range workspaces.byDir[root].memberDirs {
+					workspaces.unreadable[dir] = true
+				}
+			}
+		}
+	}
+	workspaces.dropUnreadable()
+	targets = slices.DeleteFunc(targets, func(t goModuleTarget) bool { return workspaces.unreadable[t.dir] })
 	return targets, workspaces, nil
 }
 
@@ -1199,6 +1263,10 @@ func (gm *golangManager) verifyGoModules(
 			proven[key] = true
 			gm.observedModules[key] = append(gm.observedModules[key], versions...)
 		}
+	}
+	for dir := range workspaces.unreadable {
+		// An update without a path can concern this module as well.
+		failed = append(failed, goUpdateKeys(updatesForGoModule(updates, dir))...)
 	}
 	failed = utils.DeduplicateStringSlice(failed)
 	if unproven := unprovenGoUpdates(updates, proven, failed); len(unproven) > 0 {
@@ -1385,7 +1453,7 @@ func (gm *golangManager) upgradePackagesInImage(
 	excluded map[string]bool,
 	ignoreErrors bool,
 ) (*llb.State, []string, error) {
-	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates)
+	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates, ignoreErrors)
 	if err != nil {
 		return currentState, goUpdateKeys(updates), err
 	}
@@ -1728,9 +1796,9 @@ func (gm *golangManager) updateGoModule(
 		if isWorkspace {
 			vendor = "go work vendor"
 		}
-		vendorCmd := fmt.Sprintf(`sh -c 'cd %s && %s'`, modPath, vendor)
 		state = state.Run(
-			llb.Shlex(vendorCmd),
+			llb.Dir(modPath),
+			llb.Args([]string{"sh", "-c", goVendorScript(vendor)}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 		// Run it now, so that a failure is this module's and not that of the whole image.
@@ -1765,7 +1833,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 	// Record which updates each module is accountable for before any module is
 	// touched. The same updates can concern several modules, and a module that never
 	// depended on a package cannot be asked for it.
-	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates)
+	targets, workspaces, err := gm.planGoModules(ctx, currentState, updates, ignoreErrors)
 	if err != nil {
 		return currentState, goUpdateKeys(updates), err
 	}
@@ -1861,7 +1929,7 @@ func (gm *golangManager) vendorGoWorkspaces(
 			tooling = tooling.File(llb.Copy(state, dir, dir, &llb.CopyInfo{CreateDestPath: true, CopyDirContentsOnly: true}))
 		}
 		tooling = tooling.Dir(root).Run(
-			llb.Args([]string{"go", "work", "vendor"}),
+			llb.Args([]string{"sh", "-c", goVendorScript("go work vendor")}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &tooling, modulesFile); err != nil {
@@ -1990,7 +2058,7 @@ func (gm *golangManager) updateGoModuleWithTooling(
 	if hasVendor {
 		log.Debug("Vendor directory detected, running 'go mod vendor' in tooling container")
 		toolingState = toolingState.Dir(workDir).Run(
-			llb.Args([]string{"go", "mod", "vendor"}),
+			llb.Args([]string{"sh", "-c", goVendorScript("go mod vendor")}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 
@@ -2012,6 +2080,14 @@ func (gm *golangManager) updateGoModuleWithTooling(
 			AllowWildcard: true,
 		}),
 	)
+	// Run everything now, so that a failure is this module's and not that of the image.
+	definition, err := state.Marshal(ctx)
+	if err == nil {
+		_, err = gm.config.Client.Solve(ctx, gwclient.SolveRequest{Definition: definition.ToPB(), Evaluate: true})
+	}
+	if err != nil {
+		return llb.State{}, nil, fmt.Errorf("failed to replace the files of the module at %s: %w", modPath, err)
+	}
 	return state, &goModuleFiles{goMod: goModBytes, goSum: goSumBytes}, nil
 }
 

@@ -761,6 +761,7 @@ func TestRebuildFailureSliceFormat(t *testing.T) {
 // upstream go.mod files so that unrelated upstream module hygiene issues do
 // not block CVE patches; see the helper's docstring in golang.go.
 func TestBuildGoUpdateCmd(t *testing.T) {
+	const tidy = `&& if find . -name vendor -prune -o -name "*.go" -print | grep -q .; then go mod tidy -e; fi'`
 	tests := []struct {
 		name      string
 		modPath   string
@@ -772,14 +773,14 @@ func TestBuildGoUpdateCmd(t *testing.T) {
 			name:      "in-image module path",
 			modPath:   "/app",
 			allGetCmd: "go get golang.org/x/net@v0.23.0",
-			want:      `sh -c 'cd /app && go get golang.org/x/net@v0.23.0 && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`,
+			want:      `sh -c 'cd /app && go get golang.org/x/net@v0.23.0 ` + tidy,
 		},
 		{
 			// Site 2: tooling container fallback path.
 			name:      "tooling container workspace",
 			modPath:   "/workspace",
 			allGetCmd: "go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0",
-			want:      `sh -c 'cd /workspace && go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0 && if find . -name "*.go" | grep -q .; then go mod tidy -e; fi'`,
+			want:      `sh -c 'cd /workspace && go get golang.org/x/net@v0.23.0 && go get golang.org/x/text@v0.14.0 ` + tidy,
 		},
 	}
 

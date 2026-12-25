@@ -538,7 +538,7 @@ func (gm *golangManager) rebuildGoBinary(ctx context.Context, state *llb.State, 
 		hints = resolver.hintsFor(t.info)
 	}
 
-	buildInfo := provenance.NewDetector().ConvertBinaryInfoToBuildInfoWithLabels(t.info, hints.labels)
+	buildInfo := t.buildInfo(&hints)
 	if buildInfo == nil {
 		return nil, fmt.Errorf("no build info")
 	}
@@ -589,6 +589,16 @@ func (gm *golangManager) rebuildGoBinary(ctx context.Context, state *llb.State, 
 		return nil, fmt.Errorf("replacing the binary failed: %w", err)
 	}
 	return &newState, nil
+}
+
+// buildInfo describes how to rebuild t, with the source that hints name for it.
+func (t *goBinaryTarget) buildInfo(hints *goSourceHints) *provenance.BuildInfo {
+	info := provenance.NewDetector().ConvertBinaryInfoToBuildInfoWithLabels(t.info, hints.labels)
+	if info != nil && hints.sourceLabel != "" {
+		// A fork can keep the module path of its upstream repository.
+		info.BuildArgs["_sourceRepo"] = hints.sourceLabel
+	}
+	return info
 }
 
 // acceptRebuilt checks the build information of the new binary and stores it in t.

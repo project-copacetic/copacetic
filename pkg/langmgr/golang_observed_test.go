@@ -365,7 +365,47 @@ func TestWorkspaceVendorDirectoryIsUpdated(t *testing.T) {
 				removed = removed || action.GetRm().GetPath() == "/app/vendor"
 			}
 		}
-		assert.Equal(t, vendored, strings.Contains(commands, "/app: go work vendor"), commands)
+		assert.Equal(t, vendored, strings.Contains(commands, "/app: sh -c go work vendor"), commands)
 		assert.Equal(t, vendored, removed)
+	}
+}
+
+// Metadata that cannot be read stops only the modules that depend on it.
+func TestUnreadableGoMetadataKeepsOtherModules(t *testing.T) {
+	const good = "module example.org/m\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"
+	for name, files := range map[string]map[string]string{
+		"malformed go.mod": {"/srv/bad/go.mod": "module"},
+		"missing go.mod":   {},
+		"malformed go.work": {
+			"/srv/bad/go.mod": good, "/srv/bad/go.work": "use (",
+		},
+		"malformed go.mod of another workspace member": {
+			"/srv/bad/go.mod": good, "/srv/bad/go.work": "go 1.24.0\nuse (\n.\n./member\n)\n", "/srv/bad/member/go.mod": "module",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := map[string][]byte{goCheckFile: []byte("ok"), "/srv/good/go.mod": []byte(good)}
+			for file, data := range files {
+				content[file] = []byte(data)
+			}
+			update := func(dir string) unversioned.UpdatePackage {
+				return unversioned.UpdatePackage{Name: "example.org/lib", Type: utils.GoModules, PkgPath: dir + "/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4"}
+			}
+			manifest := &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{update("srv/bad"), update("srv/good")}}
+			gm := observedTestManager(content)
+			state := llb.Scratch()
+			_, _, err := gm.InstallUpdates(t.Context(), &state, manifest, false)
+			require.Error(t, err)
+
+			_, _, err = gm.InstallUpdates(t.Context(), &state, manifest, true)
+			require.NoError(t, err)
+			got := map[string]unversioned.TargetOutcomeStatus{}
+			for _, outcome := range gm.LastTargetOutcomes() {
+				got[outcome.PkgPath] = outcome.Status
+			}
+			assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{
+				"srv/bad/go.mod": unversioned.TargetStatusFailed, "srv/good/go.mod": unversioned.TargetStatusVerified,
+			}, got)
+		})
 	}
 }

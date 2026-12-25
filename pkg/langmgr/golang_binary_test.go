@@ -565,3 +565,14 @@ func TestGoModuleOutcomeNeedsTheAdvisorysFix(t *testing.T) {
 		assert.Equal(t, want == unversioned.TargetStatusFailed, slices.Contains(unpatched, "example.org/lib"))
 	}
 }
+
+// A fork keeps the module path of its upstream, which does not have the fork's commits.
+func TestForkIsRebuiltFromItsOwnRepository(t *testing.T) {
+	const fork, commit = "https://github.com/fork/app", "0123456789abcdef0123456789abcdef01234567"
+	target := &goBinaryTarget{info: &provenance.BinaryInfo{Path: "/app", ModulePath: "github.com/upstream/app", Main: "github.com/upstream/app@(devel)"}}
+	labels := map[string]string{ociAnnotationRevision: commit}
+	info := target.buildInfo(&goSourceHints{labels: labels, sourceLabel: fork})
+	assert.Equal(t, fork, info.BuildArgs["_sourceRepo"])
+	assert.Equal(t, commit, info.BuildArgs["_sourceCommit"])
+	assert.Equal(t, "https://github.com/upstream/app", target.buildInfo(&goSourceHints{labels: labels}).BuildArgs["_sourceRepo"])
+}
