@@ -62,33 +62,15 @@ func (f *Frontend) build(ctx context.Context) (*gwclient.Result, error) {
 	}
 
 	bklog.G(ctx).WithField("component", "copa-frontend").Debug("Configuration parsed successfully")
+	return f.buildFromOptions(ctx, opts)
+}
 
-	// Check if report is a directory by examining the extracted temp path
-	// The extractReportFromContext function creates different temp paths:
-	// - copa-frontend-report-* for single files
-	// - copa-frontend-reports-* for directories
+func (f *Frontend) buildFromOptions(ctx context.Context, opts *types.Options) (*gwclient.Result, error) {
+	// A report directory holds one report per platform, however the files are named.
 	if opts.Report != "" {
-		// Check if it's a directory by looking for platform-specific JSON files
 		if fi, err := os.Stat(opts.Report); err == nil && fi.IsDir() {
-			// Try to discover platforms from the extracted directory
-			entries, err := os.ReadDir(opts.Report)
-			if err == nil {
-				hasPlatformFiles := false
-				for _, entry := range entries {
-					if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
-						// Check if filename matches platform pattern (e.g., linux-amd64.json)
-						name := strings.TrimSuffix(entry.Name(), ".json")
-						if strings.Contains(name, "-") {
-							hasPlatformFiles = true
-							break
-						}
-					}
-				}
-				if hasPlatformFiles {
-					bklog.G(ctx).WithField("component", "copa-frontend").WithField("reportDir", opts.Report).Info("Detected report directory with platform files, using multiplatform patching")
-					return f.buildMultiarch(ctx, opts)
-				}
-			}
+			bklog.G(ctx).WithField("component", "copa-frontend").WithField("reportDir", opts.Report).Info("Detected report directory, using multiplatform patching")
+			return f.buildMultiarch(ctx, opts)
 		}
 	}
 
@@ -261,9 +243,9 @@ func platformReport(reports []types.PatchPlatform, platform *ocispecs.Platform) 
 
 // placeReports returns the reports in the report directory placed by the
 // platform they declare, and the reports that declare no architecture, to be
-// matched by their file names. Unlike platform discovery, it also places
-// reports with no OS family, as for a language-only image. Reports for another
-// operating system or a distribution Copa cannot patch are left out.
+// matched by their file names. Reports with no OS family, as for a language-only
+// image, are placed too. Reports for another operating system or a distribution
+// Copa cannot patch are left out.
 func placeReports(opts *types.Options) ([]types.PatchPlatform, map[string]bool, error) {
 	entries, err := os.ReadDir(opts.Report)
 	if err != nil {
@@ -281,7 +263,7 @@ func placeReports(opts *types.Options) ([]types.PatchPlatform, map[string]bool, 
 			return nil, nil, errors.Wrapf(err, "failed to parse report %s", path)
 		}
 		config := updates.Metadata.Config
-		if osName := strings.TrimSpace(config.OS); osName != "" && osName != osLinux {
+		if updates.ForeignOS() != "" {
 			continue
 		}
 		if family := updates.Metadata.OS.Type; family != "" && !buildkit.IsSupportedOSType(family) {

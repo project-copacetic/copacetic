@@ -6,9 +6,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/frontend/dockerui"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/util/bklog"
+	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 
 	copachisel "github.com/project-copacetic/copacetic/pkg/chisel"
@@ -90,16 +92,6 @@ func ParseOptions(ctx context.Context, client gwclient.Client) (*types.Options, 
 		bklog.G(ctx).WithField("component", "copa-frontend").Info("No vulnerability report provided, using update-all mode")
 	}
 
-	// Parse patched tag
-	if v, ok := getOpt(keyPatchedTag); ok {
-		options.PatchedTag = v
-	}
-
-	// Parse suffix
-	if v, ok := getOpt(keySuffix); ok {
-		options.Suffix = v
-	}
-
 	// Parse Chisel release override. Named releases are passed through directly.
 	// A path is extracted from the dedicated BuildKit local context named
 	// "chisel-release" so frontend users can use the same local-directory form
@@ -128,18 +120,9 @@ func ParseOptions(ctx context.Context, client gwclient.Client) (*types.Options, 
 		}
 	}
 
-	// Parse output (for VEX document)
-	if v, ok := getOpt(keyOutput); ok {
-		options.Output = v
-	}
-
-	// Parse format (for VEX document)
-	if v, ok := getOpt(keyFormat); ok {
-		options.Format = v
-	}
-
-	// Parse package types (experimental)
-	if v, ok := getOpt(keyPkgTypes); ok {
+	// Parse package types (experimental). An empty value, such as from an unset
+	// CI variable, means the default.
+	if v, ok := getOpt(keyPkgTypes); ok && v != "" {
 		options.PkgTypes = v
 		bklog.G(ctx).WithField("component", "copa-frontend").WithField("pkgTypes", v).Debug("Package types specified")
 	}
@@ -175,7 +158,44 @@ func ParseOptions(ctx context.Context, client gwclient.Client) (*types.Options, 
 		return nil, errors.Wrap(err, "library package types validation failed")
 	}
 
+	var ignored []string
+	for _, key := range []string{keyPatchedTag, keySuffix, keyOutput, keyFormat} {
+		if v, _ := getOpt(key); v != "" {
+			ignored = append(ignored, key)
+		}
+	}
+	warnIgnoredOptions(ctx, client, ignored)
+
 	return options, nil
+}
+
+// warnIgnoredOptions tells the user about options that only the CLI supports. A
+// frontend returns an image to BuildKit, which names it, and cannot write files
+// next to it.
+func warnIgnoredOptions(ctx context.Context, client gwclient.Client, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	message := fmt.Sprintf("Copa ignores these options in a BuildKit frontend build: %s. "+
+		"Name the image with the build's --output, and use the Copa CLI to write a VEX document.", strings.Join(keys, ", "))
+	bklog.G(ctx).WithField("component", "copa-frontend").Warn(message)
+
+	// The log above stays in the builder. A warning reaches the user only through
+	// a build step, so run one that does nothing.
+	step, err := llb.Scratch().File(llb.Mkfile("/options", 0o644, []byte(message)), llb.WithCustomName("[copa] check options")).Marshal(ctx)
+	if err == nil {
+		_, err = client.Solve(ctx, gwclient.SolveRequest{Definition: step.ToPB(), Evaluate: true})
+	}
+	var vertex digest.Digest
+	if err == nil {
+		vertex, err = step.Head()
+	}
+	if err == nil {
+		err = client.Warn(ctx, vertex, message, gwclient.WarnOpts{Level: 1})
+	}
+	if err != nil {
+		bklog.G(ctx).WithError(err).WithField("component", "copa-frontend").Debug("Could not show a build warning")
+	}
 }
 
 // isNamedChiselRelease reports whether value uses the exact standard release
