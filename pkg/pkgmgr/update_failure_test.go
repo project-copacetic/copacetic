@@ -575,3 +575,40 @@ func TestExternalAptSelectionFailsWhenRepositoriesAreUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// A query that fails is not the same as one that finds nothing.
+func TestUpdateQueryFailureIsNotUpToDate(t *testing.T) {
+	for _, tt := range []struct {
+		tool, name, query string
+		updates, fails    bool
+	}{
+		{tool: "pacman", name: "updates", query: "echo 'curl 1 -> 2'", updates: true},
+		{tool: "pacman", name: "no updates", query: "exit 1"},
+		{tool: "pacman", name: "no updates with a warning", query: "echo 'warning: directive not recognized' >&2; exit 1"},
+		{tool: "pacman", name: "unreadable database", query: "echo \"error: could not read db 'core'\" >&2; exit 1", fails: true},
+		{tool: "pacman", name: "missing database", query: "echo \"warning: database file for 'core' does not exist\" >&2; exit 1", fails: true},
+		{tool: "apk", name: "updates", query: "echo 'curl-2 x86_64 {curl} (MIT) [upgradable from: curl-1]'", updates: true},
+		{tool: "apk", name: "no updates", query: "echo 'curl-2 x86_64 {curl} (MIT) [installed]'"},
+		{tool: "apk", name: "unreadable database", query: "echo 'ERROR: Unable to read database state' >&2; exit 99", fails: true},
+	} {
+		t.Run(tt.tool+"/"+tt.name, func(t *testing.T) {
+			client := updateAllClient(rpmUpdatesMarker, ignoredFailureLog, "")
+			config := &buildkit.Config{Client: client, ImageState: llb.Scratch()}
+			var err error
+			query := "pacman -Qu"
+			if tt.tool == "apk" {
+				query = "apk list"
+				_, _, err = (&apkManager{config: config}).upgradePackages(t.Context(), nil, false)
+			} else {
+				_, _, err = (&pacmanManager{config: config}).upgradePackages(t.Context(), nil, false)
+			}
+			require.NoError(t, err)
+
+			root := t.TempDir()
+			output, err := runCommand(t, findCommand(t, solvedCommands(t, client), query), root, map[string]string{tt.tool: tt.query})
+			assert.Equal(t, tt.fails, err != nil, output)
+			_, statErr := os.Stat(filepath.Join(root, rpmUpdatesMarker))
+			assert.Equal(t, tt.updates, statErr == nil, output)
+		})
+	}
+}

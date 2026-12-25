@@ -165,14 +165,12 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		// 1. Define the shell script properly with valid 2>&1 syntax
-		// Note: We use pacman -Sy to ensure the DB is synced before checking
-		shellScript := fmt.Sprintf("if /usr/bin/pacman -Qu > /dev/null 2>&1; then touch %s; fi", updatesAvailableMarker)
-
-		// 2. Explicitly construct the command args (safer than Shlex for complex scripts)
-		// We use /bin/sh because it is the universal shell path (even on Arch)
+		// pacman -Qu exits with 1 both without updates and on a failure. Only the
+		// messages tell them apart.
+		checkUpgradable := fmt.Sprintf(`if errors=$(LC_ALL=C /usr/bin/pacman -Qu 2>&1 >/dev/null); then touch %s; exit 0; fi
+case "$errors" in *"error: "*|*"database file for "*) echo "$errors" >&2; exit 1;; esac`, updatesAvailableMarker)
 		stateWithCheck := pacmanUpdated.Run(
-			llb.Args([]string{shellPath, "-c", shellScript}),
+			llb.Args([]string{shellPath, "-c", checkUpgradable}),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 

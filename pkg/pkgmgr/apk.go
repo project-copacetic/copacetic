@@ -189,9 +189,10 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 	// If updating all packages, check for upgrades before proceeding with patch
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		checkUpgradable := fmt.Sprintf(`sh -c 'if apk list 2>/dev/null | grep -q "upgradable"; then touch %s; fi'`, updatesAvailableMarker)
+		checkUpgradable := fmt.Sprintf(`packages=$(apk list) || exit $?
+if echo "$packages" | grep -q "upgradable"; then touch %s; fi`, updatesAvailableMarker)
 		stateWithCheck := apkUpdated.Run(
-			llb.Shlex(checkUpgradable),
+			buildkit.Sh(checkUpgradable),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 
