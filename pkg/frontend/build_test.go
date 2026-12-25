@@ -253,6 +253,14 @@ func TestValidateFrontendReportPlatform(t *testing.T) {
 			target: &ocispecs.Platform{OS: osLinux, Architecture: "arm64"},
 		},
 		{
+			name: "Windows image",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "windows", Arch: "amd64"},
+			}},
+			target:  &ocispecs.Platform{OS: osLinux, Architecture: "amd64"},
+			wantErr: "describes a windows image",
+		},
+		{
 			name: "mismatched architecture",
 			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
 				Config: unversioned.Config{Arch: "amd64"},
@@ -528,7 +536,13 @@ func TestFrontendResultMetadataUsesPatchedConfigWhenPresent(t *testing.T) {
 
 type frontendMetadataTestClient struct {
 	gwclient.Client
-	result *gwclient.Result
+	result   *gwclient.Result
+	warnings []string
+}
+
+func (c *frontendMetadataTestClient) Warn(_ context.Context, _ digest.Digest, message string, _ gwclient.WarnOpts) error { //nolint:gocritic // the interface passes it by value
+	c.warnings = append(c.warnings, message)
+	return nil
 }
 
 func (c *frontendMetadataTestClient) Solve(context.Context, gwclient.SolveRequest) (*gwclient.Result, error) {
@@ -621,17 +635,68 @@ func TestBuildPatchedImageReportPreservesNonNativeSetup(t *testing.T) {
 	result := gwclient.NewResult()
 	result.SetRef(reference)
 	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
-	reportPath := filepath.Join(t.TempDir(), "missing-report.json")
+	platform := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
 
 	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{
 		Image:   "example.com/non-native:latest",
-		Report:  reportPath,
+		Report:  writeFrontendReport(t, "report.json", "os-pkgs", "alpine", "1.0.1"),
 		Scanner: "trivy",
-	}, nil)
+	}, &platform)
 
-	require.ErrorContains(t, err, "failed to parse vulnerability report")
+	require.ErrorContains(t, err, "has no linux/arm64 image", "the platform is checked after setup")
 	assert.GreaterOrEqual(t, reference.statCalls, 1)
 	assert.GreaterOrEqual(t, reference.readFileCalls, 1, "non-native images must continue through normal OS detection")
+}
+
+// writeFrontendReport writes a Trivy report for linux/amd64 with one finding,
+// installed at 1.0.0, and returns its path.
+func writeFrontendReport(t *testing.T, name, class, pkgType, fixedVersion string) string {
+	t.Helper()
+	report := fmt.Sprintf(`{"SchemaVersion":2,"ArtifactName":"example.com/app:1","ArtifactType":"container_image",
+		"Metadata":{"OS":{"Family":"alpine","Name":"3.23.0"},"ImageConfig":{"architecture":"amd64","os":"linux"}},
+		"Results":[{"Class":%q,"Type":%q,"Vulnerabilities":[
+			{"VulnerabilityID":"CVE-1","PkgName":"pkg","InstalledVersion":"1.0.0","FixedVersion":%q}]}]}`, class, pkgType, fixedVersion)
+	file := filepath.Join(t.TempDir(), name)
+	require.NoError(t, os.WriteFile(file, []byte(report), 0o600))
+	return file
+}
+
+// A report without OS updates needs no OS package manager, so the image may
+// have no /etc/os-release. A finding that no allowed version fixes leaves
+// nothing to install.
+func TestBuildPatchedImageLibraryReportNeedsNoOSRelease(t *testing.T) {
+	reference := &frontendStatePathReference{
+		statErr: status.Error(codes.NotFound, "missing manifest"),
+		readErr: status.Error(codes.NotFound, "missing os-release"),
+	}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+
+	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{
+		Image:    "example.com/app:1",
+		Report:   writeFrontendReport(t, "report.json", utils.LangPackages, utils.PythonPackages, "2.0.0"),
+		Scanner:  "trivy",
+		PkgTypes: utils.PkgTypeLibrary,
+	}, nil)
+	require.NoError(t, err)
+	assert.Zero(t, reference.readFileCalls)
+}
+
+// Every report in a directory is used for the platform it declares, including
+// a single one whose name says nothing about a platform.
+func TestBuildReportDirectoryWithPlainFileName(t *testing.T) {
+	reference := &frontendStatePathReference{statErr: status.Error(codes.NotFound, "missing manifest")}
+	result := gwclient.NewResult()
+	result.SetRef(reference)
+	report := writeFrontendReport(t, "report.json", utils.LangPackages, utils.PythonPackages, "2.0.0")
+	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
+
+	got, err := frontend.buildFromOptions(t.Context(), &types.Options{
+		Image: "example.com/app:1", Report: filepath.Dir(report), Scanner: "trivy", PkgTypes: utils.PkgTypeLibrary,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, got.Refs, "linux/amd64")
 }
 
 func TestExplicitNativeChiselOSInfo(t *testing.T) {
@@ -711,6 +776,7 @@ func TestRejectTargetedNativeChiselState(t *testing.T) {
 
 type frontendInstallManager struct {
 	state          *llb.State
+	errored        []string
 	err            error
 	calls          int
 	gotManifest    *unversioned.UpdateManifest
@@ -725,7 +791,7 @@ func (m *frontendInstallManager) InstallUpdates(
 	m.calls++
 	m.gotManifest = manifest
 	m.gotIgnoreError = ignoreErrors
-	return m.state, nil, m.err
+	return m.state, m.errored, m.err
 }
 
 func (m *frontendInstallManager) GetPackageType() string {
@@ -790,6 +856,21 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		requireFrontendStateEqual(t, &suppliedState, &state)
 	})
 
+	t.Run("findings without an allowed fix install nothing", func(t *testing.T) {
+		manager := &frontendInstallManager{err: fmt.Errorf("must not be called")}
+		unfixable := &unversioned.UpdateManifest{
+			OSUpdates:   unversioned.UpdatePackages{{Name: "libc6"}},
+			LangUpdates: unversioned.LangUpdatePackages{{Name: "requests", Type: utils.PythonPackages}},
+		}
+
+		state, installed, err := installFrontendUpdates(t.Context(), config, manager, unfixable, "", "", false)
+
+		require.NoError(t, err)
+		assert.False(t, installed)
+		assert.Zero(t, manager.calls)
+		requireFrontendStateEqual(t, &suppliedState, &state)
+	})
+
 	report := &unversioned.UpdateManifest{
 		OSUpdates: unversioned.UpdatePackages{{Name: "libc6", FixedVersion: "1.2.3"}},
 	}
@@ -808,9 +889,12 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 	})
 
 	t.Run("ignore-errors returns supplied image for unrelated failures", func(t *testing.T) {
-		manager := &frontendInstallManager{err: installErr}
+		client := &frontendMetadataTestClient{result: gwclient.NewResult()}
+		withClient := *config
+		withClient.Client = client
+		manager := &frontendInstallManager{err: installErr} // names no package
 
-		state, installed, err := installFrontendUpdates(t.Context(), config, manager, report, "", "", true)
+		state, installed, err := installFrontendUpdates(t.Context(), &withClient, manager, report, "", "", true)
 
 		require.NoError(t, err)
 		assert.False(t, installed)
@@ -818,6 +902,24 @@ func TestInstallFrontendUpdatesPreservesReportAndIgnoreErrorsBehavior(t *testing
 		assert.Same(t, report, manager.gotManifest)
 		assert.True(t, manager.gotIgnoreError)
 		requireFrontendStateEqual(t, &suppliedState, &state)
+		require.Len(t, client.warnings, 1)
+		assert.Contains(t, client.warnings[0], "The image is not patched: none of the reported fixes could be applied: libc6")
+	})
+
+	t.Run("ignore-errors returns supplied image if no fix is verified", func(t *testing.T) {
+		client := &frontendMetadataTestClient{result: gwclient.NewResult()}
+		withClient := *config
+		withClient.Client = client
+		candidate := llb.Image("example.com/candidate")
+		manager := &frontendInstallManager{state: &candidate, errored: []string{"libc6"}}
+
+		state, installed, err := installFrontendUpdates(t.Context(), &withClient, manager, report, "", "", true)
+
+		require.NoError(t, err)
+		assert.False(t, installed)
+		requireFrontendStateEqual(t, &suppliedState, &state)
+		require.Len(t, client.warnings, 1)
+		assert.Contains(t, client.warnings[0], "The image is not patched: none of the reported fixes could be applied: libc6")
 	})
 
 	t.Run("an update that changes nothing is not installed", func(t *testing.T) {
@@ -841,6 +943,7 @@ func TestInstallFrontendUpdatesLibraryOnlyReport(t *testing.T) {
 	baseState := llb.Scratch().File(llb.Mkfile("/base", 0o644, []byte("base")))
 	suppliedState := llb.Scratch().File(llb.Mkfile("/supplied", 0o644, []byte("supplied")))
 	config := &copabuildkit.Config{
+		Client:            &frontendMetadataTestClient{result: gwclient.NewResult()},
 		ImageState:        baseState,
 		PatchedConfigData: []byte(`{"config":{}}`),
 		PatchedImageState: suppliedState,
@@ -1258,6 +1361,8 @@ func TestBuildMultiarchKeepsPlatformNoReportDescribes(t *testing.T) {
 				Image: "example.com/app:patched", Report: reports, Scanner: "trivy", Platforms: []string{"linux/amd64"},
 			})
 			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image for linux/amd64 is not patched")
 
 			supplied := "example.com/app@" + digest.FromString("example.com/app:patched").String()
 			require.NotEmpty(t, client.resolved)
@@ -1392,11 +1497,61 @@ func TestBuildPatchedImageRefusesCoveredPlatformMismatch(t *testing.T) {
 	result.SetRef(reference)
 	frontend := &Frontend{client: &frontendMetadataTestClient{result: result}}
 	report := filepath.Join(t.TempDir(), "linux-arm64.json")
-	require.NoError(t, os.WriteFile(report, []byte(`{}`), 0o600))
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"alpine","Name":"3.23"}},"Results":[{"Class":"os-pkgs","Type":"alpine"}]}`), 0o600))
 	platform := ocispecs.Platform{OS: osLinux, Architecture: "arm64"}
 
 	_, err := frontend.buildPatchedImage(t.Context(), &types.Options{Image: "example.com/app:latest", Report: report, Scanner: "trivy"}, &platform)
 	require.ErrorContains(t, err, "has no linux/arm64 image; it is linux/amd64")
+}
+
+// A report whose only fix is skipped leaves the image unpatched, which must not
+// look like a patched image unless errors are ignored.
+func TestFrontendReportsUnappliedFixes(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"example.com/app:1","Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
+		`"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app","Vulnerabilities":[{"VulnerabilityID":"CVE-1","PkgName":"stdlib","InstalledVersion":"1.24.0","FixedVersion":"1.24.1"}]}]}`), 0o600))
+	for _, ignoreErrors := range []bool{false, true} {
+		result := gwclient.NewResult()
+		result.SetRef(&frontendStatePathReference{
+			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
+		})
+		client := &frontendMetadataTestClient{result: result}
+		front := &Frontend{client: client}
+		_, err := front.buildFromOptions(t.Context(), &types.Options{
+			Image: "example.com/app:1", Report: report, Scanner: "trivy", PkgTypes: utils.PkgTypeLibrary, IgnoreError: ignoreErrors,
+		})
+		if ignoreErrors {
+			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image is not patched")
+			continue
+		}
+		require.ErrorIs(t, err, common.ErrNothingApplied)
+		require.ErrorContains(t, err, "could be applied: stdlib")
+	}
+}
+
+// A report without a result for the selected packages does not make them current.
+func TestFrontendRejectsReportWithoutOSScan(t *testing.T) {
+	for _, ignoreErrors := range []bool{false, true} {
+		result := gwclient.NewResult()
+		result.SetRef(&frontendStatePathReference{
+			statErr: status.Error(codes.NotFound, "missing manifest"), readErr: status.Error(codes.NotFound, "missing os-release"),
+		})
+		client := &frontendMetadataTestClient{result: result}
+		front := &Frontend{client: client}
+		_, err := front.buildFromOptions(t.Context(), &types.Options{
+			Image: "example.com/app:1", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+			Scanner: "trivy", PkgTypes: utils.PkgTypeOS, IgnoreError: ignoreErrors,
+		})
+		if ignoreErrors {
+			require.NoError(t, err)
+			require.Len(t, client.warnings, 1)
+			assert.Contains(t, client.warnings[0], "The image is not patched")
+			continue
+		}
+		require.ErrorContains(t, err, "no results for OS packages")
+	}
 }
 
 func TestVerifySuppliedPlatform(t *testing.T) {
