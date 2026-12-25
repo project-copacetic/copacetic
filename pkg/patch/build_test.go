@@ -381,6 +381,9 @@ func TestValidateSourcePolicyRegexSelector(t *testing.T) {
 		`docker-image://docker.io/library/almalinux:9|docker-image://docker.io/library/debian:12`:   false,
 		`docker-image://docker.io/library/(almalinux|debian):.*`:                                    false,
 		`docker-image://.*`: false,
+		`^docker-image://docker\.io/library/almalinux?:9$`: false,
+		`docker-image://docker.io/library/almalinux`:       false,
+		`almalinux:9`: false,
 	} {
 		t.Run(selector, func(t *testing.T) {
 			err := validateSourcePolicy(&sourcepolicy.Policy{Rules: []*sourcepolicy.Rule{{

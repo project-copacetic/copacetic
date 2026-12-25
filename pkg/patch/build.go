@@ -220,11 +220,18 @@ func selectorDistro(selector *sourcepolicy.Selector) string {
 	if selector.GetMatchType() != sourcepolicy.MatchType_REGEX {
 		return sourcePolicyDistro(identifier)
 	}
-	// An alternative can match another distribution, whatever group it is in.
+	// Accept only alternatives that spell the whole repository out, because a pattern in
+	// it can match another one.
 	distro := ""
 	for i, alternative := range strings.Split(identifier, "|") {
 		// Without the escapes and the anchor, it reads like an image reference.
 		alternative = strings.TrimPrefix(strings.ReplaceAll(alternative, `\`, ""), "^")
+		slash := strings.LastIndex(alternative, "/")
+		repository, _, tagged := strings.Cut(alternative[slash+1:], ":")
+		repository = alternative[:slash+1] + repository
+		if !tagged || !strings.HasPrefix(repository, "docker-image://") || strings.ContainsAny(repository, "*+?()[]{}$^") {
+			return ""
+		}
 		name := sourcePolicyDistro(alternative)
 		if name == "" || (i > 0 && name != distro) {
 			return ""
