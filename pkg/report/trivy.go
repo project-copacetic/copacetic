@@ -401,13 +401,15 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	return &updates, nil
 }
 
+// nameSeparators are alike in the names of Python packages, however many there are.
+var nameSeparators = regexp.MustCompile(`[-_.]+`)
+
 // otherInstalledVersions returns the packages without a fix that have the name of an
 // update, in another installed version, once each. The update could replace them if they
 // are in the same place, which only the package manager for the language can tell.
 func otherInstalledVersions(updates, withoutFix []unversioned.UpdatePackage) []unversioned.UpdatePackage {
-	// Python treats these characters alike.
 	name := func(u *unversioned.UpdatePackage) string {
-		return u.Type + "\x00" + strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(u.Name))
+		return u.Type + "\x00" + nameSeparators.ReplaceAllString(strings.ToLower(u.Name), "-")
 	}
 	installed := make(map[string][]string)
 	for i := range updates {
@@ -418,8 +420,8 @@ func otherInstalledVersions(updates, withoutFix []unversioned.UpdatePackage) []u
 	var others []unversioned.UpdatePackage
 	for i := range withoutFix {
 		u := &withoutFix[i]
-		versions := installed[name(u)]
-		if len(versions) > 0 && !slices.Contains(versions, u.InstalledVersion) && !slices.Contains(others, *u) {
+		differs := slices.ContainsFunc(installed[name(u)], func(version string) bool { return version != u.InstalledVersion })
+		if differs && !slices.Contains(others, *u) {
 			others = append(others, *u)
 		}
 	}

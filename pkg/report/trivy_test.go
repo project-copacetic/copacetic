@@ -1553,8 +1553,10 @@ func TestOtherInstalledVersionsWithoutFixAreKept(t *testing.T) {
 		require.Equal(t, 2*len(results), manifest.LibrarySummary.Total)
 		return got
 	}
-	assert.ElementsMatch(t, []string{"my-lib 1.2.3 1.2.4 ", "my-lib 1.2.3 1.2.4 ", "My_Lib 2.0.0  "},
-		rows(result("Python", utils.PythonPackages, "my-lib", "1.2.3", "1.2.4"), result("Python", utils.PythonPackages, "My_Lib", "2.0.0", "")))
+	assert.ElementsMatch(t, []string{"my-lib 1.2.3 1.2.4 ", "my-lib 1.2.3 1.2.4 ", "My__Lib 2.0.0  "},
+		rows(result("Python", utils.PythonPackages, "my-lib", "1.2.3", "1.2.4"), result("Python", utils.PythonPackages, "My__Lib", "2.0.0", "")))
+	assert.Contains(t, rows(result("a", utils.DotNetPackages, "lib", "1.2.3", "1.2.4"), result("a", utils.DotNetPackages, "lib", "2.0.0", ""),
+		result("b", utils.DotNetPackages, "lib", "2.0.0", "2.0.7")), "lib 2.0.0  a", "another place has a fix for the same version")
 	assert.ElementsMatch(t, []string{"Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 2.0.0  app/App.deps.json"},
 		rows(result("app/App.deps.json", utils.DotNetPackages, "Lib", "1.2.3", "1.2.4"), result("app/App.deps.json", utils.DotNetPackages, "Lib", "2.0.0", "")))
 	assert.Empty(t, rows(result("Python", utils.PythonPackages, "lib", "1.0.0", ""), result("Python", utils.PythonPackages, "lib", "2.0.0", "")), "no attempt without a fix")
