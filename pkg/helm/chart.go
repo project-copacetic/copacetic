@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -162,8 +163,56 @@ var RenderChart = func(ctx context.Context, ch *Chart) (string, error) {
 	return string(output), nil
 }
 
-// DiscoverChartImages renders and extracts all container images from a chart.
-func DiscoverChartImages(ctx context.Context, ch *Chart, overrides map[string]OverrideSpec) ([]ChartImage, error) {
+// RenderWrapperChart renders a chart made by BuildPatchedChart, with its
+// embedded original chart, as it will be published.
+var RenderWrapperChart = func(ctx context.Context, ch *Chart) (string, error) {
+	tmpDir, err := utils.MkdirTemp("copa-helm-verify-*")
+	if err != nil {
+		return "", fmt.Errorf("create wrapper chart render directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	chartDir := filepath.Join(tmpDir, ch.Metadata.Name)
+	if err := writeChartDirectory(chartDir, ch); err != nil {
+		return "", err
+	}
+	output, err := RunHelm(ctx, "template", ch.Metadata.Name, chartDir, "--include-crds")
+	if err != nil {
+		return "", fmt.Errorf("render wrapper chart %q: %w", ch.Metadata.Name, err)
+	}
+	return string(output), nil
+}
+
+// VerifyWrapperImages renders the wrapper chart and fails unless it deploys
+// exactly the expected images. Values paths are detected from the values alone,
+// so only the rendered result shows that every image was replaced.
+func VerifyWrapperImages(ctx context.Context, wrapper *Chart, expected []ChartImage) error {
+	rendered, err := RenderWrapperChart(ctx, wrapper)
+	if err != nil {
+		return err
+	}
+	images, err := ExtractImages(rendered)
+	if err != nil {
+		return fmt.Errorf("extract images from wrapper chart %q: %w", wrapper.Metadata.Name, err)
+	}
+	want, got := imageNames(expected), imageNames(images)
+	if slices.Equal(want, got) {
+		return nil
+	}
+	return fmt.Errorf("the patched values do not reach every image: wrapper chart %q deploys [%s], expected [%s]; set overrides.valuePath",
+		wrapper.Metadata.Name, strings.Join(got, ", "), strings.Join(want, ", "))
+}
+
+func imageNames(images []ChartImage) []string {
+	names := make([]string, len(images))
+	for i, image := range images {
+		names[i] = CanonicalRepository(image.Repository) + ":" + image.Tag
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// DiscoverChartImages renders a chart and extracts all its container images.
+func DiscoverChartImages(ctx context.Context, ch *Chart) ([]ChartImage, error) {
 	rendered, err := RenderChart(ctx, ch)
 	if err != nil {
 		return nil, err
@@ -172,5 +221,5 @@ func DiscoverChartImages(ctx context.Context, ch *Chart, overrides map[string]Ov
 	if err != nil {
 		return nil, fmt.Errorf("extract images from chart %q: %w", ch.Metadata.Name, err)
 	}
-	return ApplyOverrides(images, overrides), nil
+	return images, nil
 }

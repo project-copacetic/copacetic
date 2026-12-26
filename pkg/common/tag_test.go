@@ -1,6 +1,7 @@
 package common
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/distribution/reference"
@@ -192,6 +193,27 @@ func TestResolvePatchedImageName(t *testing.T) {
 			explicitTag: "UPPERCASE:invalid",
 			wantErr:     true,
 			errContains: "failed to parse explicit reference",
+		},
+		{
+			name:        "Explicit reference without a tag is not a tag",
+			imageRef:    "nginx:1.25",
+			explicitTag: "example.com/team/app",
+			wantErr:     true,
+			errContains: "is not a valid tag",
+		},
+		{
+			name:        "Invalid suffix",
+			imageRef:    "nginx:1.25",
+			suffix:      "team/app",
+			wantErr:     true,
+			errContains: "is not valid",
+		},
+		{
+			name:        "Explicit reference with a digest",
+			imageRef:    "myimage:v1.0",
+			explicitTag: "example.com/app:release@sha256:" + strings.Repeat("a", 64),
+			wantErr:     true,
+			errContains: "has a digest",
 		},
 		{
 			name:        "Explicit reference does not contain a tag",

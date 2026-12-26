@@ -17,6 +17,7 @@ import (
 )
 
 type pacmanManager struct {
+	appliedRecord
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -139,6 +140,7 @@ func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversion
 		return nil, nil, err
 	}
 
+	pm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
@@ -174,10 +176,12 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 
-		_, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker)
-		if err != nil {
+		if err := requireUpdatesMarker(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker); err != nil {
+			if !errors.Is(err, types.ErrNoUpdatesFound) {
+				return nil, nil, fmt.Errorf("failed while checking for available pacman updates: %w", err)
+			}
 			log.Info("No upgradable packages found for this image.")
-			return nil, nil, types.ErrNoUpdatesFound
+			return nil, nil, err
 		}
 	}
 
@@ -216,18 +220,9 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 			return nil, nil, err
 		}
 	} else {
-		installCmd := `output=$(/usr/bin/pacman -Su --noconfirm 2>&1); if [ $? -ne 0 ]; then echo "$output" >> error_log.txt; fi`
-		pacmanInstalled = pacmanUpdated.Run(
-			buildkit.Sh(installCmd),
-			llb.WithProxy(utils.GetProxy()),
-			llb.WithCustomName("Upgrading all packages"),
-		).Root()
-
-		if !ignoreErrors {
-			pacmanInstalled = pacmanInstalled.Run(
-				buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-				llb.WithCustomName("Validating package updates"),
-			).Root()
+		pacmanInstalled, err = upgradeAll(ctx, pm.config.Client, &pacmanUpdated, "/usr/bin/pacman -Su --noconfirm", ignoreErrors)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 

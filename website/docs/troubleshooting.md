@@ -30,7 +30,7 @@ When using [bulk image patching](./bulk-image-patching.md) with `--push` and `-r
 **Registry Access**
 - Skip detection queries the registry for existing patched tags
 - Ensure Copa has read access to the target registry
-- Registry errors trigger fail-open behavior (proceeds with patching)
+- With `--push`, an image fails if its target repository exists but its tags cannot be listed, because a push could overwrite an existing patched tag
 
 **Scan Workflow**
 ```bash
@@ -61,6 +61,14 @@ images:
       list: ["v8.2.1"]
 ```
 - With `target.registry` set, Copa queries the correct registry for existing patched tags and matches reports correctly
+
+## Patching without a report fails because a package repository is unavailable
+
+Without a report, Copa asks the image's package manager whether updates are available. If it finds none but could not reach every enabled repository, including one configured with `skip_if_unavailable`, Copa cannot tell whether the image is up to date and stops with an error. The same happens if updates are available that the package manager does not install, for example because of a dependency conflict, in an image without its own package manager. The build output shows the repository that failed.
+
+Check that BuildKit can reach the repositories, for example through a proxy, that the image has current CA certificates, and that its release is still published. Fix or disable a repository that no longer exists before patching.
+
+If installing updates fails, `--ignore-errors` keeps the image as the package manager left it. Copa then logs a warning with the package manager's output, and the image may still contain outdated packages.
 
 ## Getting `downloaded package ... version ... lower than required ... for update` error when trying to patch an image
 

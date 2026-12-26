@@ -89,6 +89,10 @@ Azure Linux based images will use `ghcr.io/project-copacetic/copacetic/azurelinu
 
 These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0`
 
+Amazon Linux images without package-management tools use `amazonlinux:<major version>`.
+For Amazon Linux 2023, Copa installs updates from the `latest` release, because
+the repositories of a dated release never receive any.
+
 Fedora images without package-management tools use `fedora:<version>` for the
 chroot update operation. Copa reads repository definitions from the target
 image, including Fedora 45's `/usr/share/dnf5/repos.d`, rather than the tooling
@@ -220,9 +224,9 @@ Copa uses vulnerability reports you provide to decide whether re-patching is nee
      - Report not found (no matching `ArtifactName`) → proceeds with patching (fail-open)
    - If `-r` not provided: Always proceeds with patching
 
-**Important**: The vulnerability report only determines whether to re-patch, not what to patch. When patching occurs, Copa still applies comprehensive updates to all packages (not selective patching based on specific CVEs).
+**Important**: The vulnerability report of a patched image only determines whether to re-patch, not what to patch. When patching occurs, Copa still applies comprehensive updates to all OS packages (not selective patching based on specific CVEs), unless you also provide a [report of the source image](./bulk-image-patching.md#reports-of-source-images).
 
-If Copa cannot complete the report check (e.g., no matching report, parse error, registry errors), it defaults to patching (fail-open behavior) to ensure scheduled jobs don't fail silently. See [troubleshooting](./troubleshooting.md#bulk-patching-images-not-being-skipped) for more details.
+If Copa cannot complete the report check (e.g., no matching report, parse error), it defaults to patching (fail-open behavior) to ensure scheduled jobs don't fail silently. See [troubleshooting](./troubleshooting.md#bulk-patching-images-not-being-skipped) for more details.
 
 ### Scanner Agnostic
 

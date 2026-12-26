@@ -116,6 +116,7 @@ func TestCreatePatchResultClassicStoreDescriptor(t *testing.T) {
 		{name: "classic store load"},
 		{name: "unknown store load", storeErr: errors.New("info unavailable")},
 		{name: "classic store push", push: true, wantDigest: identified},
+		{name: "containerd store push", keeps: true, push: true, wantDigest: identified},
 		{name: "containerd store without inspect descriptor", keeps: true, wantDigest: identified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,9 +130,12 @@ func TestCreatePatchResultClassicStoreDescriptor(t *testing.T) {
 			original, err := reference.ParseNormalizedNamed("registry.example.com/app:1.0")
 			require.NoError(t, err)
 			result, err := createPatchResultWithStates(t.Context(), original, "registry.example.com/app:1.0-patched-amd64",
-				&types.PatchPlatform{Platform: platform}, nil, imageloader.Docker, tc.push, &Result{Annotations: origin}, nil, nil)
+				&types.PatchPlatform{Platform: platform}, nil, imageloader.Docker, tc.push, &Result{
+					Annotations: origin,
+					exported:    &specs.Descriptor{MediaType: specs.MediaTypeImageManifest, Digest: identified, Size: 10},
+				}, nil, nil)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantDigest != "", lookups == 1, "a loaded classic-store image must not be identified by a registry lookup")
+			require.Equal(t, tc.wantDigest != "" && !tc.push, lookups == 1, "a loaded classic-store image must not be identified by a registry lookup")
 			require.NotNil(t, result.PatchedDesc)
 			require.Equal(t, tc.wantDigest, result.PatchedDesc.Digest)
 			require.Equal(t, &platform, result.PatchedDesc.Platform)
