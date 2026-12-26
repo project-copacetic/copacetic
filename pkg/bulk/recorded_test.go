@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The descriptor of an image in an index can leave out the platform.
+// An index can contain another index, and leave out the platform of an image.
 func TestRecordedBaseImagesOfIndex(t *testing.T) {
 	server := httptest.NewServer(registry.New())
 	defer server.Close()
@@ -28,6 +28,7 @@ func TestRecordedBaseImagesOfIndex(t *testing.T) {
 		child("team-a/redis:7.0", &v1.Platform{OS: "linux", Architecture: "amd64"}),
 		child("team-b/redis:7.0", nil),
 		child("team-c/redis:7.0", &v1.Platform{Architecture: "arm64"}),
+		mutate.IndexAddendum{Add: mutate.AppendManifests(empty.Index, child("team-d/redis:7.0", nil))},
 		child("an attestation", &v1.Platform{OS: "unknown", Architecture: "unknown"}),
 	)
 	image := strings.TrimPrefix(server.URL, "http://") + "/me/redis:7.0-patched"
@@ -37,5 +38,5 @@ func TestRecordedBaseImagesOfIndex(t *testing.T) {
 
 	recorded, err := recordedBaseImages(t.Context(), image)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"team-a/redis:7.0", "team-b/redis:7.0", "team-c/redis:7.0"}, recorded)
+	assert.Equal(t, []string{"team-a/redis:7.0", "team-b/redis:7.0", "team-c/redis:7.0", "team-d/redis:7.0"}, recorded)
 }

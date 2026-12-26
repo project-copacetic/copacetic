@@ -184,6 +184,39 @@ func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) 
 	}), nil
 }
 
+// linuxImages returns the images of an index and of the indexes in it, except those for
+// another operating system than Linux. Copa makes only Linux images, and a child does not
+// have to name its platform.
+func linuxImages(index v1.ImageIndex) ([]v1.Image, error) {
+	manifest, err := index.IndexManifest()
+	if err != nil {
+		return nil, err
+	}
+	var images []v1.Image
+	for i := range manifest.Manifests {
+		child := &manifest.Manifests[i]
+		switch {
+		case child.MediaType.IsIndex():
+			nested, err := index.ImageIndex(child.Digest)
+			if err != nil {
+				return nil, err
+			}
+			below, err := linuxImages(nested)
+			if err != nil {
+				return nil, err
+			}
+			images = append(images, below...)
+		case child.MediaType.IsImage() && (child.Platform == nil || child.Platform.OS == "" || child.Platform.OS == linuxOS):
+			img, err := index.Image(child.Digest)
+			if err != nil {
+				return nil, err
+			}
+			images = append(images, img)
+		}
+	}
+	return images, nil
+}
+
 // recordedBaseImages reads the BaseImage labels, in which Copa records the
 // source of a patched image, from every platform of an image. It can be
 // overridden in tests.
@@ -202,21 +235,8 @@ var recordedBaseImages = func(ctx context.Context, image string) ([]string, erro
 		if err != nil {
 			return nil, err
 		}
-		manifest, err := index.IndexManifest()
-		if err != nil {
+		if images, err = linuxImages(index); err != nil {
 			return nil, err
-		}
-		for i := range manifest.Manifests {
-			child := &manifest.Manifests[i]
-			// Copa makes only Linux images. A child does not have to name its platform.
-			if !child.MediaType.IsImage() || (child.Platform != nil && child.Platform.OS != "" && child.Platform.OS != linuxOS) {
-				continue
-			}
-			img, err := index.Image(child.Digest)
-			if err != nil {
-				return nil, err
-			}
-			images = append(images, img)
 		}
 	} else {
 		img, err := desc.Image()
