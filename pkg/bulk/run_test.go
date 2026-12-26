@@ -335,6 +335,7 @@ func TestBulkDoesNotSkipForAnotherSourcesImage(t *testing.T) {
 		{suffix: "-patched", recorded: "team-b/redis:7.0"},
 		{suffix: "-patched", recorded: "docker.io/team-a/redis" + byDigest, skipped: true},
 		{suffix: "-patched", recorded: "team-b/redis" + byDigest},
+		{suffix: "-patched", recorded: "team-a/redis"}, // is team-a/redis:latest
 	} {
 		t.Run(tt.suffix+" "+tt.recorded, func(t *testing.T) {
 			existing := "7.0" + tt.suffix

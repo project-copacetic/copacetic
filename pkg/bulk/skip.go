@@ -176,7 +176,7 @@ func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) 
 		if err != nil {
 			return true
 		}
-		tagged, ok := named.(reference.Tagged)
+		tagged, ok := reference.TagNameOnly(named).(reference.Tagged) // No tag and no digest means "latest".
 		if !ok {
 			return j.sharesTagNames() || helm.CanonicalRepository(named.Name()) != helm.CanonicalRepository(j.source.repo)
 		}
