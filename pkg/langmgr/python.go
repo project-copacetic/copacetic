@@ -2,6 +2,7 @@ package langmgr
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -393,6 +394,18 @@ func filterPythonPackages(langUpdates unversioned.LangUpdatePackages) unversione
 	return pythonPackages
 }
 
+// splitAmbiguousPythonUpdates applies splitAmbiguousUpdates to where pip installs.
+func splitAmbiguousPythonUpdates(updates unversioned.LangUpdatePackages) (distinct, ambiguous unversioned.LangUpdatePackages) {
+	return splitAmbiguousUpdates(updates, isLessThanPythonVersion, func(u *unversioned.UpdatePackage) string {
+		location := u.PkgPath
+		if !isNestedSitePackage(location) {
+			// The metadata directories of two versions are next to each other.
+			location = cmp.Or(explicitSitePackagesTargetDir(location), location)
+		}
+		return normalizePythonPackageName(u.Name) + "\x00" + location
+	})
+}
+
 func (pm *pythonManager) InstallUpdates(
 	ctx context.Context,
 	currentState *llb.State,
@@ -410,6 +423,18 @@ func (pm *pythonManager) InstallUpdates(
 		return currentState, []string{}, nil
 	}
 
+	pythonUpdates, ambiguous := splitAmbiguousPythonUpdates(pythonUpdates)
+	for i := range ambiguous {
+		u := &ambiguous[i]
+		if u.FixedVersion == "" {
+			continue // There is nothing to apply.
+		}
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, ambiguousUpdateReason)
+		pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, ambiguousUpdateReason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	pythonComparer := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(pythonUpdates, pythonComparer, ignoreErrors)
 	if err != nil {
@@ -422,7 +447,7 @@ func (pm *pythonManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Python update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique pips: %v", updatesToAttempt)
 

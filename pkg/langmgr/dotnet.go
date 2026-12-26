@@ -7,10 +7,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Masterminds/semver"
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -139,60 +139,14 @@ func isValidDotnetVersion(v string) bool {
 	return validNuGetVersionPattern.MatchString(v)
 }
 
-// isLessThanDotnetVersion compares two NuGet version strings.
-// It returns true if v1 is less than v2.
-// For 4-part versions (Major.Minor.Patch.Revision), falls back to semver comparison
-// of the first 3 parts if semver parsing fails.
+// isLessThanDotnetVersion returns true if v1 is less than v2 by the rules of NuGet, as in
+// the selection of the fixed version.
 func isLessThanDotnetVersion(v1, v2 string) bool {
-	// Try standard semver comparison first
-	ver1, err1 := semver.NewVersion(v1)
-	ver2, err2 := semver.NewVersion(v2)
-	if err1 == nil && err2 == nil {
-		return ver1.LessThan(ver2)
-	}
-
-	// For 4-part NuGet versions, parse manually and compare
-	parts1 := parseNuGetVersionParts(v1)
-	parts2 := parseNuGetVersionParts(v2)
-	if parts1 == nil || parts2 == nil {
+	order, ok := report.CompareVersions(utils.DotNetPackages, v1, v2)
+	if !ok {
 		log.Warnf("Error parsing .NET version for comparison: '%s' vs '%s'", v1, v2)
-		return false
 	}
-
-	// Compare each numeric part
-	for i := 0; i < 4; i++ {
-		if parts1[i] < parts2[i] {
-			return true
-		}
-		if parts1[i] > parts2[i] {
-			return false
-		}
-	}
-	return false // versions are equal
-}
-
-// parseNuGetVersionParts extracts the numeric parts from a NuGet version string.
-// Returns [Major, Minor, Patch, Revision] or nil if parsing fails.
-func parseNuGetVersionParts(v string) []int {
-	// Strip prerelease and build metadata
-	if idx := strings.IndexAny(v, "-+"); idx != -1 {
-		v = v[:idx]
-	}
-
-	parts := strings.Split(v, ".")
-	if len(parts) < 3 || len(parts) > 4 {
-		return nil
-	}
-
-	result := make([]int, 4)
-	for i, p := range parts {
-		var num int
-		if _, err := fmt.Sscanf(p, "%d", &num); err != nil {
-			return nil
-		}
-		result[i] = num
-	}
-	return result
+	return ok && order < 0
 }
 
 func (dnm *dotnetManager) InstallUpdates(
@@ -220,6 +174,21 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Debugf("Found %d .NET packages to process: %v", len(dotnetUpdates), dotnetUpdates)
 
+	// An application has one version of a package.
+	dotnetUpdates, ambiguous := splitAmbiguousUpdates(dotnetUpdates, isLessThanDotnetVersion, func(u *unversioned.UpdatePackage) string {
+		return strings.ToLower(u.Name) + "\x00" + strings.TrimPrefix(u.PkgPath, "/")
+	})
+	for i := range ambiguous {
+		u := &ambiguous[i]
+		if u.FixedVersion == "" {
+			continue // There is nothing to apply.
+		}
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, ambiguousUpdateReason)
+		dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, ambiguousUpdateReason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	dotnetComparer := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(dotnetUpdates, dotnetComparer, ignoreErrors)
 	if err != nil {
@@ -232,7 +201,7 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No .NET update packages were specified to apply.")
-		return imageState, []string{}, nil
+		return imageState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 

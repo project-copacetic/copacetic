@@ -525,3 +525,53 @@ func TestPathlessDotnetDiscovery(t *testing.T) {
 		}
 	}
 }
+
+// An application has one version of a package, so two reported ones must not become one update.
+func TestDotnetVersionsOfOneApplicationAreNotMerged(t *testing.T) {
+	row := func(name, installed, fixed string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: name, Type: utils.DotNetPackages, InstalledVersion: installed, FixedVersion: fixed, PkgPath: "app/App.deps.json"}
+	}
+	dnm := &dotnetManager{}
+	state := llb.Scratch()
+	got, unpatched, err := dnm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+		row("Lib", "1.2.3", "1.2.4"), row("lib", "2.0.0", "2.0.7"), row("Newer", "1.2.3", "1.2.4"), row("Newer", "2.0.0", ""),
+	}}, false)
+	require.NoError(t, err)
+	assert.Same(t, &state, got)
+	assert.ElementsMatch(t, []string{"Lib", "lib", "Newer"}, unpatched)
+	require.Len(t, dnm.targetOutcomes, 3)
+	for _, outcome := range dnm.targetOutcomes {
+		assert.Equal(t, unversioned.TargetStatusSkipped, outcome.Status)
+	}
+}
+
+func TestEquivalentFixesAreNotAmbiguous(t *testing.T) {
+	row := func(installed, fixed string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "lib", InstalledVersion: installed, FixedVersion: fixed}
+	}
+	target := func(u *unversioned.UpdatePackage) string { return u.Name }
+	for _, tt := range []struct {
+		lessThan  func(string, string) bool
+		fixes     [2]string
+		ambiguous bool
+	}{
+		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.0"}, false},
+		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.1"}, true},
+		{isLessThanDotnetVersion, [2]string{"1.2.3.4-alpha.1", "1.2.3.4"}, true},
+		{isLessThanPythonVersion, [2]string{"1.2", "1.2.0"}, false},
+		{isLessThanPythonVersion, [2]string{"1.2", ""}, true},
+	} {
+		distinct, ambiguous := splitAmbiguousUpdates(unversioned.LangUpdatePackages{row("1.0", tt.fixes[0]), row("1.1", tt.fixes[1])}, tt.lessThan, target)
+		assert.Len(t, ambiguous, map[bool]int{true: 2}[tt.ambiguous], tt.fixes)
+		assert.Len(t, distinct, map[bool]int{false: 2}[tt.ambiguous], tt.fixes)
+	}
+}
+
+// The prerelease of a version with four parts does not have its fix.
+func TestDotnetPrereleaseIsNotItsRelease(t *testing.T) {
+	assert.True(t, isLessThanDotnetVersion("1.2.3.4-alpha.1", "1.2.3.4"))
+	assert.False(t, isLessThanDotnetVersion("1.2.3.4", "1.2.3.4-alpha.1"))
+	updates := unversioned.LangUpdatePackages{{Name: "Lib", InstalledVersion: "1.2.3.3", FixedVersion: "1.2.3.4"}}
+	require.Error(t, validateResolvedDotnetVersions(updates, map[string]string{"lib": "1.2.3.4-alpha.1"}))
+	require.NoError(t, validateResolvedDotnetVersions(updates, map[string]string{"lib": "1.2.3.4"}))
+}
