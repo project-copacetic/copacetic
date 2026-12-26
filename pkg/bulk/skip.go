@@ -208,7 +208,8 @@ var recordedBaseImages = func(ctx context.Context, image string) ([]string, erro
 		}
 		for i := range manifest.Manifests {
 			child := &manifest.Manifests[i]
-			if !child.MediaType.IsImage() || child.Platform == nil || child.Platform.OS != linuxOS {
+			// Copa makes only Linux images. A child does not have to name its platform.
+			if !child.MediaType.IsImage() || (child.Platform != nil && child.Platform.OS != "" && child.Platform.OS != linuxOS) {
 				continue
 			}
 			img, err := index.Image(child.Digest)
