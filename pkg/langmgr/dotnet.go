@@ -220,6 +220,21 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	log.Debugf("Found %d .NET packages to process: %v", len(dotnetUpdates), dotnetUpdates)
 
+	// An application has one version of a package.
+	dotnetUpdates, ambiguous := splitAmbiguousUpdates(dotnetUpdates, isLessThanDotnetVersion, func(u *unversioned.UpdatePackage) string {
+		return strings.ToLower(u.Name) + "\x00" + strings.TrimPrefix(u.PkgPath, "/")
+	})
+	for i := range ambiguous {
+		u := &ambiguous[i]
+		if u.FixedVersion == "" {
+			continue // There is nothing to apply.
+		}
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, ambiguousUpdateReason)
+		dnm.recordOutcome(u, "", unversioned.TargetStatusSkipped, ambiguousUpdateReason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	dotnetComparer := VersionComparer{isValidDotnetVersion, isLessThanDotnetVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(dotnetUpdates, dotnetComparer, ignoreErrors)
 	if err != nil {
@@ -232,7 +247,7 @@ func (dnm *dotnetManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No .NET update packages were specified to apply.")
-		return imageState, []string{}, nil
+		return imageState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 

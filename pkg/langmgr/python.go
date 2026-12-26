@@ -394,45 +394,16 @@ func filterPythonPackages(langUpdates unversioned.LangUpdatePackages) unversione
 	return pythonPackages
 }
 
-// splitAmbiguousPythonUpdates separates the packages that a report lists in several
-// installed versions where pip installs only one, if they do not all need the same fix.
-// That one can be a downgrade, or outside the patch level, for the others. An installed
-// version without a fix counts as well, since pip would replace it.
+// splitAmbiguousPythonUpdates applies splitAmbiguousUpdates to where pip installs.
 func splitAmbiguousPythonUpdates(updates unversioned.LangUpdatePackages) (distinct, ambiguous unversioned.LangUpdatePackages) {
-	key := func(u *unversioned.UpdatePackage) string {
+	return splitAmbiguousUpdates(updates, isLessThanPythonVersion, func(u *unversioned.UpdatePackage) string {
 		location := u.PkgPath
 		if !isNestedSitePackage(location) {
 			// The metadata directories of two versions are next to each other.
 			location = cmp.Or(explicitSitePackagesTargetDir(location), location)
 		}
 		return normalizePythonPackageName(u.Name) + "\x00" + location
-	}
-	fixes := make(map[string]map[string]string) // by package and installed version
-	for i := range updates {
-		u := &updates[i]
-		if u.InstalledVersion == "" {
-			continue
-		}
-		k := key(u)
-		if fixes[k] == nil {
-			fixes[k] = make(map[string]string)
-		}
-		if fix, seen := fixes[k][u.InstalledVersion]; !seen || fix == "" || (u.FixedVersion != "" && isLessThanPythonVersion(fix, u.FixedVersion)) {
-			fixes[k][u.InstalledVersion] = u.FixedVersion
-		}
-	}
-	for i := range updates {
-		different := make(map[string]bool)
-		for _, fix := range fixes[key(&updates[i])] {
-			different[fix] = true
-		}
-		if len(different) > 1 {
-			ambiguous = append(ambiguous, updates[i])
-		} else {
-			distinct = append(distinct, updates[i])
-		}
-	}
-	return distinct, ambiguous
+	})
 }
 
 func (pm *pythonManager) InstallUpdates(
@@ -458,9 +429,8 @@ func (pm *pythonManager) InstallUpdates(
 		if u.FixedVersion == "" {
 			continue // There is nothing to apply.
 		}
-		const reason = "the report has several installed versions with different fixes at the same location"
-		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, reason)
-		pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, ambiguousUpdateReason)
+		pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, ambiguousUpdateReason)
 		errPkgsReported = append(errPkgsReported, u.Name)
 	}
 	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)

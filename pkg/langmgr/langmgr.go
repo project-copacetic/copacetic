@@ -101,6 +101,44 @@ type VersionComparer struct {
 	LessThan func(string, string) bool
 }
 
+const ambiguousUpdateReason = "the report has several installed versions with different fixes at the same location"
+
+// splitAmbiguousUpdates separates the packages that a report lists in several installed
+// versions where only one gets installed, if they do not all need the same fix. That one
+// can be a downgrade, or outside the patch level, for the others. An installed version
+// without a fix counts as well, since it would be replaced. target identifies what is
+// installed together.
+func splitAmbiguousUpdates(
+	updates unversioned.LangUpdatePackages, lessThan func(v1, v2 string) bool, target func(*unversioned.UpdatePackage) string,
+) (distinct, ambiguous unversioned.LangUpdatePackages) {
+	fixes := make(map[string]map[string]string) // by target and installed version
+	for i := range updates {
+		u := &updates[i]
+		if u.InstalledVersion == "" {
+			continue
+		}
+		key := target(u)
+		if fixes[key] == nil {
+			fixes[key] = make(map[string]string)
+		}
+		if fix, seen := fixes[key][u.InstalledVersion]; !seen || fix == "" || (u.FixedVersion != "" && lessThan(fix, u.FixedVersion)) {
+			fixes[key][u.InstalledVersion] = u.FixedVersion
+		}
+	}
+	for i := range updates {
+		different := make(map[string]bool)
+		for _, fix := range fixes[target(&updates[i])] {
+			different[fix] = true
+		}
+		if len(different) > 1 {
+			ambiguous = append(ambiguous, updates[i])
+		} else {
+			distinct = append(distinct, updates[i])
+		}
+	}
+	return distinct, ambiguous
+}
+
 func GetUniqueLatestUpdates(
 	updates unversioned.LangUpdatePackages,
 	cmp VersionComparer,
