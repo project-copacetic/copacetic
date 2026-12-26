@@ -686,6 +686,11 @@ func TestParseManifestFile(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "Epochs",
+			input:    "zlib\t1.3-1\t1\t1\tv\t(none)\t1\tx86_64\t0\tz.src.rpm\nca\t3.0-2\t1\t1\tv\t(none)\t1\tnoarch\t1\tc.src.rpm\n",
+			expected: map[string]string{"zlib": "1.3-1", "ca": "1:3.0-2"},
+		},
+		{
 			name:     "Several instances of one architecture",
 			input:    "gpg-pubkey\t1-1\t1\t1\tv\t(none)\t0\t(none)\ngpg-pubkey\t2-1\t1\t1\tv\t(none)\t0\t(none)\n",
 			expected: map[string]string{"gpg-pubkey": "2-1"},

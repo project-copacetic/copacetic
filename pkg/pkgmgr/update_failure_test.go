@@ -615,20 +615,25 @@ func TestUpdateQueryFailureIsNotUpToDate(t *testing.T) {
 
 func TestRPMDistrolessSelectionFailsWhenRepositoriesAreUnavailable(t *testing.T) {
 	for _, tt := range []struct {
-		name, available, makecache string
-		updates, fails             bool
+		name, installed, available, makecache string
+		updates, fails                        bool
 	}{
 		{name: "updates", available: "2.0", makecache: "exit 1", updates: true},
-		{name: "current with an epoch", available: "1:1.0", makecache: "exit 0"},
+		{name: "current with an epoch", installed: "1:1.0", available: "1:1.0", makecache: "exit 0"},
+		{name: "epoch that tdnf does not print", installed: "1:1.0", available: "1.0", makecache: "exit 0"},
+		{name: "newer epoch", available: "1:1.0", makecache: "exit 0", updates: true},
 		{name: "current", available: "1.0", makecache: "echo Metadata cache created."},
 		{name: "repository unavailable", available: "1.0", makecache: "echo \"Error: Failed to synchronize cache for repo 'dead'\"", fails: true},
 		{name: "refresh failed", available: "1.0", makecache: "exit 1", fails: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.installed == "" {
+				tt.installed = "1.0"
+			}
 			client := updateAllClient(rpmUpdatesMarker, rpmIgnoredFailureLogPath, "")
 			rm := &rpmManager{
 				config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, osType: utils.OSTypeAzureLinux, osVersion: "3.0",
-				packageInfo: map[string]string{"zlib": "1.0"},
+				packageInfo: map[string]string{"zlib": tt.installed},
 			}
 			_, _, err := rm.unpackAndMergeUpdates(t.Context(), nil, "tool:image", testLinuxPlatform(), false)
 			require.NoError(t, err)

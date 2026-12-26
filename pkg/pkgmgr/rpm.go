@@ -35,12 +35,14 @@ const (
 	rpmManifestPath = "/var/lib/rpmmanifest"
 	rpmManifest1    = "container-manifest-1"
 	rpmManifest2    = "container-manifest-2"
-	// rpmManifestArchColumn is the position of the architecture in container-manifest-2:
-	// name, version-release, install time, build time, vendor, epoch, size, architecture.
-	rpmManifestArchColumn = 7
-	rpmManifestWildcard   = "container-manifest-*"
-	falseConst            = "false"
-	trueConst             = "true"
+	// Positions in container-manifest-2: name, version-release, install time, build time,
+	// vendor, epoch, size, architecture, epoch number, source package. Azure Linux images
+	// have "(none)" as the first epoch even of a package with one.
+	rpmManifestArchColumn     = 7
+	rpmManifestEpochNumColumn = 8
+	rpmManifestWildcard       = "container-manifest-*"
+	falseConst                = "false"
+	trueConst                 = "true"
 
 	resultQueryFormat = "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{ARCH}\n"
 )
@@ -584,6 +586,12 @@ func parseManifestFile(file string) (map[string]string, error) {
 				return nil, fmt.Errorf("package %s is installed for %s and %s, which is not supported for images without RPM tools", name, other, arch)
 			}
 			archs[name] = arch
+			// Like tdnf, name an epoch only if there is one.
+			if len(columns) > rpmManifestEpochNumColumn {
+				if epoch, err := strconv.Atoi(columns[rpmManifestEpochNumColumn]); err == nil && epoch > 0 {
+					version = fmt.Sprintf("%d:%s", epoch, version)
+				}
+			}
 		}
 		resultMap[name] = version
 		if !ok {
@@ -833,8 +841,9 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
                                     pkg_version=$(echo "$version" | sed 's/^"\(.*\)"$/\1/')
                                     latest_version=$(tdnf list available $pkg_name 2>/dev/null | grep $pkg_name | tail -n 1 | tr -s ' ' | cut -d ' ' -f 2)
 
-                                    # The package list of the image has no epochs.
-                                    if [ "${latest_version#*:}" != "$pkg_version" ]; then
+                                    # The tdnf of Mariner 2 does not print epochs.
+                                    case "$latest_version" in *:*) ;; *) pkg_version=${pkg_version#*:} ;; esac
+                                    if [ "$latest_version" != "$pkg_version" ]; then
                                         update_packages="$update_packages $pkg_name"
                                     fi
                                 done <<< "$(echo "$json_str" | tr -d '{}\n' | tr ',' '\n')"
@@ -876,7 +885,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 									pkg_name=$(echo "$package" | sed 's/^"\(.*\)"$/\1/')
 									pkg_version=$(echo "$version" | sed 's/^"\(.*\)"$/\1/')
 
-									packages_formatted="$packages_formatted $pkg_name-$pkg_version"
+									packages_formatted="$packages_formatted $pkg_name-${pkg_version#*:}" # without the epoch
 
 								done <<< "$(echo "$json_str" | tr -d '{}\n' | tr ',' '\n')"
 
