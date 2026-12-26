@@ -68,7 +68,7 @@ Without a report, Copa asks the image's package manager whether updates are avai
 
 Check that BuildKit can reach the repositories, for example through a proxy, that the image has current CA certificates, and that its release is still published. Fix or disable a repository that no longer exists before patching.
 
-If installing updates fails, `--ignore-errors` keeps the image as the package manager left it. Copa then logs a warning with the package manager's output, and the image may still contain outdated packages.
+If installing updates fails, `--ignore-errors` keeps the image as the package manager left it. Copa then logs a warning with the package manager's output, and the image may still contain outdated packages. Debian and Ubuntu images without their own package manager are an exception: a failed installation always stops the run, because nothing in the image could repair partly installed packages.
 
 ## Getting `downloaded package ... version ... lower than required ... for update` error when trying to patch an image
 
