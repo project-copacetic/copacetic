@@ -375,6 +375,16 @@ func TestSourcePolicySelectsTheInput(t *testing.T) {
 		assert.Equal(t, skipped, len(run.jobs) == 0, recorded)
 	}
 
+	// The report of the configured image does not describe what is patched.
+	for artifact, used := range map[string]bool{"r.io/app:1.0": false, "mirror.io/team/app:1.0": true} {
+		file := filepath.Join(t.TempDir(), "report.json")
+		writeReport(t, file, artifact, "amd64")
+		run := &fakeRun{platforms: map[string][]string{"mirror.io/team/app:1.0": {"amd64"}}}
+		run.install(t)
+		require.NoError(t, runBulk(t, config, &types.Options{Push: true, Report: file, Scanner: "trivy", PkgTypes: "os"}))
+		assert.Equal(t, used, run.jobs["r.io/app:1.0"].Report != "", artifact)
+	}
+
 	// Only the selected image has several platforms, whose tags must not replace others.
 	run := &fakeRun{
 		tags: map[string][]string{"r.io/app": {"1.0-patched-arm64"}}, recorded: map[string][]string{"r.io/app:1.0-patched-arm64": {"r.io/other:1.0"}},

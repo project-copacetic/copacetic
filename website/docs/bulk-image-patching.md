@@ -225,7 +225,7 @@ in the supplied report.
 
 A report of a patched image is never used to patch, because it omits the fixes which that image already contains and which the source image still needs. A job without a report of its own updates all outdated OS packages.
 
-If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture and, if OS packages are patched, have results for them. Otherwise Copa warns and updates all outdated OS packages.
+If `-r` also holds a report whose `ArtifactName` is the source image, such as `nginx:1.25.3`, the job patches what that report lists, as `copa patch --image nginx:1.25.3 --report` does. This needs exactly one report for each platform to patch, and the report must state its architecture and, if OS packages are patched, have results for them. Otherwise Copa warns and updates all outdated OS packages. If a [BuildKit source policy](faq.md) converts the source image to another one, the report has to name that one.
 
 - Library packages (`--pkg-types library`, experimental) can only be patched from a report. An image without reports of its source fails.
 - Scan source images again before each run. A job with an old source report does not install fixes that were published after the scan. If the report of the latest patched image lists a fixable vulnerability that the source report lacks, Copa does not use the source report.

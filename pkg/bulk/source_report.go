@@ -43,7 +43,12 @@ func bindSourceReports(ctx context.Context, reports *reportIndex, latest imageRe
 		return cleanup, nil
 	}
 
-	bound, singlePlatform, err := sourceReports(ctx, reports.lookup(opts.Image), opts)
+	// A source policy can select another image, whose packages the report has to list.
+	input, err := patch.SelectedInput(ctx, opts.Image)
+	if err != nil {
+		return nil, err
+	}
+	bound, singlePlatform, err := sourceReports(ctx, input, reports.lookup(input), opts)
 	if err == nil && latest != (imageRef{}) {
 		err = checkSourceReportsCover(bound, reports.lookup(latest.String()), opts)
 	}
@@ -86,9 +91,9 @@ func bindSourceReports(ctx context.Context, reports *reportIndex, latest imageRe
 
 // sourceReports returns one report for each platform the job patches, and
 // whether the image has only one platform. The error says what is missing.
-func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bound []string, singlePlatform bool, err error) {
+func sourceReports(ctx context.Context, input string, paths []string, opts *types.Options) (bound []string, singlePlatform bool, err error) {
 	if len(paths) == 0 {
-		return nil, false, fmt.Errorf("there is no report with ArtifactName %q", opts.Image)
+		return nil, false, fmt.Errorf("there is no report with ArtifactName %q", input)
 	}
 	type platformReport struct {
 		path, osType  string
