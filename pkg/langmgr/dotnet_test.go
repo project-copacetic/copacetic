@@ -544,3 +544,24 @@ func TestDotnetVersionsOfOneApplicationAreNotMerged(t *testing.T) {
 		assert.Equal(t, unversioned.TargetStatusSkipped, outcome.Status)
 	}
 }
+
+func TestEquivalentFixesAreNotAmbiguous(t *testing.T) {
+	row := func(installed, fixed string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "lib", InstalledVersion: installed, FixedVersion: fixed}
+	}
+	target := func(u *unversioned.UpdatePackage) string { return u.Name }
+	for _, tt := range []struct {
+		lessThan  func(string, string) bool
+		fixes     [2]string
+		ambiguous bool
+	}{
+		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.0"}, false},
+		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.1"}, true},
+		{isLessThanPythonVersion, [2]string{"1.2", "1.2.0"}, false},
+		{isLessThanPythonVersion, [2]string{"1.2", ""}, true},
+	} {
+		distinct, ambiguous := splitAmbiguousUpdates(unversioned.LangUpdatePackages{row("1.0", tt.fixes[0]), row("1.1", tt.fixes[1])}, tt.lessThan, target)
+		assert.Len(t, ambiguous, map[bool]int{true: 2}[tt.ambiguous], tt.fixes)
+		assert.Len(t, distinct, map[bool]int{false: 2}[tt.ambiguous], tt.fixes)
+	}
+}

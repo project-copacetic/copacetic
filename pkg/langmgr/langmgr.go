@@ -125,12 +125,21 @@ func splitAmbiguousUpdates(
 			fixes[key][u.InstalledVersion] = u.FixedVersion
 		}
 	}
-	for i := range updates {
-		different := make(map[string]bool)
-		for _, fix := range fixes[target(&updates[i])] {
-			different[fix] = true
+	mixed := make(map[string]bool, len(fixes))
+	for key, byInstalled := range fixes {
+		first := ""
+		for _, first = range byInstalled {
+			break
 		}
-		if len(different) > 1 {
+		for _, fix := range byInstalled {
+			// One version can have several spellings, such as 1.2.4 and 1.2.4.0.
+			if fix != first && (fix == "" || first == "" || lessThan(fix, first) || lessThan(first, fix)) {
+				mixed[key] = true
+			}
+		}
+	}
+	for i := range updates {
+		if mixed[target(&updates[i])] {
 			ambiguous = append(ambiguous, updates[i])
 		} else {
 			distinct = append(distinct, updates[i])
