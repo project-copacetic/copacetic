@@ -35,10 +35,9 @@ const (
 )
 
 const (
-	goCheckFile      = "/copa-go-check"
-	goModDetectFile  = "/copa-go-mod-paths"
-	goWorkDetectFile = "/copa-go-work-path"
-	goVersionFile    = "/copa-go-version"
+	goCheckFile     = "/copa-go-check"
+	goModDetectFile = "/copa-go-mod-paths"
+	goVersionFile   = "/copa-go-version"
 	// defaultToolingGoTag is the fallback Docker tag when Go version can't be
 	// detected from the image. Uses "1" to always get the latest stable Go 1.x.
 	defaultToolingGoTag = "1"
@@ -892,25 +891,25 @@ func (gm *golangManager) detectGoModules(ctx context.Context, currentState *llb.
 	return paths, nil
 }
 
-// detectGoWorkspaces returns the common locations that have a go.work file.
-func (gm *golangManager) detectGoWorkspaces(ctx context.Context, currentState *llb.State) []string {
-	findCmd := `sh -c 'for dir in /app /go/src /usr/src/app /workspace /src /opt/app; do ` +
-		`if [ -f "$dir/go.work" ]; then echo "$dir" >> ` + goWorkDetectFile + `; fi; ` +
-		`done'`
+// goWorkspaceLocations are common directories of a go.work file.
+var goWorkspaceLocations = []string{"/app", "/go/src", "/usr/src/app", "/workspace", "/src", "/opt/app"}
 
-	detected := currentState.Run(
-		llb.Shlex(findCmd),
-		llb.WithProxy(utils.GetProxy()),
-	).Root()
-
-	pathBytes, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &detected, goWorkDetectFile)
-	if err != nil {
-		log.Debug("No go.work file detected")
-		return nil
+// detectGoWorkspaces returns the common locations that have a go.work file. It needs no
+// shell in the image.
+func (gm *golangManager) detectGoWorkspaces(ctx context.Context, currentState *llb.State) ([]string, error) {
+	var dirs []string
+	for _, dir := range goWorkspaceLocations {
+		file := path.Join(dir, "go.work")
+		exists, err := common.StateFileExists(ctx, gm.config.Client, currentState, gm.config.Platform, file)
+		if err != nil {
+			return nil, fmt.Errorf("failed to look for %s: %w", file, err)
+		}
+		if exists {
+			dirs = append(dirs, dir)
+		}
 	}
-	dirs := strings.Fields(string(pathBytes))
 	log.Debugf("Detected go.work workspaces at: %v", dirs)
-	return dirs
+	return dirs, nil
 }
 
 // goWorkspaces are the go.work files that matter for the modules of an image.
@@ -955,7 +954,11 @@ func (gm *golangManager) findGoWorkspaces(ctx context.Context, state *llb.State,
 			found.order = append(found.order, dir)
 		}
 	}
-	for _, dir := range gm.detectGoWorkspaces(ctx, state) {
+	locations, err := gm.detectGoWorkspaces(ctx, state)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range locations {
 		ws, err := gm.readGoWorkspace(ctx, state, dir)
 		if err == nil {
 			add(path.Clean(dir), ws)

@@ -282,7 +282,6 @@ func TestWorkspaceMembersElsewhere(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.files[goWorkDetectFile] = []byte("/app")
 			if tt.inImage {
 				tt.files[goCheckFile] = []byte("ok")
 			}
@@ -344,7 +343,7 @@ func TestWorkspaceVendorDirectoryIsUpdated(t *testing.T) {
 		}
 		if tt.inImage {
 			// Go updates the module through its nearest workspace, and /app is another one.
-			files[goCheckFile], files[goWorkDetectFile] = []byte("ok"), []byte("/app")
+			files[goCheckFile] = []byte("ok")
 			files["/app/svc/go.work"], files["/app/svc/go.mod"] = []byte("go 1.24.0\nuse .\n"), goMod("v1.2.4")
 		}
 		gm := observedTestManager(files)
@@ -425,7 +424,7 @@ func TestEveryWorkspaceIsVerified(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			gm := observedTestManager(map[string][]byte{
-				goCheckFile: []byte("ok"), goWorkDetectFile: []byte("/app\n/opt/app\n"),
+				goCheckFile:    []byte("ok"),
 				"/app/go.work": []byte("go 1.24.0\nuse ../svc\n"), "/opt/app/go.work": []byte("go 1.24.0\nuse ../../svc\n" + tt.second),
 				"/svc/go.mod": []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"),
 			})
