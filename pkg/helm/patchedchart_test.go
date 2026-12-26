@@ -326,8 +326,9 @@ func TestBuildPatchedChart_SanitizesSourceRepository(t *testing.T) {
 
 func TestPatchedChartVersionChangesWithMappings(t *testing.T) {
 	original := &Chart{Metadata: Metadata{Version: "1.0.0"}, Archive: []byte("chart")}
+	repository := "https://charts.example.com"
 	version := func(original *Chart, patchedTag, valuesKey string) string {
-		result, err := patchedChartVersion(original, []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: patchedTag}},
+		result, err := patchedChartVersion(original, repository, []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: patchedTag}},
 			map[string]interface{}{valuesKey: patchedTag})
 		require.NoError(t, err)
 		return result
@@ -337,6 +338,8 @@ func TestPatchedChartVersionChangesWithMappings(t *testing.T) {
 	assert.NotEqual(t, first, version(original, "2-patched", "image"))
 	assert.NotEqual(t, first, version(original, "1-patched", "other"))
 	assert.NotEqual(t, first, version(&Chart{Metadata: original.Metadata, Archive: []byte("rebuilt chart")}, "1-patched", "image"))
+	repository = "https://mirror.example.com"
+	assert.NotEqual(t, first, version(original, "1-patched", "image"), "the wrapper names the repository")
 }
 
 // --- Helper function tests ---

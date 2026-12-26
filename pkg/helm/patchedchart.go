@@ -229,7 +229,7 @@ func BuildPatchedChart(original *Chart, chartSpec ChartSourceSpec, mappings []Im
 	if err != nil {
 		return nil, err
 	}
-	version, err := patchedChartVersion(original, mappings, overrideValues)
+	version, err := patchedChartVersion(original, repository, mappings, overrideValues)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +304,7 @@ func buildOverrideValues(subchartName string, mappings []ImageMapping, valuePath
 
 // patchedChartVersion derives the version from everything that differs between
 // wrappers of one chart, so equal versions mean equal wrappers.
-func patchedChartVersion(original *Chart, mappings []ImageMapping, values map[string]interface{}) (string, error) {
+func patchedChartVersion(original *Chart, repository string, mappings []ImageMapping, values map[string]interface{}) (string, error) {
 	entries := make([]string, len(mappings))
 	for i, mapping := range mappings {
 		entries[i] = strings.Join([]string{mapping.OriginalRepo, mapping.OriginalTag, mapping.PatchedRepo, mapping.PatchedTag}, "\x00")
@@ -315,7 +315,7 @@ func patchedChartVersion(original *Chart, mappings []ImageMapping, values map[st
 		return "", fmt.Errorf("marshal wrapper values: %w", err)
 	}
 	archive := sha256.Sum256(original.Archive)
-	entries = append(entries, string(content), hex.EncodeToString(archive[:]))
+	entries = append(entries, string(content), repository, hex.EncodeToString(archive[:]))
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
 	return original.Metadata.Version + "-patched." + hex.EncodeToString(sum[:6]), nil
 }
