@@ -437,3 +437,62 @@ func TestEveryWorkspaceIsVerified(t *testing.T) {
 		})
 	}
 }
+
+// A module before go 1.17 does not list what its dependencies require. In a workspace,
+// that can raise the version of another member's module.
+func TestWorkspaceVersionThatNoMemberLists(t *testing.T) {
+	const built = "example.org/lib v1.3.1 h1:x=\n"
+	for name, tt := range map[string]struct{ goVersion, goSum, workSum, replace, observed string }{
+		"in go.sum":                  {goVersion: "1.16", goSum: built, observed: "v1.3.1"},
+		"in go.work.sum":             {goVersion: "1.16", workSum: built, observed: "v1.3.1"},
+		"with the fix":               {goVersion: "1.16", goSum: "example.org/lib v1.3.2 h1:x=\n", observed: "v1.2.4"},
+		"only its go.mod file":       {goVersion: "1.16", goSum: "example.org/lib v1.3.1/go.mod h1:x=\n", observed: "v1.2.4"},
+		"replaced for all versions":  {goVersion: "1.16", goSum: built, replace: "replace example.org/lib => example.org/lib v1.2.5\n", observed: "v1.2.5"},
+		"module that lists them all": {goVersion: "1.24.0", goSum: built, observed: "v1.2.4"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gm := observedTestManager(map[string][]byte{
+				goCheckFile: []byte("ok"), "/app/go.work": []byte("go 1.24.0\nuse (\n./a\n./b\n)\n" + tt.replace), "/app/go.work.sum": []byte(tt.workSum),
+				"/app/a/go.mod": []byte("module example.org/a\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"),
+				"/app/b/go.mod": []byte("module example.org/b\n\ngo " + tt.goVersion + "\n\nrequire example.org/dep v1.0.0\n"), "/app/b/go.sum": []byte(tt.goSum),
+			})
+			state := llb.Scratch()
+			const advisory = "1.2.4, 1.3.2"
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+				Name: "example.org/lib", Type: utils.GoModules, PkgPath: "app/a/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4", AdvisoryFixedVersions: advisory,
+			}}}, true)
+			require.NoError(t, err)
+			require.Len(t, gm.LastTargetOutcomes(), 1)
+			got := gm.LastTargetOutcomes()[0].ObservedVersion
+			assert.Equal(t, tt.observed, got)
+			assert.Equal(t, tt.observed != "v1.3.1", report.AdvisorySatisfied(utils.GoModules, advisory, got))
+		})
+	}
+}
+
+// A member can have a vendor directory for builds without the workspace.
+func TestVendorDirectoryOfWorkspaceMemberIsUpdated(t *testing.T) {
+	gm := observedTestManager(map[string][]byte{
+		goCheckFile: []byte("ok"), "/app/go.work": []byte("go 1.24.0\nuse (\n./svc\n./other\n)\n"),
+		"/app/svc/go.mod":             []byte("module example.org/svc\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"),
+		"/app/other/go.mod":           []byte("module example.org/other\n\ngo 1.24.0\n"),
+		"/app/svc/vendor/modules.txt": []byte("# example.org/lib v1.2.4\n"), "/app/other/vendor/modules.txt": []byte("# example.org/x v1.0.0\n"),
+	})
+	image := llb.Image("app")
+	state, _, err := gm.InstallUpdates(t.Context(), &image, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{{
+		Name: "example.org/lib", Type: utils.GoModules, PkgPath: "app/svc/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4",
+	}}}, false)
+	require.NoError(t, err)
+	definition, err := state.Marshal(t.Context())
+	require.NoError(t, err)
+	var vendored []string
+	for _, encoded := range definition.Def {
+		var op pb.Op
+		require.NoError(t, op.UnmarshalVT(encoded))
+		if exec := op.GetExec(); exec != nil && strings.Contains(strings.Join(exec.Meta.Args, " "), " vendor && ") {
+			command, _, _ := strings.Cut(exec.Meta.Args[2], " && ")
+			vendored = append(vendored, exec.Meta.Cwd+": "+command)
+		}
+	}
+	assert.Equal(t, []string{"/app/svc: GOWORK=off go mod vendor"}, vendored)
+}

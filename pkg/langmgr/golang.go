@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -1073,11 +1074,47 @@ func (gm *golangManager) workspaceMembers(ctx context.Context, state *llb.State,
 	return members, nil
 }
 
+// unlistedGoVersions returns the versions of modules that the go.sum files of a workspace
+// name as built, if a member is older than go 1.17. The go.mod file of such a member does
+// not list what its dependencies require. A checksum can be outdated, but a higher version
+// that is still there cannot be ruled out without the module graph.
+func (gm *golangManager) unlistedGoVersions(
+	ctx context.Context, state *llb.State, root string, members []*modfile.File, updated map[string]*goModuleFiles,
+) (map[string][]string, error) {
+	var files []string
+	for _, member := range members {
+		if !goModListsAllDependencies(member) {
+			files = append(files, path.Join(path.Dir(member.Syntax.Name), "go.sum"))
+		}
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	unlisted := make(map[string][]string)
+	workSum := path.Join(root, "go.work.sum")
+	for _, file := range append(files, workSum) {
+		var content []byte
+		if module := updated[path.Dir(file)]; module != nil && file != workSum {
+			content = module.goSum
+		} else {
+			var err error
+			if content, err = gm.readOptionalGoSum(ctx, state, file); err != nil {
+				return nil, fmt.Errorf("failed to read %s after update: %w", file, err)
+			}
+		}
+		for name, versions := range goSumBuiltVersions(content) {
+			unlisted[name] = append(unlisted[name], versions...)
+		}
+	}
+	return unlisted, nil
+}
+
 // workspaceGoVersions returns the versions of an updated module that a build of the
 // workspace can select, or none if no member requires it. The go command builds all
 // members with one version of each module, the highest that any member requires,
 // and with the replacements of all. A member itself takes the place of its module.
-func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, u *unversioned.UpdatePackage) (versions []string, err error) {
+// unlisted are the versions that a dependency can require without a member listing them.
+func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, unlisted map[string][]string, u *unversioned.UpdatePackage) (versions []string, err error) {
 	selected := ""
 	for _, member := range members {
 		if member.Module != nil && member.Module.Mod.Path == u.Name {
@@ -1089,6 +1126,15 @@ func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, u *unversione
 				selected = r.Mod.Version
 			}
 		}
+	}
+	highest := ""
+	for _, version := range unlisted[u.Name] {
+		if highest == "" || isLessThanGoVersion(highest, version) {
+			highest = version
+		}
+	}
+	if selected == "" {
+		selected = highest
 	}
 	if selected == "" {
 		return nil, nil
@@ -1119,6 +1165,9 @@ func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, u *unversione
 		if rep == nil {
 			rep, file = governingReplacement(member.Replace, u.Name, selected), member.Syntax.Name
 		}
+	}
+	if isLessThanGoVersion(selected, highest) && (rep == nil || rep.Old.Version != "") {
+		versions = append(versions, highest)
 	}
 	if rep == nil {
 		return append(versions, selected), nil
@@ -1222,12 +1271,16 @@ func (gm *golangManager) verifyGoModules(
 ) ([]string, error) {
 	gm.observedModules = make(map[string][]string, len(updates))
 	members := make(map[string][]*modfile.File)
+	unlisted := make(map[string]map[string][]string)
 	for _, root := range workspaces.order {
 		parsed, err := gm.workspaceMembers(ctx, state, workspaces.byDir[root], updated)
 		if err != nil {
 			return goUpdateKeys(updates), err
 		}
 		members[root] = parsed
+		if unlisted[root], err = gm.unlistedGoVersions(ctx, state, root, parsed, updated); err != nil {
+			return goUpdateKeys(updates), err
+		}
 	}
 
 	var failed []string
@@ -1253,7 +1306,7 @@ func (gm *golangManager) verifyGoModules(
 					continue
 				}
 				var selected []string
-				selected, err = workspaceGoVersions(workspaces.byDir[root], members[root], u)
+				selected, err = workspaceGoVersions(workspaces.byDir[root], members[root], unlisted[root], u)
 				versions = append(versions, selected...)
 			}
 			if err != nil {
@@ -1786,25 +1839,32 @@ func (gm *golangManager) updateGoModule(
 		}
 	}
 
-	// Check for vendor directory and update if present
-	hasVendor, err := gm.detectVendor(ctx, &state, modPath)
-	if err != nil {
-		return state, goUpdateKeys(updates), nil, err
-	}
-	if hasVendor {
-		log.Debugf("Vendor directory detected, running 'go mod vendor' at %s", modPath)
-		vendor := "go mod vendor"
-		if isWorkspace {
-			vendor = "go work vendor"
+	// Update the vendor directories. A workspace has its own, and its members can have
+	// theirs for builds without the workspace.
+	vendorCommands := map[string]string{path.Clean(modPath): "go mod vendor"}
+	if isWorkspace {
+		for i := range verifyTargets {
+			vendorCommands[path.Dir(verifyTargets[i].goModPath)] = "GOWORK=off go mod vendor"
 		}
+		vendorCommands[path.Clean(modPath)] = "go work vendor"
+	}
+	for _, dir := range slices.Sorted(maps.Keys(vendorCommands)) {
+		hasVendor, err := gm.detectVendor(ctx, &state, dir)
+		if err != nil {
+			return state, goUpdateKeys(updates), nil, err
+		}
+		if !hasVendor {
+			continue
+		}
+		log.Debugf("Vendor directory detected, running %q at %s", vendorCommands[dir], dir)
 		state = state.Run(
-			llb.Dir(modPath),
-			llb.Args([]string{"sh", "-c", goVendorScript(vendor)}),
+			llb.Dir(dir),
+			llb.Args([]string{"sh", "-c", goVendorScript(vendorCommands[dir])}),
 			llb.WithProxy(utils.GetProxy()),
 		).Root()
 		// Run it now, so that a failure is this module's and not that of the whole image.
-		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &state, path.Join(modPath, "vendor", "modules.txt")); err != nil {
-			return state, goUpdateKeys(updates), nil, fmt.Errorf("failed to update the vendor directory at %s: %w", modPath, err)
+		if _, err := buildkit.ExtractFileFromState(ctx, gm.config.Client, &state, path.Join(dir, "vendor", "modules.txt")); err != nil {
+			return state, goUpdateKeys(updates), nil, fmt.Errorf("failed to update the vendor directory at %s: %w", dir, err)
 		}
 	}
 
