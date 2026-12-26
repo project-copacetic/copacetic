@@ -351,3 +351,35 @@ func TestRevisionOfAnotherSourceTagIsNotSkipped(t *testing.T) {
 		assert.Equal(t, want, run.patched(), recorded)
 	}
 }
+
+// A source policy can select another image than the configured one, which the patched
+// image then records, and which can have other platforms.
+func TestSourcePolicySelectsTheInput(t *testing.T) {
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	require.NoError(t, os.WriteFile(policy, []byte(`{"rules":[{"action":"CONVERT","selector":{"identifier":"docker-image://r.io/app:1.0"},`+
+		`"updates":{"identifier":"docker-image://mirror.io/team/app:1.0"}}]}`), 0o600))
+	t.Setenv("EXPERIMENTAL_BUILDKIT_SOURCE_POLICY", policy)
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1.0-patched","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
+		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
+	const config = `images: [{name: a, image: r.io/app, tags: {strategy: list, list: ["1.0"]}}]`
+	opts := &types.Options{Push: true, Report: report, Scanner: "trivy", PkgTypes: "os"}
+
+	for recorded, skipped := range map[string]bool{"mirror.io/team/app:1.0": true, "r.io/app:1.0": true, "mirror.io/team/app:2.0": false, "other.io/team/app:1.0": false} {
+		run := &fakeRun{
+			tags: map[string][]string{"r.io/app": {"1.0-patched"}}, recorded: map[string][]string{"r.io/app:1.0-patched": {recorded}},
+			platforms: map[string][]string{"mirror.io/team/app:1.0": {"amd64"}, "r.io/app:1.0": {}},
+		}
+		run.install(t)
+		require.NoError(t, runBulk(t, config, opts))
+		assert.Equal(t, skipped, len(run.jobs) == 0, recorded)
+	}
+
+	// Only the selected image has several platforms, whose tags must not replace others.
+	run := &fakeRun{
+		tags: map[string][]string{"r.io/app": {"1.0-patched-arm64"}}, recorded: map[string][]string{"r.io/app:1.0-patched-arm64": {"r.io/other:1.0"}},
+		platforms: map[string][]string{"mirror.io/team/app:1.0": {"amd64", "arm64"}, "r.io/app:1.0": {"amd64"}},
+	}
+	run.install(t)
+	require.ErrorContains(t, runBulk(t, config, &types.Options{Push: true}), "would replace r.io/app:1.0-patched-arm64")
+}

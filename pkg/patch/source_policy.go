@@ -18,6 +18,12 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
+// SelectedInput returns the image that Patch reads for image: another one if a BuildKit
+// source policy converts it. A patched image records that one as its source.
+func SelectedInput(ctx context.Context, image string) (string, error) {
+	return policyImageReference(ctx, image)
+}
+
 // Resolve input conversions before discovery pins the image. Otherwise an exact
 // tag selector would no longer match the immutable reference used by the build.
 // The policy is still supplied to BuildKit for its other sources, including tooling.

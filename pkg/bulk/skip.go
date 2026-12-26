@@ -160,17 +160,47 @@ func madeFromSource(ctx context.Context, j *patchJob, tag string) (bool, error) 
 	if err != nil {
 		return false, err
 	}
+	input, err := patch.SelectedInput(ctx, j.source.String())
+	if err != nil {
+		return false, err
+	}
+	// The image can be older than a source policy that selects another input.
+	sources := []reference.Named{}
+	for _, source := range []string{j.source.String(), input} {
+		named, err := reference.ParseNormalizedNamed(source)
+		if err != nil {
+			return false, err
+		}
+		sources = append(sources, named)
+	}
 	return len(recorded) > 0 && !slices.ContainsFunc(recorded, func(base string) bool {
 		named, err := reference.ParseNormalizedNamed(base)
 		if err != nil {
 			return true
 		}
-		tagged, ok := reference.TagNameOnly(named).(reference.Tagged) // No tag and no digest means "latest".
-		if !ok {
-			return j.sharesTagNames() || helm.CanonicalRepository(named.Name()) != helm.CanonicalRepository(j.source.repo)
-		}
-		return imageRef{repo: named.Name(), tag: tagged.Tag()}.key() != j.source.key()
+		return !slices.ContainsFunc(sources, func(source reference.Named) bool { return sameSource(named, source, !j.sharesTagNames()) })
 	}), nil
+}
+
+// sameSource reports whether an image that records base was made from source. A digest
+// does not say which tag it had, so tagsDiffer has to be true to accept one: the name of
+// the image then tells.
+func sameSource(base, source reference.Named, tagsDiffer bool) bool {
+	if helm.CanonicalRepository(base.Name()) != helm.CanonicalRepository(source.Name()) {
+		return false
+	}
+	// No tag and no digest means "latest".
+	recorded, hasTag := reference.TagNameOnly(base).(reference.Tagged)
+	wanted, wantsTag := reference.TagNameOnly(source).(reference.Tagged)
+	if hasTag && wantsTag {
+		return recorded.Tag() == wanted.Tag()
+	}
+	recordedDigest, hasDigest := base.(reference.Digested)
+	wantedDigest, wantsDigest := source.(reference.Digested)
+	if hasDigest && wantsDigest {
+		return recordedDigest.Digest() == wantedDigest.Digest()
+	}
+	return tagsDiffer
 }
 
 // linuxImages returns the images of an index and of the indexes in it, except those for

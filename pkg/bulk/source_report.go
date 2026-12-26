@@ -148,7 +148,11 @@ type patchTargets struct {
 // findPatchTargets returns the platforms of image that patching does not preserve:
 // those that Copa can patch and that selected, if not empty, names.
 func findPatchTargets(ctx context.Context, image string, selected []string) (patchTargets, error) {
-	discovered, err := discoverPlatforms(ctx, image)
+	input, err := patch.SelectedInput(ctx, image)
+	if err != nil {
+		return patchTargets{}, err
+	}
+	discovered, err := discoverPlatforms(ctx, input)
 	if err != nil {
 		return patchTargets{}, fmt.Errorf("discover platforms: %w", err)
 	}
