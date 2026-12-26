@@ -112,6 +112,7 @@ func TestVerifyReplacement(t *testing.T) {
 	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) {
 		b.Replaced = map[string]string{"gone.example/x": "./x"}
 	})), "./x in place of gone.example/x v1.0.0")
+	assert.ErrorContains(t, VerifyReplacement(original, rebuilt(func(b *BinaryInfo) { b.Dependencies["gone.example/x"] = "(devel)" })), "without a version")
 
 	// "go build main.go" records neither module nor package.
 	anonymous := &BinaryInfo{ModulePath: commandLinePackage}

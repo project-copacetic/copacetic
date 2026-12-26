@@ -64,6 +64,10 @@ func VerifyReplacement(original, rebuilt *BinaryInfo) error {
 		if other, replaced := rebuilt.Replaced[name]; replaced && after == "" {
 			return fmt.Errorf("rebuilt binary has %s in place of %s %s in the original", other, name, before)
 		}
+		if semver.IsValid(before) && after != "" && !semver.IsValid(after) {
+			// A workspace member takes the place of the module, with the version "(devel)".
+			return fmt.Errorf("rebuilt binary has %s without a version in place of %s in the original", name, before)
+		}
 		if semver.IsValid(before) && semver.IsValid(after) && semver.Compare(after, before) < 0 {
 			return fmt.Errorf("rebuilt binary has %s %s, older than %s in the original", name, after, before)
 		}

@@ -240,8 +240,10 @@ func appendIncompatibleIfNeeded(modulePath, version string) string {
 // working binary.
 //
 // Without any Go source of its own, tidy would take every requirement for unused.
+// Directories below vendor or with their own go.mod file belong to other modules.
 func buildGoUpdateCmd(modPath, allGetCmd string) string {
-	return fmt.Sprintf(`sh -c 'cd %s && %s && if find . -name vendor -prune -o -name "*.go" -print | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd)
+	const ownSource = `find . -type d \( -name vendor -o ! -path . -exec test -f {}/go.mod \; \) -prune -o -name "*.go" -print`
+	return fmt.Sprintf(`sh -c 'cd %s && %s && if %s | grep -q .; then go mod tidy -e; fi'`, modPath, allGetCmd, ownSource)
 }
 
 // goVendorScript returns the shell command that updates the vendor directory with

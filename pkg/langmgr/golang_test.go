@@ -761,7 +761,7 @@ func TestRebuildFailureSliceFormat(t *testing.T) {
 // upstream go.mod files so that unrelated upstream module hygiene issues do
 // not block CVE patches; see the helper's docstring in golang.go.
 func TestBuildGoUpdateCmd(t *testing.T) {
-	const tidy = `&& if find . -name vendor -prune -o -name "*.go" -print | grep -q .; then go mod tidy -e; fi'`
+	const tidy = `&& if find . -type d \( -name vendor -o ! -path . -exec test -f {}/go.mod \; \) -prune -o -name "*.go" -print | grep -q .; then go mod tidy -e; fi'`
 	tests := []struct {
 		name      string
 		modPath   string
