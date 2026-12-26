@@ -819,19 +819,22 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 	if updates == nil {
 		busyboxCopied = busyboxCopied.Run(
 			llb.AddEnv("PACKAGES_PRESENT", string(jsonPackageData)),
+			llb.WithProxy(utils.GetProxy()),
 			llb.IgnoreCache,
 			llb.Args([]string{
 				bashName, `-c`, `
                                 json_str=$PACKAGES_PRESENT
                                 update_packages=""
+                                tdnf clean all >/dev/null 2>&1 # The tooling image can contain old metadata.
 
                                 while IFS=':' read -r package version; do
                                     pkg_name=$(echo "$package" | sed 's/^"\(.*\)"$/\1/')
 
                                     pkg_version=$(echo "$version" | sed 's/^"\(.*\)"$/\1/')
-                                    latest_version=$(yum list available $pkg_name 2>/dev/null | grep $pkg_name | tail -n 1 | tr -s ' ' | cut -d ' ' -f 2)
+                                    latest_version=$(tdnf list available $pkg_name 2>/dev/null | grep $pkg_name | tail -n 1 | tr -s ' ' | cut -d ' ' -f 2)
 
-                                    if [ "$latest_version" != "$pkg_version" ]; then
+                                    # The package list of the image has no epochs.
+                                    if [ "${latest_version#*:}" != "$pkg_version" ]; then
                                         update_packages="$update_packages $pkg_name"
                                     fi
                                 done <<< "$(echo "$json_str" | tr -d '{}\n' | tr ',' '\n')"
@@ -839,6 +842,14 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
                                 if [ -n "$update_packages" ]; then
                                     echo "$update_packages" > packages.txt
                                     touch /updates.txt
+                                else
+                                    # tdnf skips an unreachable repository and only reports the failure.
+                                    output=$(tdnf makecache 2>&1) || { echo "$output" >&2; exit 1; }
+                                    case "$output" in *"Failed to synchronize cache"*)
+                                        echo "$output" >&2
+                                        echo "cannot tell whether updates are available: a package repository is unavailable" >&2
+                                        exit 1 ;;
+                                    esac
                                 fi
                         `,
 			})).Root()

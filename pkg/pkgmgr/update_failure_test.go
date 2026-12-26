@@ -612,3 +612,34 @@ func TestUpdateQueryFailureIsNotUpToDate(t *testing.T) {
 		})
 	}
 }
+
+func TestRPMDistrolessSelectionFailsWhenRepositoriesAreUnavailable(t *testing.T) {
+	for _, tt := range []struct {
+		name, available, makecache string
+		updates, fails             bool
+	}{
+		{name: "updates", available: "2.0", makecache: "exit 1", updates: true},
+		{name: "current with an epoch", available: "1:1.0", makecache: "exit 0"},
+		{name: "current", available: "1.0", makecache: "echo Metadata cache created."},
+		{name: "repository unavailable", available: "1.0", makecache: "echo \"Error: Failed to synchronize cache for repo 'dead'\"", fails: true},
+		{name: "refresh failed", available: "1.0", makecache: "exit 1", fails: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := updateAllClient(rpmUpdatesMarker, rpmIgnoredFailureLogPath, "")
+			rm := &rpmManager{
+				config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, osType: utils.OSTypeAzureLinux, osVersion: "3.0",
+				packageInfo: map[string]string{"zlib": "1.0"},
+			}
+			_, _, err := rm.unpackAndMergeUpdates(t.Context(), nil, "tool:image", testLinuxPlatform(), false)
+			require.NoError(t, err)
+			root := t.TempDir()
+			output, err := runCommand(t, findCommand(t, solvedCommands(t, client), "tdnf list available"), root, map[string]string{
+				"tdnf": "case \"$*\" in\n*clean*) touch $ROOT/cleaned;;\n" +
+					"*list*) [ -e $ROOT/cleaned ] && echo 'zlib.x86_64  " + tt.available + "  repo';;\n*makecache*) " + tt.makecache + ";;\nesac",
+			})
+			assert.Equal(t, tt.fails, err != nil, output)
+			_, statErr := os.Stat(filepath.Join(root, rpmUpdatesMarker))
+			assert.Equal(t, tt.updates, statErr == nil, output)
+		})
+	}
+}
