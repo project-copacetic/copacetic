@@ -56,6 +56,12 @@ func PatchesPlatform(platform *ispec.Platform) bool {
 	return canPatchPlatform(&types.Options{}, platform)
 }
 
+// ValidateTargetPlatform returns an error if platform cannot be given with --platform.
+func ValidateTargetPlatform(platform string) error {
+	_, err := parseTargetPlatform(platform)
+	return err
+}
+
 // ArchTag returns the tag of one platform's image when a multi-platform image is
 // patched as tag.
 func ArchTag(tag string, platform *ispec.Platform) string {

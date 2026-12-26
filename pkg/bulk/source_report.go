@@ -152,12 +152,13 @@ func findPatchTargets(ctx context.Context, image string, selected []string) (pat
 	targets := patchTargets{single: len(discovered) == 1}
 	names := make([]string, 0, len(selected))
 	for _, platform := range selected {
+		// Patching rejects others, so a skip must not hide them.
+		if err := patch.ValidateTargetPlatform(platform); err != nil {
+			return patchTargets{}, err
+		}
 		parsed, err := platforms.Parse(platform)
 		if err != nil {
 			return patchTargets{}, fmt.Errorf("parse platform %q: %w", platform, err)
-		}
-		if !patch.PatchesPlatform(&parsed) {
-			return patchTargets{}, fmt.Errorf("platform %q is not supported", platform)
 		}
 		names = append(names, platformName(&parsed))
 	}

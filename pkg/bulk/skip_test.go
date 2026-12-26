@@ -776,6 +776,10 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 		{name: "one of two, unnamed", image: two, reports: []string{noPlatform}},
 		{name: "both", image: two, reports: []string{amd64, arm64}, want: true},
 		{name: "the selected one", image: two, reports: []string{amd64}, selected: []string{"linux/amd64"}, want: true},
+		{
+			name: "amd64 level selected", reports: []string{noPlatform}, selected: []string{"linux/amd64/v2"},
+			image: []types.PatchPlatform{{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64", Variant: "v2"}}},
+		},
 		{name: "unsupported platform selected", image: append([]types.PatchPlatform{platform("windows", "amd64")}, one...), reports: []string{amd64}, selected: []string{"linux/amd64", "windows/amd64"}},
 		{name: "another than selected", image: two, reports: []string{amd64}, selected: []string{"linux/arm64/v8"}},
 		{name: "one of two selected", image: two, reports: []string{amd64}, selected: []string{"linux/amd64", "linux/arm64"}},
