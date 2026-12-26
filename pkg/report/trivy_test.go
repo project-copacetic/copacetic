@@ -14,6 +14,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -1529,4 +1530,33 @@ func TestPackageInstancesStayApart(t *testing.T) {
 		"CVE-2": {utils.PythonPackages, "1.2.3", "1.2.9", "1.2.9"},
 		"CVE-3": {utils.NodePackages, "2.0.0", "2.0.7", "2.0.7"},
 	}, got)
+}
+
+// An installed version without a fix matters to an update that could replace it, but it
+// is no reason to patch.
+func TestOtherInstalledVersionsWithoutFixAreKept(t *testing.T) {
+	result := func(target string, pkgType ftypes.LangType, name, installed, fixed string) trivyTypes.Result {
+		return trivyTypes.Result{
+			Target: target, Class: utils.LangPackages, Type: pkgType,
+			Vulnerabilities: []trivyTypes.DetectedVulnerability{
+				{VulnerabilityID: "CVE-1", PkgName: name, InstalledVersion: installed, FixedVersion: fixed},
+				{VulnerabilityID: "CVE-2", PkgName: name, InstalledVersion: installed, FixedVersion: fixed},
+			},
+		}
+	}
+	rows := func(results ...trivyTypes.Result) (got []string) {
+		manifest := parseReportToManifest(t, &trivyTypes.Report{Results: results}, utils.PatchTypePatch)
+		for i := range manifest.LangUpdates {
+			u := &manifest.LangUpdates[i]
+			got = append(got, strings.Join([]string{u.Name, u.InstalledVersion, u.FixedVersion, u.PkgPath}, " "))
+		}
+		require.Equal(t, 2*len(results), manifest.LibrarySummary.Total)
+		return got
+	}
+	assert.ElementsMatch(t, []string{"my-lib 1.2.3 1.2.4 ", "my-lib 1.2.3 1.2.4 ", "My_Lib 2.0.0  "},
+		rows(result("Python", utils.PythonPackages, "my-lib", "1.2.3", "1.2.4"), result("Python", utils.PythonPackages, "My_Lib", "2.0.0", "")))
+	assert.ElementsMatch(t, []string{"Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 2.0.0  app/App.deps.json"},
+		rows(result("app/App.deps.json", utils.DotNetPackages, "Lib", "1.2.3", "1.2.4"), result("app/App.deps.json", utils.DotNetPackages, "Lib", "2.0.0", "")))
+	assert.Empty(t, rows(result("Python", utils.PythonPackages, "lib", "1.0.0", ""), result("Python", utils.PythonPackages, "lib", "2.0.0", "")), "no attempt without a fix")
+	assert.Len(t, rows(result("Python", utils.PythonPackages, "lib", "1.0.0", "1.0.1"), result("Node.js", utils.NodePackages, "lib", "2.0.0", "")), 2, "another ecosystem")
 }

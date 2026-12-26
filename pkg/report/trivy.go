@@ -2,6 +2,7 @@
 package report
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"regexp"
@@ -151,6 +152,7 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	// track per-advisory fixed versions per lang package so VEX and summary
 	// attribution only credit advisories actually satisfied by the chosen version.
 	var langPackageAdvisories map[string][]langAdvisory
+	var langPackagesWithoutFix []unversioned.UpdatePackage
 	if includeLibrary {
 		langPackageFixedVersions = make(map[string][]string)
 		langPackageInfo = make(map[string]unversioned.UpdatePackage)
@@ -215,6 +217,9 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 						})
 					} else {
 						libSummary.Skipped++
+						langPackagesWithoutFix = append(langPackagesWithoutFix, unversioned.UpdatePackage{
+							Name: vuln.PkgName, Type: string(r.Type), Class: string(r.Class), InstalledVersion: vuln.InstalledVersion, PkgPath: pkgPath,
+						})
 					}
 				}
 			}
@@ -260,6 +265,11 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 						})
 					} else {
 						libSummary.Skipped++
+						// See above for the path.
+						langPackagesWithoutFix = append(langPackagesWithoutFix, unversioned.UpdatePackage{
+							Name: vuln.PkgName, Type: string(r.Type), Class: string(r.Class), InstalledVersion: vuln.InstalledVersion,
+							PkgPath: cmp.Or(vuln.PkgPath, string(r.Target)),
+						})
 					}
 				}
 			}
@@ -369,6 +379,8 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 		}
 	}
 
+	updates.LangUpdates = append(updates.LangUpdates, otherInstalledVersions(updates.LangUpdates, langPackagesWithoutFix)...)
+
 	sort.SliceStable(updates.LangUpdates, func(i, j int) bool {
 		if updates.LangUpdates[i].Name != updates.LangUpdates[j].Name {
 			return updates.LangUpdates[i].Name < updates.LangUpdates[j].Name
@@ -387,4 +399,29 @@ func (t *TrivyParser) ParseWithPackageTypes(file, pkgTypes, libraryPatchLevel st
 	}
 
 	return &updates, nil
+}
+
+// otherInstalledVersions returns the packages without a fix that have the name of an
+// update, in another installed version, once each. The update could replace them if they
+// are in the same place, which only the package manager for the language can tell.
+func otherInstalledVersions(updates, withoutFix []unversioned.UpdatePackage) []unversioned.UpdatePackage {
+	// Python treats these characters alike.
+	name := func(u *unversioned.UpdatePackage) string {
+		return u.Type + "\x00" + strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(u.Name))
+	}
+	installed := make(map[string][]string)
+	for i := range updates {
+		if u := &updates[i]; u.FixedVersion != "" {
+			installed[name(u)] = append(installed[name(u)], u.InstalledVersion)
+		}
+	}
+	var others []unversioned.UpdatePackage
+	for i := range withoutFix {
+		u := &withoutFix[i]
+		versions := installed[name(u)]
+		if len(versions) > 0 && !slices.Contains(versions, u.InstalledVersion) && !slices.Contains(others, *u) {
+			others = append(others, *u)
+		}
+	}
+	return others
 }
