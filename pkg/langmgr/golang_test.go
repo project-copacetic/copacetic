@@ -2206,9 +2206,9 @@ require golang.org/x/net v0.23.0
 	for _, ignoreErrors := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ignoreErrors=%t", ignoreErrors), func(t *testing.T) {
 			files := map[string][]byte{
-				goModDetectFile:     []byte("/app\n"),
-				"/app/go.mod":       appGoMod,
-				"/workspace/go.mod": appGoMod,
+				goModDetectFile:   []byte("/app\n"),
+				"/app/go.mod":     appGoMod,
+				"/src/app/go.mod": appGoMod,
 			}
 			reads := 0
 			client := &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}

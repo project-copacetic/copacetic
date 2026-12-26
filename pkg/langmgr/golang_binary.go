@@ -322,6 +322,7 @@ type goSourceHints struct {
 type goSourceResolver struct {
 	hints    goSourceHints
 	binaries []*provenance.BinaryInfo // every Go binary found in the image
+	reported int                      // how many Go binaries the report names
 	// declaredModule returns the module path in the go.mod at the root of a source
 	// repository, or "".
 	declaredModule func(repoURL, ref string) string
@@ -450,6 +451,14 @@ func (gm *golangManager) readDeclaredModule(ctx context.Context) func(string, st
 	}
 }
 
+// reportedBinaryCount returns how many Go binaries the report names, also those without
+// an update that can be applied.
+func (gm *golangManager) reportedBinaryCount() int {
+	return len(reportedGoBinaryPaths(slices.DeleteFunc(slices.Clone(gm.reported), func(u unversioned.UpdatePackage) bool {
+		return u.Type != utils.GoBinary
+	})))
+}
+
 // patchGoBinaries rebuilds the binaries that updates are about and records an
 // outcome for each update. A binary that cannot be rebuilt stays as it is and does
 // not affect the others; the error is non-nil only if no binary was replaced.
@@ -491,6 +500,7 @@ func (gm *golangManager) patchGoBinaries(
 			imageRef: gm.imageRef,
 		},
 		binaries:       binaries,
+		reported:       gm.reportedBinaryCount(),
 		declaredModule: gm.readDeclaredModule(ctx),
 	}
 	if label := extractOCISourceLabel(gm.config); label != "" {
@@ -541,8 +551,8 @@ func (gm *golangManager) rebuildGoBinary(ctx context.Context, state *llb.State, 
 	if t.synthetic {
 		// The module path of a synthetic binary was taken from --go-vcs-url, so it
 		// cannot show that the URL is about this binary.
-		if len(resolver.binaries) > 1 {
-			return nil, fmt.Errorf("--go-vcs-url cannot be tied to one of the %d binaries that could not be inspected", len(resolver.binaries))
+		if resolver.reported > 1 {
+			return nil, fmt.Errorf("--go-vcs-url cannot be tied to one of the %d binaries that could not be inspected", resolver.reported)
 		}
 		hints = resolver.hints
 	} else {

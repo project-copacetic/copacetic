@@ -425,7 +425,8 @@ func TestGoModuleProofIsPerDirectory(t *testing.T) {
 				goModDetectFile:     []byte("/app\n"), // the search does not find /srv/x
 				"/app/go.mod":       goMod("app", "v0.23.0"),
 				"/srv/x/go.mod":     goMod("x", "v0.11.0"),
-				"/workspace/go.mod": goMod("app", "v0.23.0"),
+				"/src/app/go.mod":   goMod("app", "v0.23.0"),
+				"/src/srv/x/go.mod": goMod("x", "v0.23.0"),
 			}
 			if inImage {
 				files[goCheckFile] = []byte("ok")
@@ -588,4 +589,14 @@ func TestForkIsRebuiltFromItsOwnRepository(t *testing.T) {
 	assert.Equal(t, fork, info.BuildArgs["_sourceRepo"])
 	assert.Equal(t, commit, info.BuildArgs["_sourceCommit"])
 	assert.Equal(t, "https://github.com/upstream/app", target.buildInfo(&goSourceHints{labels: labels}).BuildArgs["_sourceRepo"])
+}
+
+// Every reported binary can be the one that --go-vcs-url is about, also without an update.
+func TestReportedBinaryCount(t *testing.T) {
+	gm := &golangManager{reported: unversioned.LangUpdatePackages{
+		goBinaryRow("CVE-1", "usr/bin/app", "github.com/some/lib", "v1.2.3", "1.2.4"), goBinaryRow("CVE-2", "/usr/bin/app", "stdlib", "v1.21.5", "1.21.9"),
+		goBinaryRow("CVE-3", "usr/bin/helper", "stdlib", "v1.21.5", ""),
+		{Name: "github.com/some/lib", Type: utils.GoModules, PkgPath: "app/go.mod"},
+	}}
+	assert.Equal(t, 2, gm.reportedBinaryCount())
 }
