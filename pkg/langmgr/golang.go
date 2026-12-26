@@ -1156,7 +1156,11 @@ func workspaceGoVersions(ws *goWorkspace, members []*modfile.File, unlisted map[
 		return nil, err
 	}
 	for _, member := range members {
-		if err := raised(member.Replace, member.Syntax.Name); err != nil {
+		// One in go.work for the same or for all versions takes precedence.
+		inUse := slices.DeleteFunc(slices.Clone(member.Replace), func(rep *modfile.Replace) bool {
+			return rep == nil || governingReplacement(ws.replacements, rep.Old.Path, rep.Old.Version) != nil
+		})
+		if err := raised(inUse, member.Syntax.Name); err != nil {
 			return nil, err
 		}
 	}

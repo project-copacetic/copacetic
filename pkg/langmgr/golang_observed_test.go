@@ -165,7 +165,7 @@ func TestModulesOutsideAWorkspaceAreVerified(t *testing.T) {
 func TestWorkspaceMembersShareVersions(t *testing.T) {
 	const advisory = "1.2.4, 1.3.2"
 	for name, tt := range map[string]struct {
-		sibling, want, wantErr string
+		sibling, want, wantErr, workspace string
 	}{
 		"lower":         {sibling: "require example.org/lib v1.2.0\n", want: "v1.2.4"},
 		"without a fix": {sibling: "require example.org/lib v1.3.1\n", want: "v1.3.1"},
@@ -176,12 +176,18 @@ func TestWorkspaceMembersShareVersions(t *testing.T) {
 		},
 		"replaces a lower version": {sibling: "replace example.org/lib v1.2.0 => example.org/lib v1.1.0\n", want: "v1.2.4"},
 		"local copy":               {sibling: "replace example.org/lib => ./copy\n", wantErr: "contents are unversioned"},
+		"overridden by go.work": {
+			sibling: "replace example.org/lib v1.5.0 => ./copy\n", workspace: "replace example.org/lib => example.org/lib v1.3.2\n", want: "v1.2.4",
+		},
+		"another version in go.work": {
+			sibling: "replace example.org/lib v1.5.0 => ./copy\n", workspace: "replace example.org/lib v1.6.0 => example.org/lib v1.3.2\n", wantErr: "contents are unversioned",
+		},
 	} {
 		for _, inImage := range []bool{false, true} {
 			t.Run(name, func(t *testing.T) {
 				member := []byte("module example.org/a\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n")
 				files := map[string][]byte{
-					"/srv/go.work": []byte("go 1.24.0\nuse (\n./a\n./b\n)\n"), "/srv/a/go.mod": member, "/src/srv/a/go.mod": member,
+					"/srv/go.work": []byte("go 1.24.0\nuse (\n./a\n./b\n)\n" + tt.workspace), "/srv/a/go.mod": member, "/src/srv/a/go.mod": member,
 					"/srv/b/go.mod": []byte("module example.org/b\n\ngo 1.24.0\n\n" + tt.sibling),
 				}
 				if tt.sibling == "" {

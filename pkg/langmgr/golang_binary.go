@@ -451,12 +451,12 @@ func (gm *golangManager) readDeclaredModule(ctx context.Context) func(string, st
 	}
 }
 
-// reportedBinaryCount returns how many Go binaries the report names, also those without
-// an update that can be applied.
-func (gm *golangManager) reportedBinaryCount() int {
-	return len(reportedGoBinaryPaths(slices.DeleteFunc(slices.Clone(gm.reported), func(u unversioned.UpdatePackage) bool {
+// allReportedGoBinaryPaths returns the paths of all Go binaries that the report names, also
+// those without an update that can be applied. A source hint can be about any of them.
+func (gm *golangManager) allReportedGoBinaryPaths() []string {
+	return reportedGoBinaryPaths(slices.DeleteFunc(slices.Clone(gm.reported), func(u unversioned.UpdatePackage) bool {
 		return u.Type != utils.GoBinary
-	})))
+	}))
 }
 
 // patchGoBinaries rebuilds the binaries that updates are about and records an
@@ -474,7 +474,7 @@ func (gm *golangManager) patchGoBinaries(
 	}
 
 	detector := provenance.NewDetector()
-	binaries, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, currentState, gm.config.Platform, reportedGoBinaryPaths(updates))
+	binaries, detectErr := detector.DetectGoBinaries(ctx, gm.config.Client, currentState, gm.config.Platform, gm.allReportedGoBinaryPaths())
 	if detectErr != nil {
 		log.Warnf("Go binary detection failed: %v", detectErr)
 	}
@@ -500,7 +500,7 @@ func (gm *golangManager) patchGoBinaries(
 			imageRef: gm.imageRef,
 		},
 		binaries:       binaries,
-		reported:       gm.reportedBinaryCount(),
+		reported:       len(gm.allReportedGoBinaryPaths()),
 		declaredModule: gm.readDeclaredModule(ctx),
 	}
 	if label := extractOCISourceLabel(gm.config); label != "" {

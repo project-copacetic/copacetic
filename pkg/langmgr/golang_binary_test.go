@@ -208,6 +208,7 @@ type fakeGoBuildClient struct {
 	detected string
 	rebuilt  map[string]string
 	builds   []string
+	scanned  []string // paths that detection got from the report
 }
 
 func (c *fakeGoBuildClient) Solve(_ context.Context, req gwclient.SolveRequest) (*gwclient.Result, error) { //nolint:gocritic // interface signature
@@ -220,6 +221,9 @@ func (c *fakeGoBuildClient) Solve(_ context.Context, req gwclient.SolveRequest) 
 		}
 		merges = merges || op.GetMerge() != nil
 		if exec := op.GetExec(); exec != nil {
+			if i := slices.Index(exec.Meta.Args, "copa-detect"); i >= 0 {
+				c.scanned = exec.Meta.Args[i+1:]
+			}
 			if i := slices.Index(exec.Meta.Args, "/tmp/copa_discover_build.sh"); i >= 0 {
 				name = exec.Meta.Args[i+1]
 			}
@@ -592,11 +596,27 @@ func TestForkIsRebuiltFromItsOwnRepository(t *testing.T) {
 }
 
 // Every reported binary can be the one that --go-vcs-url is about, also without an update.
-func TestReportedBinaryCount(t *testing.T) {
+func TestAllReportedGoBinaryPaths(t *testing.T) {
 	gm := &golangManager{reported: unversioned.LangUpdatePackages{
 		goBinaryRow("CVE-1", "usr/bin/app", "github.com/some/lib", "v1.2.3", "1.2.4"), goBinaryRow("CVE-2", "/usr/bin/app", "stdlib", "v1.21.5", "1.21.9"),
 		goBinaryRow("CVE-3", "usr/bin/helper", "stdlib", "v1.21.5", ""),
 		{Name: "github.com/some/lib", Type: utils.GoModules, PkgPath: "app/go.mod"},
 	}}
-	assert.Equal(t, 2, gm.reportedBinaryCount())
+	assert.Equal(t, []string{"/usr/bin/app", "/usr/bin/helper"}, gm.allReportedGoBinaryPaths())
+}
+
+// The main application can have only findings that are not applied. It still has to be
+// known, or a helper that does not name its source gets the one of the application.
+func TestSourceHintKnowsBinariesWithoutUpdates(t *testing.T) {
+	const lib = "github.com/some/lib"
+	anonymous := "=== BINARY: /srv/helper ===\n/target/srv/helper: go1.21.5\n\tpath\tcommand-line-arguments\n\tdep\t" + lib + "\tv1.2.3\th1:x=\n\n"
+	client := &fakeGoBuildClient{detected: anonymous + detectedGoBinary("/srv/app", "go1.21.5", "github.com/org/app", "")}
+	gm := &golangManager{config: &buildkit.Config{Client: client}, goVCSURL: "https://github.com/org/app@v1.0.0"}
+	state := llb.Image("app")
+	_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+		goBinaryRow("CVE-1", "srv/helper", lib, "v1.2.3", "1.2.4"), goBinaryRow("CVE-2", "srv/app", "stdlib", "v1.21.5", "1.21.9"),
+	}}, true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/srv/helper", "/srv/app"}, client.scanned)
+	assert.Empty(t, client.builds, "the hint is about the application")
 }
