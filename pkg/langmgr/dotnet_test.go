@@ -557,6 +557,7 @@ func TestEquivalentFixesAreNotAmbiguous(t *testing.T) {
 	}{
 		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.0"}, false},
 		{isLessThanDotnetVersion, [2]string{"1.2.4", "1.2.4.1"}, true},
+		{isLessThanDotnetVersion, [2]string{"1.2.3.4-alpha.1", "1.2.3.4"}, true},
 		{isLessThanPythonVersion, [2]string{"1.2", "1.2.0"}, false},
 		{isLessThanPythonVersion, [2]string{"1.2", ""}, true},
 	} {
@@ -564,4 +565,13 @@ func TestEquivalentFixesAreNotAmbiguous(t *testing.T) {
 		assert.Len(t, ambiguous, map[bool]int{true: 2}[tt.ambiguous], tt.fixes)
 		assert.Len(t, distinct, map[bool]int{false: 2}[tt.ambiguous], tt.fixes)
 	}
+}
+
+// The prerelease of a version with four parts does not have its fix.
+func TestDotnetPrereleaseIsNotItsRelease(t *testing.T) {
+	assert.True(t, isLessThanDotnetVersion("1.2.3.4-alpha.1", "1.2.3.4"))
+	assert.False(t, isLessThanDotnetVersion("1.2.3.4", "1.2.3.4-alpha.1"))
+	updates := unversioned.LangUpdatePackages{{Name: "Lib", InstalledVersion: "1.2.3.3", FixedVersion: "1.2.3.4"}}
+	require.Error(t, validateResolvedDotnetVersions(updates, map[string]string{"lib": "1.2.3.4-alpha.1"}))
+	require.NoError(t, validateResolvedDotnetVersions(updates, map[string]string{"lib": "1.2.3.4"}))
 }

@@ -34,6 +34,12 @@ func versionCompareFor(pkgType string) versionCompare {
 	}
 }
 
+// CompareVersions orders two versions by the rules of a scanner package type. ok is false
+// if either version is not valid there.
+func CompareVersions(pkgType, a, b string) (result int, ok bool) {
+	return versionCompareFor(pkgType)(a, b)
+}
+
 // remembered returns compare with its results kept, because selection compares
 // the same few versions for every advisory of a package.
 func (compare versionCompare) remembered() versionCompare {

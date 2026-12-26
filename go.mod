@@ -3,7 +3,6 @@ module github.com/project-copacetic/copacetic
 go 1.27.5
 
 require (
-	github.com/Masterminds/semver v1.5.0
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/aquasecurity/go-pep440-version v0.0.2-0.20260224065243-f9bba28c51a4
 	github.com/aquasecurity/trivy v0.77.0
