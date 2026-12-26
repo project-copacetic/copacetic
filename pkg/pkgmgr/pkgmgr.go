@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/moby/buildkit/frontend/gateway/client"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -185,16 +187,42 @@ type VersionComparer struct {
 	LessThan func(string, string) bool
 }
 
+// AppliedPackages returns the packages that manager last installed at the requested
+// version. They can include packages that InstallUpdates also returns as errored,
+// because another finding of the same package asked for an invalid version.
+func AppliedPackages(manager PackageManager) []string {
+	if recorder, ok := manager.(interface{ appliedPackages() []string }); ok {
+		return recorder.appliedPackages()
+	}
+	return nil
+}
+
+// appliedRecord is embedded in package managers for AppliedPackages.
+type appliedRecord struct{ names []string }
+
+func (r *appliedRecord) appliedPackages() []string { return r.names }
+
+// record notes the updates whose validation did not report them in errored.
+func (r *appliedRecord) record(updates unversioned.UpdatePackages, errored []string) {
+	r.names = nil
+	for i := range updates {
+		if !slices.Contains(errored, updates[i].Name) {
+			r.names = append(r.names, updates[i].Name)
+		}
+	}
+}
+
 // rejectedUpdateNames returns the names of packages with any requested update
 // whose fixed version cmp rejects, such as ones skipped under
 // --ignore-errors. What was installed for such a package was not checked
 // against that update, so it is reported as errored rather than as fixed,
-// even when another update for the same package was applied.
+// even when another update for the same package was applied. A finding without a
+// fixed version requests nothing, so it rejects nothing.
 func rejectedUpdateNames(requested unversioned.UpdatePackages, cmp VersionComparer) []string {
 	var rejected []string
 	seen := map[string]bool{}
 	for _, update := range requested {
-		if !cmp.IsValid(update.FixedVersion) && !seen[update.Name] {
+		if update.FixedVersion != "" && !cmp.IsValid(update.FixedVersion) && !seen[update.Name] {
 			seen[update.Name] = true
 			rejected = append(rejected, update.Name)
 		}
@@ -225,6 +253,9 @@ func repatchMerge(config *buildkit.Config, before, after *llb.State) *llb.State 
 	return &merged
 }
 
+// GetUniqueLatestUpdates returns the highest fixed version of each package.
+// Findings without a fixed version are left out, since a report can list them next
+// to findings of the same package that do have one.
 func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionComparer, ignoreErrors bool) (unversioned.UpdatePackages, error) {
 	if len(updates) == 0 {
 		// Return an empty slice (not nil) to indicate no OS updates.
@@ -239,6 +270,9 @@ func GetUniqueLatestUpdates(updates unversioned.UpdatePackages, cmp VersionCompa
 	installed := make(map[string]string, len(updates))
 	var allErrors *multierror.Error
 	for _, u := range updates {
+		if u.FixedVersion == "" {
+			continue
+		}
 		if cmp.IsValid(u.FixedVersion) {
 			ver, ok := dict[u.Name]
 			if !ok {
@@ -387,6 +421,70 @@ func isMarkerMissingErr(err *buildkit.ReadFileErr, markerPath string) bool {
 	markerBase := strings.ToLower(filepath.Base(markerPath))
 
 	return strings.Contains(errString, markerPath) || strings.Contains(errString, markerBase)
+}
+
+// requireUpdatesMarker returns ErrNoUpdatesFound only when state was built and
+// does not contain marker, the file an update step writes when it finds
+// updates. A step that failed returns its own error.
+func requireUpdatesMarker(ctx context.Context, c client.Client, state *llb.State, marker string) error {
+	_, err := buildkit.TryExtractFileFromState(ctx, c, state, marker)
+	switch {
+	case err == nil:
+		return nil
+	case isMarkerMissingErr(err, marker):
+		return types.ErrNoUpdatesFound
+	default:
+		return err
+	}
+}
+
+// ignoredFailureLog is where an update-all step records the output of a
+// package manager that failed under --ignore-errors.
+const ignoredFailureLog = "copa-ignored-failure.log"
+
+// upgradeAll runs cmd, which upgrades every installed package, on before. A
+// failure fails the build or, under ignoreErrors, is logged as a warning.
+func upgradeAll(ctx context.Context, c client.Client, before *llb.State, cmd string, ignoreErrors bool) (llb.State, error) {
+	opts := []llb.RunOption{
+		llb.WithProxy(utils.GetProxy()),
+		// A cached upgrade would miss updates published since.
+		llb.IgnoreCache,
+		llb.WithCustomName("Upgrading all packages"),
+	}
+	if !ignoreErrors {
+		return before.Run(append(opts, buildkit.Sh(cmd))...).Root(), nil
+	}
+
+	// The log goes to a mount, so it never becomes part of the image.
+	script := fmt.Sprintf(`status=0
+output=$({ %s; } 2>&1) || status=$?
+echo "$output"
+if [ "$status" -ne 0 ]; then printf 'exit status %%s\n%%s\n' "$status" "$output" > %s; fi`,
+		cmd, filepath.Join(resultsPath, ignoredFailureLog))
+	run := before.Run(append(opts, buildkit.Sh(script))...)
+	logs := run.AddMount(resultsPath, llb.Scratch())
+	if err := warnIgnoredFailure(ctx, c, &logs, ignoredFailureLog); err != nil {
+		return llb.State{}, err
+	}
+	return run.Root(), nil
+}
+
+// warnIgnoredFailure logs the package manager output that an update-all step
+// recorded at path when --ignore-errors let its failure pass.
+func warnIgnoredFailure(ctx context.Context, c client.Client, state *llb.State, path string) error {
+	output, err := buildkit.TryExtractFileFromState(ctx, c, state, path)
+	if err != nil {
+		if isMarkerMissingErr(err, path) {
+			return nil
+		}
+		return err
+	}
+	const maxLogged = 4096
+	if len(output) > maxLogged {
+		output = output[len(output)-maxLogged:]
+	}
+	log.Warnf("Updating packages failed and the error was ignored; the image may still contain outdated packages:\n%s", output)
+	return nil
 }
 
 // absentPackage classifies a requested update that is missing from the

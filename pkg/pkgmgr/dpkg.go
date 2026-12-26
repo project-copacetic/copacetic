@@ -92,6 +92,7 @@ const (
 var requiredDPKGTools = []string{"apt-get", "apt-mark", "dpkg", "sh", "grep", "tee"}
 
 type dpkgManager struct {
+	appliedRecord
 	config                 *buildkit.Config
 	workingFolder          string
 	installationMode       dpkgInstallationMode
@@ -175,6 +176,8 @@ func getAPTImageName(osType, osVersion string, useCachePrefix bool) string {
 	}
 
 	if osType == utils.OSTypeDebian {
+		// Scanners report testing and unstable as "<codename>/sid".
+		version, _, _ = strings.Cut(version, "/")
 		majorVersion := strings.Split(version, ".")[0]
 		major, err := strconv.Atoi(majorVersion)
 		if err == nil && major > 12 {
@@ -216,6 +219,10 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 	imagePlatform, err := currentState.GetPlatform(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to get image platform %w", err)
+	}
+
+	if dm.osVersion == "" {
+		return nil, nil, fmt.Errorf("the %s release of the image is unknown, so no tooling image can be selected", dm.osType)
 	}
 
 	// Probe with manager-detected OS metadata so no-report Ubuntu images use
@@ -288,6 +295,7 @@ func (dm *dpkgManager) InstallUpdates(ctx context.Context, manifest *unversioned
 		return nil, nil, err
 	}
 
+	dm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
@@ -1696,6 +1704,19 @@ func marshalDPKGVersionFloors(updates unversioned.UpdatePackages, installedVersi
 	return []byte(data.String()), nil
 }
 
+// aptStrictUpdate refreshes the package lists and fails if a repository is
+// unreachable, in which case a plain apt-get update succeeds. Finding no upgrades only
+// counts after a strict update. Versions of apt before 2.1, as in Debian 10, ignore the
+// option and only warn.
+const aptStrictUpdate = `{ output=$(LC_ALL=C apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update 2>&1); status=$?; echo "$output"
+  if [ "$status" -eq 0 ]; then case "$output" in *"Failed to fetch"*|*"failed to download"*) status=100;; esac; fi
+  (exit "$status"); }`
+
+// selectUpdatesCmd selects the packages to update in the tooling container.
+func selectUpdatesCmd() string {
+	return fmt.Sprintf("%[1]s || exit $?\nif [ ! -e %[2]s ]; then %[3]s && %[1]s; fi", dpkgSelectUpdatesScriptPath, dpkgUpdatesMarkerPath, aptStrictUpdate)
+}
+
 // Patch a regular debian image with:
 //   - sh and apt-get installed on the image
 //   - valid dpkg status on the image
@@ -1717,9 +1738,17 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 	// Only check for upgradable packages when updating all (no specific updates list).
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		checkUpgradable := fmt.Sprintf(`sh -c 'if apt-get -s upgrade 2>/dev/null | grep -q "^Inst"; then touch %s; fi'`, updatesAvailableMarker)
+		checkUpgradable := fmt.Sprintf(`plan=$(apt-get -s upgrade) || exit $?
+if ! echo "$plan" | grep -q "^Inst"; then
+  %s || exit $?
+  plan=$(apt-get -s upgrade) || exit $?
+fi
+if echo "$plan" | grep -q "^Inst"; then touch %s; fi`, aptStrictUpdate, updatesAvailableMarker)
 		aptGetUpdated = aptGetUpdated.Run(
-			llb.Shlex(checkUpgradable),
+			buildkit.Sh(checkUpgradable),
+			llb.WithProxy(utils.GetProxy()),
+			// A cached success says nothing about the repositories now.
+			llb.IgnoreCache,
 			llb.WithCustomName("Checking for upgradable packages"),
 		).Root()
 
@@ -1754,7 +1783,7 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 	//  - Reports not specifying version epochs correct (e.g. bsdutils=2.36.1-8+deb11u1 instead of with epoch as 1:2.36.1-8+dev11u1)
 	// Note that this keeps the log files from the operation, which we can consider removing as a size optimization in the future.
 
-	var installCmd string
+	var aptGetInstalled llb.State
 	if updates != nil {
 		if err := ValidateOSPackageNames(updates); err != nil {
 			return nil, nil, fmt.Errorf("package name validation failed: %w", err)
@@ -1764,30 +1793,18 @@ func (dm *dpkgManager) installUpdates(ctx context.Context, updates unversioned.U
 		for _, u := range updates {
 			pkgStrings = append(pkgStrings, u.Name)
 		}
-		installCmd = fmt.Sprintf(aptGetInstallTemplate, strings.Join(pkgStrings, " "))
+		aptGetInstalled = aptGetUpdated.Run(
+			llb.Shlex(fmt.Sprintf(aptGetInstallTemplate, strings.Join(pkgStrings, " "))),
+			llb.WithProxy(utils.GetProxy()),
+			llb.WithCustomName(fmt.Sprintf("Installing %d security updates", len(updates))),
+		).Root()
 	} else {
 		// if updates is not specified, update all packages
-		installCmd = `sh -c "output=$(apt-get -o Acquire::Retries=3 upgrade -y && apt-get clean -y && apt-get autoremove -y 2>&1); if [ $? -ne 0 ]; then echo "$output" >>error_log.txt; fi"`
-	}
-
-	var customName string
-	if updates != nil {
-		customName = fmt.Sprintf("Installing %d security updates", len(updates))
-	} else {
-		customName = "Upgrading all packages"
-	}
-	aptGetInstalled := aptGetUpdated.Run(
-		llb.Shlex(installCmd),
-		llb.WithProxy(utils.GetProxy()),
-		llb.WithCustomName(customName),
-	).Root()
-
-	// Validate no errors were encountered if updating all
-	if updates == nil && !ignoreErrors {
-		aptGetInstalled = aptGetInstalled.Run(
-			buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-			llb.WithCustomName("Validating package updates"),
-		).Root()
+		const upgradeCmd = "apt-get -o Acquire::Retries=3 upgrade -y && apt-get clean -y && apt-get autoremove -y"
+		aptGetInstalled, err = upgradeAll(ctx, dm.config.Client, &aptGetUpdated, upgradeCmd, ignoreErrors)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// apt only updates /var/lib/dpkg/status. Once the upgrade has succeeded, drop
@@ -1916,7 +1933,9 @@ func (dm *dpkgManager) unpackAndMergeUpdates(ctx context.Context, updates unvers
 	// downgrading packages sourced from a PPA, private archive, or newer image.
 	if updates == nil {
 		updated = updated.Run(
-			buildkit.Sh(dpkgSelectUpdatesScriptPath),
+			buildkit.Sh(selectUpdatesCmd()),
+			llb.WithProxy(utils.GetProxy()),
+			llb.IgnoreCache,
 			llb.WithCustomName("Analyzing packages for updates"),
 		).Root()
 		if _, err := buildkit.TryExtractFileFromState(ctx, dm.config.Client, &updated, dpkgUpdatesMarkerPath); err != nil {

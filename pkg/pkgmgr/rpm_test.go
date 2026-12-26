@@ -463,6 +463,38 @@ func TestValidateRPMPackageVersions(t *testing.T) {
 			resultsBytes: []byte(""),
 		},
 		{
+			name: "every architecture meets the fixed version",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-2.el9\tx86_64\n"),
+			expectedErrPkgs: []string(nil),
+		},
+		{
+			name: "one architecture is still below the fixed version",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+				{Name: "openssl", InstalledVersion: "3.0-1.el9", FixedVersion: "3.0-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-1.el9\tx86_64\nopenssl\t1:3.0-2.el9\tx86_64\n"),
+			expectedError:   "downloaded package glibc version 2.34-1.el9 lower than required 2.34-2.el9 for update",
+			expectedErrPkgs: []string{"glibc"},
+		},
+		{
+			name: "several architectures do not affect later packages",
+			updates: unversioned.UpdatePackages{
+				{Name: "glibc", InstalledVersion: "2.34-1.el9", FixedVersion: "2.34-2.el9"},
+				{Name: "openssl", InstalledVersion: "3.0-1.el9", FixedVersion: "3.0-2.el9"},
+				{Name: "zlib", InstalledVersion: "1.2-1.el9", FixedVersion: "1.2-2.el9"},
+			},
+			cmp:             rpmComparer,
+			resultsBytes:    []byte("glibc\t(none):2.34-2.el9\ti686\nglibc\t(none):2.34-2.el9\tx86_64\nopenssl\t1:3.0-2.el9\tx86_64\n"),
+			ignoreErrors:    true,
+			expectedErrPkgs: []string{"zlib"},
+		},
+		{
 			name: "already current package needs no archive despite an epoch",
 			updates: unversioned.UpdatePackages{
 				{Name: "openssl", InstalledVersion: "1:1.1.1k-21.cm2", FixedVersion: "1.1.1k-21.cm2"},
@@ -583,6 +615,10 @@ func TestIsValidVersion(t *testing.T) {
 			expectedErr: "",
 		},
 		{
+			testName:    "Invalid version, empty",
+			expectedErr: "upstream_version is empty",
+		},
+		{
 			testName:    "Invalid version, starts with letter",
 			pkgVersion:  "a1.2.3",
 			expectedErr: "upstream_version must start with digit",
@@ -642,6 +678,22 @@ func TestParseManifestFile(t *testing.T) {
 			input:    "package1\t1.0.0.cm2\npackage2\n",
 			expected: nil,
 			wantErr:  true,
+		},
+		{
+			name:     "Several architectures",
+			input:    "glibc\t2.38-1\t1\t1\tv\t(none)\t1\tx86_64\nglibc\t2.38-1\t1\t1\tv\t(none)\t1\ti686\n",
+			expected: nil,
+			wantErr:  true,
+		},
+		{
+			name:     "Epochs",
+			input:    "zlib\t1.3-1\t1\t1\tv\t(none)\t1\tx86_64\t0\tz.src.rpm\nca\t3.0-2\t1\t1\tv\t(none)\t1\tnoarch\t1\tc.src.rpm\n",
+			expected: map[string]string{"zlib": "1.3-1", "ca": "1:3.0-2"},
+		},
+		{
+			name:     "Several instances of one architecture",
+			input:    "gpg-pubkey\t1-1\t1\t1\tv\t(none)\t0\t(none)\ngpg-pubkey\t2-1\t1\t1\tv\t(none)\t0\t(none)\n",
+			expected: map[string]string{"gpg-pubkey": "2-1"},
 		},
 		{
 			name:  "Input with extra tabs",
@@ -1080,6 +1132,24 @@ func TestGetChrootToolImage(t *testing.T) {
 			expected:  "amazonlinux:2023",
 		},
 		{
+			name:      "Amazon Linux 2 as reported by Trivy",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2 (Karoo)",
+			expected:  "amazonlinux:2",
+		},
+		{
+			name:      "Amazon Linux 2023 as reported by Trivy",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2023.6.20241010 (Amazon Linux)",
+			expected:  "amazonlinux:2023",
+		},
+		{
+			name:      "Amazon Linux 1",
+			osType:    utils.OSTypeAmazon,
+			osVersion: "2018.03",
+			expected:  "amazonlinux:1",
+		},
+		{
 			name:      "Oracle Linux 8",
 			osType:    utils.OSTypeOracle,
 			osVersion: "8.9",
@@ -1396,6 +1466,26 @@ func TestRPMUpdateAllUpgradesOnTopOfCheck(t *testing.T) {
 				}
 			}
 			assert.Equal(t, checkDigest, diffLower, "the patch should be diffed against the check step")
+		})
+	}
+}
+
+// The mirrors of Amazon Linux 2023 only know dated releases and "latest".
+func TestDNFChrootReleaseVersion(t *testing.T) {
+	for _, tt := range []struct{ osType, osVersion, want string }{
+		{utils.OSTypeRocky, "9.3", "9.3"},
+		{utils.OSTypeFedora, "45", "45"},
+		{utils.OSTypeAmazon, "2 (Karoo)", "2"},
+		{utils.OSTypeAmazon, "2023", "latest"},
+		{utils.OSTypeAmazon, "2023.6.20241010 (Amazon Linux)", "latest"},
+	} {
+		t.Run(tt.osType+" "+tt.osVersion, func(t *testing.T) {
+			client := updateAllClient(testUpdatesAppliedMarker, rpmIgnoredFailureLogPath, "")
+			rm := &rpmManager{config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, osType: tt.osType, osVersion: tt.osVersion}
+			_, _, err := rm.dnfChrootInstallUpdates(t.Context(), nil, "tool:image", testLinuxPlatform(), false)
+			require.NoError(t, err)
+			command := findCommand(t, solvedCommands(t, client), "COPA_CHROOT_DIR")
+			assert.Contains(t, command.Meta.Env, "COPA_RELEASE_VER="+tt.want)
 		})
 	}
 }
