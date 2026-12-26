@@ -301,6 +301,10 @@ func SelectVersionForAdvisories(pkgType, installedVersion string, advisoryFixedV
 			bestCoverage = coverage
 		}
 	}
+	if pkgType == utils.GoModules || pkgType == utils.GoBinary {
+		// The Go manager takes module versions, also for the standard library.
+		return strings.TrimPrefix(best.value, "go")
+	}
 	return best.value
 }
 
