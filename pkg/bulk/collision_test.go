@@ -287,6 +287,8 @@ func TestSharesTagNames(t *testing.T) {
 		"{{ .SourceTag }}-1-1":        true,
 		`{{ if eq .SourceTag "latest" }}7.0-patched{{ else }}{{ .SourceTag }}-patched{{ end }}`: true,
 		`{{ slice .SourceTag 0 1 }}-patched`:                                                    true,
+		"{{ .SourceTag -}} -2":                                                                  true,
+		"{{ .SourceTag -}}\n-patched":                                                           false,
 		"{{- .SourceTag -}}-patched":                                                            false,
 		"release":                                                                               true,
 		`{{ if eq .SourceTag "7.0" }}x{{ else }}{{ .SourceTag }}-patched{{ end }}`: true,

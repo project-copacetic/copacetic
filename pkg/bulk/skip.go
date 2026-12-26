@@ -158,7 +158,8 @@ func (j *patchJob) sharesTagNames() bool {
 		return false // The default is "{{ .SourceTag }}-patched".
 	}
 	match := plainTagTemplate.FindStringSubmatch(j.target.Tag)
-	return match == nil || strings.Trim(match[1], "-0123456789") == ""
+	// "-}}" removes the white space after it, which cannot be part of a tag anyway.
+	return match == nil || strings.Trim(match[1], "-0123456789 \t\r\n") == ""
 }
 
 // madeFromSource reports whether the image with tag in the job's target repository
