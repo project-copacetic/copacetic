@@ -1068,23 +1068,30 @@ func TestPythonVersionsAtOneLocationAreNotMerged(t *testing.T) {
 	row := func(name, installed, fixed, pkgPath string) unversioned.UpdatePackage {
 		return unversioned.UpdatePackage{Name: name, Type: utils.PythonPackages, InstalledVersion: installed, FixedVersion: fixed, PkgPath: pkgPath}
 	}
-	mixed := unversioned.LangUpdatePackages{row("my-lib", "1.2.3", "1.2.4", ""), row("My_Lib", "2.0.0", "2.0.7", "")}
-	kept := unversioned.LangUpdatePackages{
-		row("same-fix", "1.2.3", "1.2.5", ""), row("same-fix", "1.2.4", "1.2.5", ""),
-		row("two-findings", "1.0.0", "1.0.1", ""), row("two-findings", "1.0.0", "1.0.2", ""),
-		row("two-places", "1.2.3", "1.2.4", "a/site-packages"), row("two-places", "2.0.0", "2.0.7", "b/site-packages"),
+	const site = "usr/local/lib/python3.12/site-packages/"
+	mixed := unversioned.LangUpdatePackages{
+		row("my-lib", "1.2.3", "1.2.4", ""), row("My_Lib", "2.0.0", "2.0.7", ""),
+		row("pkg", "1.2.3", "1.2.4", site+"pkg-1.2.3.dist-info/METADATA"), row("pkg", "2.0.0", "2.0.7", site+"pkg-2.0.0.dist-info/METADATA"),
 	}
-	distinct, ambiguous := splitAmbiguousPythonUpdates(append(slices.Clone(mixed), kept...))
+	unfixed := unversioned.LangUpdatePackages{row("newer-without-fix", "1.2.3", "1.2.4", ""), row("newer-without-fix", "2.0.0", "", "")}
+	kept := unversioned.LangUpdatePackages{
+		row("same-fix", "1.2.3", "1.2.5", ""), row("same-fix", "1.2.4", "1.2.5", ""), row("same-fix", "1.2.4", "", ""),
+		row("two-findings", "1.0.0", "1.0.10", ""), row("two-findings", "1.0.0", "1.0.9", ""), row("two-findings", "1.0.0", "", ""),
+		row("two-places", "1.2.3", "1.2.4", "a/site-packages"), row("two-places", "2.0.0", "2.0.7", "b/site-packages"),
+		row("vendored", "1.2.3", "1.2.4", site+"vendored-1.2.3.dist-info/METADATA"),
+		row("vendored", "1.0.0", "1.0.1", site+"pip/_vendor/vendored-1.0.0.dist-info/METADATA"),
+	}
+	distinct, ambiguous := splitAmbiguousPythonUpdates(slices.Concat(mixed, kept, unfixed))
 	assert.Equal(t, kept, distinct)
-	assert.Equal(t, mixed, ambiguous)
+	assert.Equal(t, slices.Concat(mixed, unfixed), ambiguous)
 
 	pm := &pythonManager{}
 	state := llb.Scratch()
-	got, unpatched, err := pm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: mixed}, false)
+	got, unpatched, err := pm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: slices.Concat(mixed, unfixed)}, false)
 	require.NoError(t, err)
 	assert.Same(t, &state, got)
-	assert.ElementsMatch(t, []string{"my-lib", "My_Lib"}, unpatched)
-	require.Len(t, pm.targetOutcomes, 2)
+	assert.ElementsMatch(t, []string{"my-lib", "My_Lib", "pkg", "newer-without-fix"}, unpatched)
+	require.Len(t, pm.targetOutcomes, 5)
 	for _, outcome := range pm.targetOutcomes {
 		assert.Equal(t, unversioned.TargetStatusSkipped, outcome.Status)
 	}
