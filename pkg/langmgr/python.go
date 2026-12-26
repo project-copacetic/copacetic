@@ -393,6 +393,36 @@ func filterPythonPackages(langUpdates unversioned.LangUpdatePackages) unversione
 	return pythonPackages
 }
 
+// splitAmbiguousPythonUpdates separates the packages that a report lists at one location,
+// or without one, in several installed versions that need different fixes. pip installs
+// one version there, which can be outside the patch level of the others.
+func splitAmbiguousPythonUpdates(updates unversioned.LangUpdatePackages) (distinct, ambiguous unversioned.LangUpdatePackages) {
+	key := func(u *unversioned.UpdatePackage) string {
+		return normalizePythonPackageName(u.Name) + "\x00" + u.PkgPath
+	}
+	rows := make(map[string][]*unversioned.UpdatePackage)
+	mixed := make(map[string]bool)
+	for i := range updates {
+		u := &updates[i]
+		if u.FixedVersion == "" || u.InstalledVersion == "" {
+			continue
+		}
+		k := key(u)
+		mixed[k] = mixed[k] || slices.ContainsFunc(rows[k], func(other *unversioned.UpdatePackage) bool {
+			return u.InstalledVersion != other.InstalledVersion && u.FixedVersion != other.FixedVersion
+		})
+		rows[k] = append(rows[k], u)
+	}
+	for i := range updates {
+		if mixed[key(&updates[i])] {
+			ambiguous = append(ambiguous, updates[i])
+		} else {
+			distinct = append(distinct, updates[i])
+		}
+	}
+	return distinct, ambiguous
+}
+
 func (pm *pythonManager) InstallUpdates(
 	ctx context.Context,
 	currentState *llb.State,
@@ -410,6 +440,16 @@ func (pm *pythonManager) InstallUpdates(
 		return currentState, []string{}, nil
 	}
 
+	pythonUpdates, ambiguous := splitAmbiguousPythonUpdates(pythonUpdates)
+	for i := range ambiguous {
+		u := &ambiguous[i]
+		const reason = "the report has several installed versions with different fixes at the same location"
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, reason)
+		pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	pythonComparer := VersionComparer{isValidPythonVersion, isLessThanPythonVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(pythonUpdates, pythonComparer, ignoreErrors)
 	if err != nil {
@@ -422,7 +462,7 @@ func (pm *pythonManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Python update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique pips: %v", updatesToAttempt)
 

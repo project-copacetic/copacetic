@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1059,4 +1060,32 @@ func TestStaleSitePackagesCleanupScript(t *testing.T) {
 		"requests_toolbelt",
 		"pyyaml_env_tag-0.1.dist-info",
 	}, remaining)
+}
+
+// pip installs one version at a location, so the fixes of two installed versions must
+// not become one upgrade.
+func TestPythonVersionsAtOneLocationAreNotMerged(t *testing.T) {
+	row := func(name, installed, fixed, pkgPath string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: name, Type: utils.PythonPackages, InstalledVersion: installed, FixedVersion: fixed, PkgPath: pkgPath}
+	}
+	mixed := unversioned.LangUpdatePackages{row("my-lib", "1.2.3", "1.2.4", ""), row("My_Lib", "2.0.0", "2.0.7", "")}
+	kept := unversioned.LangUpdatePackages{
+		row("same-fix", "1.2.3", "1.2.5", ""), row("same-fix", "1.2.4", "1.2.5", ""),
+		row("two-findings", "1.0.0", "1.0.1", ""), row("two-findings", "1.0.0", "1.0.2", ""),
+		row("two-places", "1.2.3", "1.2.4", "a/site-packages"), row("two-places", "2.0.0", "2.0.7", "b/site-packages"),
+	}
+	distinct, ambiguous := splitAmbiguousPythonUpdates(append(slices.Clone(mixed), kept...))
+	assert.Equal(t, kept, distinct)
+	assert.Equal(t, mixed, ambiguous)
+
+	pm := &pythonManager{}
+	state := llb.Scratch()
+	got, unpatched, err := pm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: mixed}, false)
+	require.NoError(t, err)
+	assert.Same(t, &state, got)
+	assert.ElementsMatch(t, []string{"my-lib", "My_Lib"}, unpatched)
+	require.Len(t, pm.targetOutcomes, 2)
+	for _, outcome := range pm.targetOutcomes {
+		assert.Equal(t, unversioned.TargetStatusSkipped, outcome.Status)
+	}
 }
