@@ -22,7 +22,8 @@ var PackageAndPushFunc = packageAndPush
 // chartExists reports whether the registry already has ociRef. A lookup that
 // fails, for example because only helm has the credentials, counts as no.
 var chartExists = func(ctx context.Context, ociRef string) bool {
-	ref, err := name.ParseReference(strings.TrimPrefix(ociRef, "oci://"))
+	// Helm writes the "+" of a version, which a tag cannot have, as "_".
+	ref, err := name.ParseReference(strings.ReplaceAll(strings.TrimPrefix(ociRef, "oci://"), "+", "_"))
 	if err != nil {
 		return false
 	}
