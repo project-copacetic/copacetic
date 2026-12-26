@@ -758,7 +758,12 @@ echo "$updates"
 echo "$errors" >&2
 if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
 if [ "$status" -eq 100 ] || [ -n "$updates" ]; then echo > %[3]s; exit 0; fi
-%[4]s || { echo "cannot tell whether updates are available: a package repository is unavailable" >&2; exit 1; }`,
+%[4]s
+case $? in
+0) ;;
+100) echo > %[3]s ;; # The repository is available again.
+*) echo "cannot tell whether updates are available: a package repository is unavailable" >&2; exit 1 ;;
+esac`,
 		tool, makecacheArgs, rpmUpdatesMarker, checkRepos)
 }
 

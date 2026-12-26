@@ -167,8 +167,12 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 		const updatesAvailableMarker = "/updates.txt"
 		// pacman -Qu exits with 1 both without updates and on a failure. Only the
 		// messages tell them apart.
-		checkUpgradable := fmt.Sprintf(`if errors=$(LC_ALL=C /usr/bin/pacman -Qu 2>&1 >/dev/null); then touch %s; exit 0; fi
-case "$errors" in *"error: "*|*"database file for "*) echo "$errors" >&2; exit 1;; esac`, updatesAvailableMarker)
+		checkUpgradable := fmt.Sprintf(`errors=$(LC_ALL=C /usr/bin/pacman -Qu 2>&1 >/dev/null)
+status=$?
+if [ "$status" -eq 0 ]; then touch %s; exit 0; fi
+case "$status:$errors" in 1:*"error: "*|1:*"database file for "*) ;; 1:*) exit 0 ;; esac
+echo "pacman -Qu failed with status $status: $errors" >&2
+exit 1`, updatesAvailableMarker)
 		stateWithCheck := pacmanUpdated.Run(
 			llb.Args([]string{shellPath, "-c", checkUpgradable}),
 			llb.WithCustomName("Checking for available updates"),
