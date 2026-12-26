@@ -704,7 +704,9 @@ func evaluateJob(ctx context.Context, j *patchJob, reports *reportIndex, opts *t
 		j.fail(err)
 		return
 	}
-	existing, err := discoverExistingPatchTags(j.base.repo, j.base.tag, revisionCheck(ctx, j))
+	existing, err := discoverExistingPatchTags(j.base.repo, j.base.tag, func(tag string) (bool, error) {
+		return madeFromSource(ctx, j, tag)
+	})
 	if err != nil {
 		if opts.Push {
 			j.fail(fmt.Errorf("cannot tell which patched tags already exist, so a push could overwrite one: %w", err))

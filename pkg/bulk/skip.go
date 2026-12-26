@@ -75,8 +75,10 @@ type existingPatchTags struct {
 // discoverExistingPatchTags finds the tags "<baseTag>" and "<baseTag>-N" in the
 // repository, without architecture-specific tags such as "<baseTag>-386".
 //
-// isRevision is nil if only Copa can have made these tags. Otherwise it decides
-// whether the latest one, also "<baseTag>" itself, is a patched image of this source.
+// A tag does not show which image it was made from: another job can have a template that
+// gives the same one, and a target registry keeps only the last part of a repository.
+// isRevision therefore decides whether the latest one, also "<baseTag>" itself, is a
+// patched image of this source.
 func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string) (bool, error)) (existingPatchTags, error) {
 	repository, err := name.NewRepository(repo)
 	if err != nil {
@@ -110,19 +112,17 @@ func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string)
 		return matching[i].version < matching[j].version
 	})
 
-	if isRevision != nil {
-		for len(matching) > 0 {
-			latest := matching[len(matching)-1].tag
-			ok, err := isRevision(latest)
-			if err != nil {
-				return existingPatchTags{}, fmt.Errorf("failed to read the origin of '%s:%s': %w", repo, latest, err)
-			}
-			if ok {
-				break
-			}
-			log.Debugf("'%s:%s' is not a patched image of this source", repo, latest)
-			matching = matching[:len(matching)-1]
+	for len(matching) > 0 {
+		latest := matching[len(matching)-1].tag
+		ok, err := isRevision(latest)
+		if err != nil {
+			return existingPatchTags{}, fmt.Errorf("failed to read the origin of '%s:%s': %w", repo, latest, err)
 		}
+		if ok {
+			break
+		}
+		log.Debugf("'%s:%s' is not a patched image of this source", repo, latest)
+		matching = matching[:len(matching)-1]
 	}
 
 	result := existingPatchTags{revisions: make([]string, len(matching)), all: allTags}
@@ -131,17 +131,6 @@ func discoverExistingPatchTags(repo, baseTag string, isRevision func(tag string)
 	}
 	result.next = nextPatchTag(baseTag, result.revisions, allTags)
 	return result, nil
-}
-
-// revisionCheck returns nil if the name of an existing image alone proves that it is
-// a patched image of the job's source. A target registry keeps only the last part of
-// the source's repository, and tags can be ambiguous as well (see sharesTagNames).
-// Then only the source recorded in the image tells.
-func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) {
-	if !j.sharesTagNames() && helm.CanonicalRepository(j.base.repo) == helm.CanonicalRepository(j.source.repo) {
-		return nil
-	}
-	return func(tag string) (bool, error) { return madeFromSource(ctx, j, tag) }
 }
 
 // plainTagTemplate matches a target template that only puts text around the source tag.

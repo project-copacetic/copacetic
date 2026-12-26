@@ -87,7 +87,7 @@ func TestDiscoverExistingPatchTags(t *testing.T) {
 				return tt.allTags, nil
 			}
 
-			result, err := discoverExistingPatchTags(tt.repo, tt.baseTag, nil)
+			result, err := discoverExistingPatchTags(tt.repo, tt.baseTag, anyRevision)
 
 			if tt.expectError {
 				require.Error(t, err)
@@ -151,7 +151,7 @@ func TestDiscoverExistingPatchTags_ArchSuffixesExcluded(t *testing.T) {
 				return tt.allTags, nil
 			}
 
-			result, err := discoverExistingPatchTags("registry.io/alpine", tt.baseTag, nil)
+			result, err := discoverExistingPatchTags("registry.io/alpine", tt.baseTag, anyRevision)
 			require.NoError(t, err)
 			if len(tt.expected) == 0 {
 				assert.Empty(t, result.revisions)
@@ -200,14 +200,14 @@ func TestDiscoverExistingPatchTags_RegistryError(t *testing.T) {
 		return nil, fmt.Errorf("registry auth failed")
 	}
 
-	_, err := discoverExistingPatchTags("registry.io/nginx", "1.25.3-patched", nil)
+	_, err := discoverExistingPatchTags("registry.io/nginx", "1.25.3-patched", anyRevision)
 	require.ErrorContains(t, err, "registry auth failed")
 
 	// A repository that does not exist yet has no tags.
 	listAllTags = func(name.Repository) ([]string, error) {
 		return nil, fmt.Errorf("list tags: %w", &transport.Error{StatusCode: http.StatusNotFound})
 	}
-	result, err := discoverExistingPatchTags("registry.io/nginx", "1.25.3-patched", nil)
+	result, err := discoverExistingPatchTags("registry.io/nginx", "1.25.3-patched", anyRevision)
 	require.NoError(t, err)
 	assert.Empty(t, result.revisions)
 	assert.Equal(t, "1.25.3-patched", result.next)
@@ -712,7 +712,7 @@ func TestEvaluatePatchAction(t *testing.T) {
 				return tt.reportResult, "linux/amd64", nil
 			}
 
-			existing, err := discoverExistingPatchTags(tt.repo, tt.baseTag, nil)
+			existing, err := discoverExistingPatchTags(tt.repo, tt.baseTag, anyRevision)
 			require.NoError(t, err)
 			result := evaluatePatchAction(tt.repo, existing, tt.scanner, tt.reports, "os", "patch", func() (patchTargets, error) {
 				return patchTargets{platforms: []ocispec.Platform{{OS: linuxOS, Architecture: "amd64"}}, single: true}, nil
@@ -817,3 +817,6 @@ func TestSkipNeedsAReportOfEveryPatchedPlatform(t *testing.T) {
 		})
 	}
 }
+
+// anyRevision takes every tag with a matching name for a patched image of the source.
+func anyRevision(string) (bool, error) { return true, nil }

@@ -156,7 +156,10 @@ func TestSourceReportWithoutOSScan(t *testing.T) {
 		assert.Equal(t, i == 0, err == nil, "%s: %v", arch, err)
 	}
 	for pkgTypes, wantErr := range map[string]string{"os": "", "os,library": "they were not scanned"} {
-		run := &fakeRun{tags: map[string][]string{"index.docker.io/library/nginx": {"1.0-patched"}}}
+		run := &fakeRun{
+			tags:     map[string][]string{"index.docker.io/library/nginx": {"1.0-patched"}},
+			recorded: map[string][]string{"nginx:1.0-patched": {"docker.io/library/nginx:1.0"}},
+		}
 		run.install(t)
 		err := runBulk(t, `images: [{name: nginx, image: nginx, tags: {strategy: list, list: ["1.0"]}}]`,
 			&types.Options{Push: true, Report: dir, Scanner: "trivy", PkgTypes: pkgTypes})
@@ -242,6 +245,7 @@ func TestSourceReportScope(t *testing.T) {
 				content := writeReport(t, path, "nginx:1.0-patched", arch)
 				require.NoError(t, os.WriteFile(path, []byte(strings.Replace(content, "CVE-1", "CVE-2", 1)), 0o600))
 				run.tags = map[string][]string{"index.docker.io/library/nginx": {"1.0-patched"}}
+				run.recorded = map[string][]string{"nginx:1.0-patched": {"docker.io/library/nginx:1.0"}}
 			}
 			run.install(t)
 			require.NoError(t, runBulk(t, fmt.Sprintf(image, tt.selected), &types.Options{Push: true, Report: dir, Scanner: "trivy", PkgTypes: "os"}))
@@ -328,4 +332,22 @@ images:
 `, &types.Options{Push: true})
 	require.ErrorContains(t, err, "would all be written to r.io/nginx:1.0-patched")
 	assert.Empty(t, run.jobs)
+}
+
+// Another entry can have a template that gives its image the name of a revision, also in
+// the repository of the source.
+func TestRevisionOfAnotherSourceTagIsNotSkipped(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "report.json"), []byte(`{"SchemaVersion":2,"ArtifactName":"r.io/app:1.0-patched-1","Metadata":{"OS":{"Family":"debian","Name":"12"},`+
+		`"ImageConfig":{"architecture":"amd64","os":"linux"}},"Results":[{"Class":"os-pkgs","Type":"debian"}]}`), 0o600))
+	for recorded, want := range map[string]map[string]string{
+		"r.io/app:1.0": {},
+		"r.io/app:2.0": {"r.io/app:1.0": "r.io/app:1.0-patched"},
+	} {
+		run := &fakeRun{tags: map[string][]string{"r.io/app": {"1.0-patched-1"}}, recorded: map[string][]string{"r.io/app:1.0-patched-1": {recorded}}}
+		run.install(t)
+		require.NoError(t, runBulk(t, `images: [{name: a, image: r.io/app, tags: {strategy: list, list: ["1.0"]}}]`,
+			&types.Options{Push: true, Report: dir, Scanner: "trivy", PkgTypes: "os"}))
+		assert.Equal(t, want, run.patched(), recorded)
+	}
 }
