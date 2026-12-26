@@ -890,7 +890,7 @@ func (rm *rpmManager) unpackAndMergeUpdates(ctx context.Context, updates unversi
 									pkg_name=$(echo "$package" | sed 's/^"\(.*\)"$/\1/')
 									pkg_version=$(echo "$version" | sed 's/^"\(.*\)"$/\1/')
 
-									packages_formatted="$packages_formatted $pkg_name-${pkg_version#*:}" # without the epoch
+									packages_formatted="$packages_formatted $pkg_name-$pkg_version"
 
 								done <<< "$(echo "$json_str" | tr -d '{}\n' | tr ',' '\n')"
 

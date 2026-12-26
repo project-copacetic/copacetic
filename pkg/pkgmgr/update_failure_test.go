@@ -651,3 +651,22 @@ func TestRPMDistrolessSelectionFailsWhenRepositoriesAreUnavailable(t *testing.T)
 		})
 	}
 }
+
+// Without its epoch, a package can be recorded as its update, which is then not installed.
+func TestRPMDistrolessDatabaseKeepsEpochs(t *testing.T) {
+	client := updateAllClient(rpmUpdatesMarker, rpmIgnoredFailureLogPath, "")
+	rm := &rpmManager{
+		config: &buildkit.Config{Client: client, ImageState: llb.Scratch()}, osType: utils.OSTypeAzureLinux, osVersion: "3.0.20240727",
+		packageInfo: map[string]string{"ca": "1:3.0-2.azl3", "zlib": "1.3-1.azl3"},
+	}
+	_, _, err := rm.unpackAndMergeUpdates(t.Context(), nil, "tool:image", testLinuxPlatform(), false)
+	require.NoError(t, err)
+	root := t.TempDir()
+	output, err := runCommand(t, findCommand(t, solvedCommands(t, client), "PACKAGES_PRESENT_ALL"), root, map[string]string{
+		"tdnf": `echo "$*" >> $ROOT/tdnf.log; mkdir -p $ROOT/tmp/rootfs/var/lib/rpm`,
+	})
+	require.NoError(t, err, output)
+	calls, err := os.ReadFile(filepath.Join(root, "tdnf.log"))
+	require.NoError(t, err)
+	assert.Contains(t, string(calls), " ca-1:3.0-2.azl3 zlib-1.3-1.azl3\n")
+}
