@@ -1,6 +1,7 @@
 package langmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1279,7 +1280,7 @@ func (gm *golangManager) planGoModules(ctx context.Context, state *llb.State, up
 // an error that says why. updated has the files that are not in state yet.
 func (gm *golangManager) verifyGoModules(
 	ctx context.Context, state *llb.State, targets []goModuleTarget, workspaces *goWorkspaces,
-	updates unversioned.LangUpdatePackages, updated map[string]*goModuleFiles,
+	updates unversioned.LangUpdatePackages, updated map[string]*goModuleFiles, rejected map[string]bool,
 ) ([]string, error) {
 	gm.observedModules = make(map[string][]string, len(updates))
 	members := make(map[string][]*modfile.File)
@@ -1300,6 +1301,12 @@ func (gm *golangManager) verifyGoModules(
 	proven := make(map[string]bool, len(updates))
 	for i := range targets {
 		target := &targets[i]
+		if rejected[target.dir] {
+			// Its go.mod file can name the fixed version, and its vendor directory another.
+			failed = append(failed, goUpdateKeys(target.updates)...)
+			reasons = errors.Join(reasons, fmt.Errorf("%s: the update failed, so the module stays as it is", target.goModPath))
+			continue
+		}
 		files := updated[target.dir]
 		if files == nil {
 			var err error
@@ -1583,7 +1590,14 @@ func (gm *golangManager) upgradePackagesInImage(
 		state = vendored
 	}
 
-	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, nil)
+	rejected := make(map[string]bool)
+	for i := range targets {
+		dir := targets[i].dir
+		if root := workspaces.of[dir]; !done[cmp.Or(root, dir)] {
+			rejected[dir] = true
+		}
+	}
+	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, nil, rejected)
 	if err != nil {
 		log.Error(err)
 		if !ignoreErrors {
@@ -1929,6 +1943,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 	state := *currentState
 
 	updated := make(map[string]*goModuleFiles, len(targets))
+	rejected := maps.Clone(excluded)
 	for i := range targets {
 		if excluded[targets[i].dir] {
 			continue
@@ -1939,7 +1954,8 @@ func (gm *golangManager) upgradePackagesWithTooling(
 			if !ignoreErrors {
 				return currentState, goUpdateKeys(updates), err
 			}
-			continue // The module stays as it is.
+			rejected[targets[i].dir] = true
+			continue
 		}
 		state = newState
 		updated[targets[i].dir] = files
@@ -1953,7 +1969,7 @@ func (gm *golangManager) upgradePackagesWithTooling(
 
 	log.Warn("Note: Go binaries are not automatically rebuilt in tooling container strategy. Updated go.mod/go.sum only.")
 
-	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, updated)
+	failed, err := gm.verifyGoModules(ctx, &state, targets, workspaces, updates, updated, rejected)
 	if err != nil {
 		log.Error(err)
 		if !ignoreErrors {

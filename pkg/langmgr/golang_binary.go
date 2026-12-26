@@ -322,7 +322,7 @@ type goSourceHints struct {
 type goSourceResolver struct {
 	hints    goSourceHints
 	binaries []*provenance.BinaryInfo // every Go binary found in the image
-	reported int                      // how many Go binaries the report names
+	reported []string                 // the paths of every Go binary that the report names
 	// declaredModule returns the module path in the go.mod at the root of a source
 	// repository, or "".
 	declaredModule func(repoURL, ref string) string
@@ -347,11 +347,22 @@ func (r *goSourceResolver) identifies(b *provenance.BinaryInfo, repoURL, ref str
 	return mainModule != "" && r.declaredModule(repoURL, ref) == mainModule
 }
 
+// missesReported reports whether a Go binary that the report names could not be
+// inspected. A hint can be about that one.
+func (r *goSourceResolver) missesReported() bool {
+	return slices.ContainsFunc(r.reported, func(reported string) bool {
+		return !slices.ContainsFunc(r.binaries, func(b *provenance.BinaryInfo) bool { return absImagePath(b.Path) == reported })
+	})
+}
+
 // belongs reports whether a repository hint is about b. A binary that does not say
 // which module it is gets the hint only if nothing else can be meant.
 func (r *goSourceResolver) belongs(b *provenance.BinaryInfo, repoURL, ref string) bool {
 	if b.MainModule() != "" {
 		return r.identifies(b, repoURL, ref)
+	}
+	if r.missesReported() {
+		return false
 	}
 	for _, other := range r.binaries {
 		if other.Path != b.Path && (other.MainModule() == "" || r.identifies(other, repoURL, ref)) {
@@ -381,7 +392,7 @@ func (r *goSourceResolver) tagBelongs(b *provenance.BinaryInfo) bool {
 	if r.tagContradicts(b) {
 		return false
 	}
-	alone := !slices.ContainsFunc(r.binaries, func(other *provenance.BinaryInfo) bool {
+	alone := !r.missesReported() && !slices.ContainsFunc(r.binaries, func(other *provenance.BinaryInfo) bool {
 		return other.Path != b.Path && !sameSource(b, other)
 	})
 	imageName, _, _ := strings.Cut(path.Base(r.hints.imageRef), "@")
@@ -500,7 +511,7 @@ func (gm *golangManager) patchGoBinaries(
 			imageRef: gm.imageRef,
 		},
 		binaries:       binaries,
-		reported:       len(gm.allReportedGoBinaryPaths()),
+		reported:       gm.allReportedGoBinaryPaths(),
 		declaredModule: gm.readDeclaredModule(ctx),
 	}
 	if label := extractOCISourceLabel(gm.config); label != "" {
@@ -551,8 +562,8 @@ func (gm *golangManager) rebuildGoBinary(ctx context.Context, state *llb.State, 
 	if t.synthetic {
 		// The module path of a synthetic binary was taken from --go-vcs-url, so it
 		// cannot show that the URL is about this binary.
-		if resolver.reported > 1 {
-			return nil, fmt.Errorf("--go-vcs-url cannot be tied to one of the %d binaries that could not be inspected", resolver.reported)
+		if len(resolver.reported) > 1 {
+			return nil, fmt.Errorf("--go-vcs-url cannot be tied to one of the %d binaries that could not be inspected", len(resolver.reported))
 		}
 		hints = resolver.hints
 	} else {

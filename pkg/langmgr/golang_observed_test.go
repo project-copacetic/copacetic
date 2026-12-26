@@ -1,6 +1,9 @@
 package langmgr
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/report"
@@ -587,4 +591,51 @@ func TestModuleNeedsTheFixWithoutItsWorkspace(t *testing.T) {
 	assert.Equal(t, []string{"go get example.org/lib@v1.2.4"}, commands)
 	require.Error(t, target.verify(target.beforeGoModData, nil, target.updates))
 	require.NoError(t, target.verify([]byte("module example.org/app\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n"), nil, target.updates))
+}
+
+// failingVendorClient fails every solve that has to update a vendor directory.
+type failingVendorClient struct{ fakeGatewayClient }
+
+func (c *failingVendorClient) Solve(ctx context.Context, req gwclient.SolveRequest) (*gwclient.Result, error) { //nolint:gocritic // interface signature
+	for _, raw := range req.Definition.Def {
+		var op pb.Op
+		if err := op.UnmarshalVT(raw); err != nil {
+			return nil, err
+		}
+		if exec := op.GetExec(); exec != nil && strings.Contains(strings.Join(exec.Meta.Args, " "), "go mod vendor") {
+			return nil, errors.New("exit code 1")
+		}
+	}
+	return c.fakeGatewayClient.Solve(ctx, req)
+}
+
+// The go.mod file can name the fixed version while the vendor directory has an older one.
+func TestFailedVendorUpdateIsNotVerified(t *testing.T) {
+	goMod := []byte("module example.org/m\n\ngo 1.24.0\n\nrequire example.org/lib v1.2.4\n")
+	for _, inImage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inImage=%t", inImage), func(t *testing.T) {
+			files := map[string][]byte{
+				"/srv/a/go.mod": goMod, "/src/srv/a/go.mod": goMod, "/srv/b/go.mod": goMod, "/src/srv/b/go.mod": goMod,
+				"/srv/a/vendor/modules.txt": []byte("# example.org/lib v1.2.3\n"),
+			}
+			if inImage {
+				files[goCheckFile] = []byte("ok")
+			}
+			reads := 0
+			gm := &golangManager{config: &buildkit.Config{Client: &failingVendorClient{fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}}
+			update := func(dir string) unversioned.UpdatePackage {
+				return unversioned.UpdatePackage{Name: "example.org/lib", Type: utils.GoModules, PkgPath: dir + "/go.mod", InstalledVersion: "v1.2.3", FixedVersion: "1.2.4"}
+			}
+			state := llb.Scratch()
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: []unversioned.UpdatePackage{update("srv/a"), update("srv/b")}}, true)
+			require.NoError(t, err)
+			got := map[string]unversioned.TargetOutcomeStatus{}
+			for _, outcome := range gm.LastTargetOutcomes() {
+				got[outcome.PkgPath] = outcome.Status
+			}
+			assert.Equal(t, map[string]unversioned.TargetOutcomeStatus{
+				"srv/a/go.mod": unversioned.TargetStatusFailed, "srv/b/go.mod": unversioned.TargetStatusVerified,
+			}, got)
+		})
+	}
 }

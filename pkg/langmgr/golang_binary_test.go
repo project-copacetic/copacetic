@@ -610,13 +610,20 @@ func TestAllReportedGoBinaryPaths(t *testing.T) {
 func TestSourceHintKnowsBinariesWithoutUpdates(t *testing.T) {
 	const lib = "github.com/some/lib"
 	anonymous := "=== BINARY: /srv/helper ===\n/target/srv/helper: go1.21.5\n\tpath\tcommand-line-arguments\n\tdep\t" + lib + "\tv1.2.3\th1:x=\n\n"
-	client := &fakeGoBuildClient{detected: anonymous + detectedGoBinary("/srv/app", "go1.21.5", "github.com/org/app", "")}
-	gm := &golangManager{config: &buildkit.Config{Client: client}, goVCSURL: "https://github.com/org/app@v1.0.0"}
-	state := llb.Image("app")
-	_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
-		goBinaryRow("CVE-1", "srv/helper", lib, "v1.2.3", "1.2.4"), goBinaryRow("CVE-2", "srv/app", "stdlib", "v1.21.5", "1.21.9"),
-	}}, true)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"/srv/helper", "/srv/app"}, client.scanned)
-	assert.Empty(t, client.builds, "the hint is about the application")
+	for name, detected := range map[string]string{
+		"inspected":     anonymous + detectedGoBinary("/srv/app", "go1.21.5", "github.com/org/app", ""),
+		"not inspected": anonymous,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeGoBuildClient{detected: detected}
+			gm := &golangManager{config: &buildkit.Config{Client: client}, goVCSURL: "https://github.com/org/app@v1.0.0"}
+			state := llb.Image("app")
+			_, _, err := gm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+				goBinaryRow("CVE-1", "srv/helper", lib, "v1.2.3", "1.2.4"), goBinaryRow("CVE-2", "srv/app", "stdlib", "v1.21.5", "1.21.9"),
+			}}, true)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"/srv/helper", "/srv/app"}, client.scanned)
+			assert.Empty(t, client.builds, "the hint is about the application")
+		})
+	}
 }
