@@ -123,8 +123,11 @@ func sourceReports(ctx context.Context, paths []string, opts *types.Options) (bo
 		if found.osNotExamined {
 			return nil, false, fmt.Errorf("report %s has no result for OS packages, so they were not scanned", found.path)
 		}
-		// Copa leaves the platform of such a report in a directory unpatched.
 		languageOnly := found.osType == "" && strings.Contains(opts.PkgTypes, utils.PkgTypeLibrary)
+		if found.osType == "" && !languageOnly {
+			return nil, false, fmt.Errorf("report %s has no OS information, so it says nothing about OS packages", found.path)
+		}
+		// Copa leaves the platform of such a report in a directory unpatched.
 		if !targets.single && !languageOnly && !buildkit.IsSupportedOSType(found.osType) {
 			return nil, false, fmt.Errorf("report %s has no supported OS", found.path)
 		}

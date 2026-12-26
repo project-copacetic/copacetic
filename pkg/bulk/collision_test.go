@@ -170,6 +170,22 @@ func TestSourceReportWithoutOSScan(t *testing.T) {
 	}
 }
 
+// A report that does not name the OS says nothing about its packages.
+func TestSourceReportWithoutOSInformation(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"SchemaVersion":2,"ArtifactName":"nginx:1.0","Metadata":{"ImageConfig":{"architecture":"amd64","os":"linux"}},`+
+		`"Results":[{"Class":"lang-pkgs","Type":"gobinary","Target":"app"}]}`), 0o600))
+	for _, architectures := range [][]string{{"amd64"}, {"amd64", "arm64"}} {
+		for pkgTypes, used := range map[string]bool{"os": false, "library": true} {
+			run := &fakeRun{platforms: map[string][]string{"nginx:1.0": architectures}}
+			run.install(t)
+			require.NoError(t, runBulk(t, `images: [{name: nginx, image: nginx, platforms: [linux/amd64], tags: {strategy: list, list: ["1.0"]}}]`,
+				&types.Options{Push: true, Report: file, Scanner: "trivy", PkgTypes: pkgTypes}))
+			assert.Equal(t, used, run.jobs["nginx:1.0"].Report != "", "%v %s", architectures, pkgTypes)
+		}
+	}
+}
+
 func TestOutputNamesFitTheFileSystem(t *testing.T) {
 	repository := "registry.example.com/" + strings.Repeat("long/", 36) + "app"
 	dir := t.TempDir()
