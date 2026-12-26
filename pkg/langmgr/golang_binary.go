@@ -142,6 +142,9 @@ func (t *goBinaryTarget) accepts(u *unversioned.UpdatePackage, toolchainPatchLev
 	}
 
 	current, linked := t.info.Dependencies[u.Name]
+	if other, replaced := t.info.Replaced[u.Name]; replaced && !linked {
+		return false, fmt.Sprintf("%s has %s in place of the module, whose version is unknown", t.path, other)
+	}
 	mainModule := t.info.MainModule()
 	// A module below the main module's path can be a dependency of its own.
 	if mainModule != "" && !linked && (u.Name == mainModule || strings.HasPrefix(u.Name, mainModule+"/")) {
@@ -170,6 +173,10 @@ func (t *goBinaryTarget) vulnerableTo(u *unversioned.UpdatePackage) bool {
 	}
 	built, linked := t.info.Dependencies[u.Name]
 	if !linked {
+		// The code of a replacement can be a copy of the vulnerable version.
+		if _, replaced := t.info.Replaced[u.Name]; replaced {
+			return true
+		}
 		if u.Name != t.info.MainModule() {
 			return false
 		}

@@ -484,6 +484,11 @@ func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
 		result.info.ModulePath, result.info.Main = module, main
 		return result
 	}
+	replaced := func(by string) *goBinaryTarget {
+		result := target("/b", "go1.21.5", "github.com/org/b@v1.0.0", nil)
+		result.info.Replaced = map[string]string{lib: by}
+		return result
+	}
 	dependent := func() *goBinaryTarget {
 		return target("/a", "go1.21.5", "github.com/org/a@v1.0.0", map[string]string{lib: "v1.2.3"})
 	}
@@ -505,6 +510,8 @@ func TestPathlessFindingInABinaryThatCannotBeFixed(t *testing.T) {
 		"unrelated binary":                   {module, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", nil), ""},
 		"compiler outside the minor version": {stdlib, target("/b", "go1.20.1", "github.com/org/b@v1.0.0", nil), "outside the minor version"},
 		"unknown compiler":                   {stdlib, target("/b", "devel", "github.com/org/b@v1.0.0", nil), "is unknown"},
+		"local copy of the dependency":       {module, replaced("./lib"), "./lib in place of the module"},
+		"fork of the dependency":             {module, replaced("github.com/fork/lib"), "github.com/fork/lib in place of the module"},
 		"dependency on another branch":       {anyVersion, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", map[string]string{lib: "v1.3.1"}), "already contains v1.3.1"},
 		"dependency with the branch's fix":   {anyVersion, target("/b", "go1.21.5", "github.com/org/b@v1.0.0", map[string]string{lib: "v1.3.2"}), ""},
 		"compiler on another branch":         {branches, target("/b", "go1.22.1", "github.com/org/b@v1.0.0", nil), "already built with go1.22.1"},
