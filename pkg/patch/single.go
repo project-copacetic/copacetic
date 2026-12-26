@@ -1281,7 +1281,7 @@ func populateValidatedManifest(
 				observed := outcome.ObservedVersion
 				if observed != "" {
 					outUpdate.FixedVersion = observed
-					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, observed) {
+					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, observed) {
 						rowOK = true
 					}
 				}

@@ -121,12 +121,15 @@ const (
 // TargetOutcome records the positively observed result of attempting to patch a single
 // package instance (identified by Type, Name, and PkgPath).
 type TargetOutcome struct {
-	Type             string              `json:"type"`
-	Name             string              `json:"name"`
-	PkgPath          string              `json:"pkgPath,omitempty"`
-	InstalledVersion string              `json:"installedVersion,omitempty"`
-	SelectedVersion  string              `json:"selectedVersion,omitempty"`
-	ObservedVersion  string              `json:"observedVersion,omitempty"`
-	Status           TargetOutcomeStatus `json:"status"`
-	Reason           string              `json:"reason,omitempty"`
+	Type             string `json:"type"`
+	Name             string `json:"name"`
+	PkgPath          string `json:"pkgPath,omitempty"`
+	InstalledVersion string `json:"installedVersion,omitempty"`
+	// VulnerabilityID limits the outcome to one finding. An empty one covers every
+	// finding of the target.
+	VulnerabilityID string              `json:"vulnerabilityID,omitempty"`
+	SelectedVersion string              `json:"selectedVersion,omitempty"`
+	ObservedVersion string              `json:"observedVersion,omitempty"`
+	Status          TargetOutcomeStatus `json:"status"`
+	Reason          string              `json:"reason,omitempty"`
 }
