@@ -285,7 +285,10 @@ func TestSharesTagNames(t *testing.T) {
 		"copa-{{ .SourceTag }}":       true,
 		"{{ .SourceTag }}-2":          true,
 		"{{ .SourceTag }}-1-1":        true,
-		"release":                     true,
+		`{{ if eq .SourceTag "latest" }}7.0-patched{{ else }}{{ .SourceTag }}-patched{{ end }}`: true,
+		`{{ slice .SourceTag 0 1 }}-patched`:                                                    true,
+		"{{- .SourceTag -}}-patched":                                                            false,
+		"release":                                                                               true,
 		`{{ if eq .SourceTag "7.0" }}x{{ else }}{{ .SourceTag }}-patched{{ end }}`: true,
 	} {
 		j := &patchJob{source: imageRef{repo: "r.io/app", tag: "7.0"}, target: TargetSpec{Tag: template}}

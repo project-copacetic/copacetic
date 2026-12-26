@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -143,23 +144,21 @@ func revisionCheck(ctx context.Context, j *patchJob) func(string) (bool, error) 
 	return func(tag string) (bool, error) { return madeFromSource(ctx, j, tag) }
 }
 
+// plainTagTemplate matches a target template that only puts text around the source tag.
+var plainTagTemplate = regexp.MustCompile(`^[^{}]*\{\{-?\s*\.SourceTag\s*-?\}\}([^{}]*)$`)
+
 // sharesTagNames reports whether the output of another source tag can have the name of
 // the job's output or of a revision of it, which is "<base>-N". It cannot if the target
 // template puts something after the source tag that has more than digits and hyphens:
 // "<source>-N-patched" is no "<source>-patched-N". With the template "{{ .SourceTag }}-2",
-// however, source tag "7.0-2" gives "7.0-2-2", the second revision of "7.0-2".
+// however, source tag "7.0-2" gives "7.0-2-2", the second revision of "7.0-2". Any other
+// template, such as one with a condition, can give two source tags the same output.
 func (j *patchJob) sharesTagNames() bool {
-	const probe = "copa-probe"
-	output, err := resolveTargetTag(j.target, probe)
-	if err != nil {
-		return true
+	if j.target.Tag == "" {
+		return false // The default is "{{ .SourceTag }}-patched".
 	}
-	i := strings.LastIndex(output, probe)
-	if i < 0 {
-		return true // Every source tag has the same output.
-	}
-	prefix, suffix := output[:i], output[i+len(probe):]
-	return prefix+j.source.tag+suffix != j.base.tag || strings.Trim(suffix, "-0123456789") == ""
+	match := plainTagTemplate.FindStringSubmatch(j.target.Tag)
+	return match == nil || strings.Trim(match[1], "-0123456789") == ""
 }
 
 // madeFromSource reports whether the image with tag in the job's target repository
