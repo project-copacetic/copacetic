@@ -71,12 +71,29 @@ func compareSemver(a, b string) (int, bool) {
 	return va.Compare(vb), true
 }
 
+// goPrerelease matches the prerelease of a Go release, such as 1.26rc1.
+var goPrerelease = regexp.MustCompile(`^(\d+\.\d+)(\.\d+)?(rc|beta)(\d+)$`)
+
+// goModuleVersion returns a version of a module or of the standard library without the
+// prefix that scanners can give it. A Go release such as go1.26rc1 is named like a module
+// version, 1.26.0-rc.1, as advisories do.
+func goModuleVersion(version string) string {
+	version = strings.TrimPrefix(strings.TrimPrefix(version, "go"), "v")
+	if m := goPrerelease.FindStringSubmatch(version); m != nil {
+		patch := m[2]
+		if patch == "" {
+			patch = ".0"
+		}
+		return m[1] + patch + "-" + m[3] + "." + m[4]
+	}
+	return version
+}
+
 func compareGo(a, b string) (int, bool) {
-	// Scanners omit the "v" that Go versions need, or name a Go release go1.26.1.
-	a, b = strings.TrimPrefix(strings.TrimPrefix(a, "go"), "v"), strings.TrimPrefix(strings.TrimPrefix(b, "go"), "v")
+	a, b = goModuleVersion(a), goModuleVersion(b)
 	va, vb := "v"+a, "v"+b
 	if !gosemver.IsValid(va) || !gosemver.IsValid(vb) {
-		// The standard library has the version of its Go release, such as 1.26rc1.
+		// A custom Go release can have another suffix.
 		if goversion.IsValid("go"+a) && goversion.IsValid("go"+b) {
 			return goversion.Compare("go"+a, "go"+b), true
 		}
@@ -303,7 +320,7 @@ func SelectVersionForAdvisories(pkgType, installedVersion string, advisoryFixedV
 	}
 	if pkgType == utils.GoModules || pkgType == utils.GoBinary {
 		// The Go manager takes module versions, also for the standard library.
-		return strings.TrimPrefix(best.value, "go")
+		return goModuleVersion(best.value)
 	}
 	return best.value
 }
