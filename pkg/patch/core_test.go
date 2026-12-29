@@ -1170,3 +1170,9 @@ func TestImageConfigWithAnnotationsRecordsOriginalChainID(t *testing.T) {
 	assert.Equal(t, identity.ChainID([]digest.Digest{digest.FromString("os"), digest.FromString("old patch")}).String(), image.Config.Labels[types.LabelPatchOriginalChainID])
 	assert.Equal(t, "yes", image.Config.Labels["keep"])
 }
+
+func TestUserImageReferenceKeepsTheTag(t *testing.T) {
+	pinned := "docker.io/org/app@sha256:" + strings.Repeat("a", 64)
+	assert.Equal(t, "docker.io/org/app:v1.2.3", userImageReference(&Options{ImageName: pinned, SourceImageName: "docker.io/org/app:v1.2.3"}))
+	assert.Equal(t, "org/app:v1", userImageReference(&Options{ImageName: "org/app:v1"}))
+}

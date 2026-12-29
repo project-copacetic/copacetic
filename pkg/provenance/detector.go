@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"path"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/frontend/gateway/client"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -37,6 +41,9 @@ func stripOuterQuotes(s string) string {
 	if len(s) < 2 {
 		return s
 	}
+	if unquoted, err := strconv.Unquote(s); err == nil && s[0] == '"' {
+		return unquoted
+	}
 	first, last := s[0], s[len(s)-1]
 	if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
 		return s[1 : len(s)-1]
@@ -45,12 +52,14 @@ func stripOuterQuotes(s string) string {
 }
 
 // DetectGoBinaries detects all Go binaries in an image using a single BuildKit operation.
-// It mounts the target image and runs `go version -m` on all executable files.
+// It mounts the target image and runs `go version -m` on the executables in common
+// binary locations and on reportedPaths, wherever those are.
 func (d *Detector) DetectGoBinaries(
 	ctx context.Context,
 	gwClient client.Client,
 	targetState *llb.State,
 	platform *specs.Platform,
+	reportedPaths []string,
 ) ([]*BinaryInfo, error) {
 	if gwClient == nil {
 		return nil, fmt.Errorf("gateway client is nil")
@@ -92,9 +101,9 @@ cat > "$HELPER" << 'ENDHELPER'
 bin="$1"
 OUTPUT="$2"
 GO_BIN="$3"
+NAME="${4:-${bin#/target}}"
 if [ -n "$bin" ] && [ -f "$bin" ]; then
-    realpath="${bin#/target}"
-    printf '=== BINARY: %%s ===\n' "$realpath" >> "$OUTPUT"
+    printf '=== BINARY: %%s ===\n' "$NAME" >> "$OUTPUT"
     filemode=$(stat -c '%%a' "$bin" 2>/dev/null || stat -f '%%Lp' "$bin" 2>/dev/null || echo "755")
     fileowner=$(stat -c '%%u:%%g' "$bin" 2>/dev/null || echo "0:0")
     printf '=== FILEMODE: %%s ===\n' "$filemode" >> "$OUTPUT"
@@ -122,13 +131,49 @@ for dir in /target/usr/local/bin /target/usr/bin /target/bin /target/sbin /targe
     fi
 done
 
+# resolve follows symlinks in the path of a file as in the image, so that an absolute one
+# starts at the root of the image and none leaves it.
+resolve() {
+    rest="$1" cur="" links=0
+    while [ -n "$rest" ]; do
+        name="${rest%%%%/*}"
+        case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+        case "$name" in
+            ""|.) continue ;;
+            ..) cur="${cur%%/*}"; continue ;;
+        esac
+        if [ -L "/target$cur/$name" ]; then
+            links=$((links + 1))
+            if [ "$links" -gt 40 ]; then return 1; fi
+            link="$(readlink "/target$cur/$name")"
+            case "$link" in /*) cur="" ;; esac
+            rest="$link/$rest"
+        else
+            cur="$cur/$name"
+        fi
+    done
+    printf '%%s\n' "$cur"
+}
+
+# Binaries named by the report can be anywhere.
+for f in "$@"; do
+    if file="$(resolve "$f")"; then "$HELPER" "/target$file" "$OUTPUT" "$GO_BIN" "$f"; fi
+done
+
 # Ensure file exists even if no binaries found
 touch "$OUTPUT"
 `, outputFile)
 
+	var scanPaths []string
+	for _, p := range reportedPaths {
+		if p = path.Clean("/" + p); !strings.ContainsAny(p, "\r\n\x00") {
+			scanPaths = append(scanPaths, p)
+		}
+	}
+
 	// Run the detection script with target image mounted at /target
 	execState := tooling.Run(
-		llb.Shlex("sh -c '"+strings.ReplaceAll(script, "'", "'\"'\"'")+"'"),
+		llb.Args(append([]string{"sh", "-c", script, "copa-detect"}, scanPaths...)),
 		llb.AddMount("/target", *targetState, llb.Readonly),
 	).Root()
 
@@ -165,7 +210,7 @@ touch "$OUTPUT"
 	log.Debugf("Binary detection raw output (%d bytes):\n%s", len(outputBytes), string(outputBytes))
 
 	// Parse the output
-	binaries := d.parseGoVersionOutput(string(outputBytes))
+	binaries := uniqueByPath(d.parseGoVersionOutput(string(outputBytes)))
 
 	if len(binaries) == 0 {
 		log.Debug("No Go binaries detected in the image")
@@ -178,10 +223,22 @@ touch "$OUTPUT"
 	return binaries, nil
 }
 
+// uniqueByPath keeps the first entry for each path: a reported binary can also be
+// in one of the common locations.
+func uniqueByPath(binaries []*BinaryInfo) []*BinaryInfo {
+	seen := make(map[string]bool, len(binaries))
+	return slices.DeleteFunc(binaries, func(b *BinaryInfo) bool {
+		dup := seen[b.Path]
+		seen[b.Path] = true
+		return dup
+	})
+}
+
 // parseGoVersionOutput parses the output of `go version -m` for multiple binaries.
 func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 	var binaries []*BinaryInfo
 	var current *BinaryInfo
+	lastDep := "" // module of the previous line, if that was a dep line
 
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
@@ -194,10 +251,8 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 				binaries = append(binaries, current)
 			}
 			// Start new binary
-			path := strings.TrimPrefix(line, "=== BINARY: ")
-			path = strings.TrimSuffix(path, " ===")
 			current = &BinaryInfo{
-				Path:          path,
+				Path:          strings.TrimSuffix(strings.TrimPrefix(line, "=== BINARY: "), " ==="),
 				Dependencies:  make(map[string]string),
 				BuildSettings: make(map[string]string),
 				VCS:           make(map[string]string),
@@ -248,6 +303,8 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 			continue
 		}
 
+		replaced := lastDep
+		lastDep = ""
 		switch fields[0] {
 		case "path":
 			current.ModulePath = fields[1]
@@ -261,6 +318,23 @@ func (d *Detector) parseGoVersionOutput(output string) []*BinaryInfo {
 		case "dep":
 			if len(fields) >= 3 {
 				current.Dependencies[fields[1]] = fields[2]
+				lastDep = fields[1]
+			}
+		case "=>":
+			// The code comes from the replacement, not from the module above it.
+			// Local replacements have no version and prove nothing.
+			if replaced != "" {
+				delete(current.Dependencies, replaced)
+				versioned := len(fields) >= 3 && semver.IsValid(fields[2])
+				if versioned {
+					current.Dependencies[fields[1]] = fields[2]
+				}
+				if !versioned || fields[1] != replaced {
+					if current.Replaced == nil {
+						current.Replaced = make(map[string]string)
+					}
+					current.Replaced[replaced] = fields[1]
+				}
 			}
 		case "build":
 			// Build settings come as key=value pairs
@@ -358,6 +432,8 @@ func (d *Detector) ConvertBinaryInfoToBuildInfoWithLabels(bi *BinaryInfo, imageL
 	if trimpath, ok := bi.BuildSettings["-trimpath"]; ok && trimpath == "true" {
 		buildInfo.BuildFlags = append(buildInfo.BuildFlags, "-trimpath")
 	}
+
+	carrySettings(buildInfo, bi.Path, bi.BuildSettings)
 
 	// If the original binary had no VCS info, add -buildvcs=false to prevent
 	// Go from embedding pseudo-versions from the cloned git repo

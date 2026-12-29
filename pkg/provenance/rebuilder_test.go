@@ -3,6 +3,8 @@ package provenance
 import (
 	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -39,9 +41,9 @@ func TestDetermineBaseImage(t *testing.T) {
 			want: "golang:" + golangToolingTag,
 		},
 		{
-			name:      "empty build info",
+			name:      "unknown Go version still has the tooling image",
 			buildInfo: &BuildInfo{},
-			want:      "",
+			want:      "golang:" + golangToolingTag,
 		},
 	}
 
@@ -1092,5 +1094,73 @@ func TestGenerateGoModDeterministicOrder(t *testing.T) {
 
 	for i := 0; i < 20; i++ {
 		assert.Equal(t, want, rebuilder.generateGoMod(buildInfo, updates))
+	}
+}
+
+// A binary that does not record its main package must not be replaced by whichever
+// program the source happens to contain.
+func TestDiscoverUnknownMainPackage(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not available")
+	}
+	for _, tt := range []struct {
+		name, binary string
+		mains        []string
+		constraint   string // build constraint of the main packages
+		tags         string
+		level        string // GOAMD64
+		want         string
+		workspace    bool
+	}{
+		{"root and command", "app", []string{".", "cmd/worker"}, "", "", "", "", false},
+		{"named like the binary", "worker", []string{".", "cmd/worker", "cmd/homeworker"}, "", "", "", "cmd/worker", false},
+		{"two of that name", "worker", []string{"cmd/worker", "tools/worker"}, "", "", "", "", false},
+		{"only one program", "app", []string{"tools/server"}, "", "", "", "tools/server", false},
+		{"none", "app", nil, "", "", "", "", false},
+		{"behind the binary's tags", "app", []string{"tools/server"}, "enterprise && !oss", "-tags=netgo,enterprise", "", "tools/server", false},
+		{"behind other tags", "app", []string{"tools/server"}, "enterprise", "-tags=netgo", "", "", false},
+		{"behind the binary's amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v3", "tools/server", false},
+		{"behind another amd64 level", "app", []string{"tools/server"}, "amd64.v3", "", "v1", "", false},
+		{"in a workspace", "app", []string{"tools/server"}, "", "", "", "tools/server", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "src")
+			require.NoError(t, os.MkdirAll(filepath.Join(source, "lib"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, "go.mod"), []byte("module example.com/app\n\ngo 1.21\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(source, "lib", "lib.go"), []byte("package lib\n"), 0o600))
+			header := ""
+			if tt.constraint != "" {
+				header = "//go:build " + tt.constraint + "\n\n"
+			}
+			if tt.workspace {
+				require.NoError(t, os.WriteFile(filepath.Join(source, "go.work"), []byte("go 1.21\n\nuse .\n"), 0o600))
+			}
+			for _, main := range tt.mains {
+				require.NoError(t, os.MkdirAll(filepath.Join(source, main), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(source, main, "main.go"), []byte(header+"package main\n\nfunc main() {}\n"), 0o600))
+			}
+			prefix := filepath.Join(dir, "prefix")
+			require.NoError(t, os.WriteFile(prefix, []byte("pwd; :"), 0o600))
+			info := &BuildInfo{BuildArgs: map[string]string{"GOOS": "linux", "GOARCH": "amd64", "GOAMD64": tt.level}}
+			if tt.tags != "" {
+				info.BuildFlags = []string{tt.tags}
+			}
+			list := filepath.Join(dir, "list")
+			require.NoError(t, os.WriteFile(list, []byte("GOTOOLCHAIN=local "+listCommand(info, goBin)), 0o600))
+			script := strings.NewReplacer("/tmp/copa_build_prefix", prefix, "/tmp/copa_list_prefix", list).Replace(discoverAndBuildScript)
+			cmd := exec.Command("sh", "-c", script, "discover", tt.binary, filepath.Join(dir, "out"), ".")
+			cmd.Dir = source
+			cmd.Env = append(os.Environ(), "GOFLAGS=")
+			out, err := cmd.CombinedOutput()
+			if tt.want == "" {
+				require.Error(t, err, string(out))
+				assert.Contains(t, string(out), "does not record its main package")
+				return
+			}
+			require.NoError(t, err, string(out))
+			assert.Contains(t, string(out), "/src/"+tt.want+"\n")
+		})
 	}
 }

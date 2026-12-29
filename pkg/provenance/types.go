@@ -1,5 +1,7 @@
 package provenance
 
+import "github.com/moby/buildkit/client/llb"
+
 // RebuildStrategy defines how Copa should attempt to rebuild Go binaries.
 type RebuildStrategy int
 
@@ -40,12 +42,17 @@ type BinaryInfo struct {
 	Path string
 	// GoVersion is the Go version used to build the binary (e.g., "go1.21.5").
 	GoVersion string
-	// ModulePath is the main module path (e.g., "github.com/example/app").
+	// ModulePath is the import path of the main package, which may be a
+	// subdirectory of the main module (e.g., "github.com/example/app/cmd/app").
 	ModulePath string
 	// Main is the main module info (path and version).
 	Main string
-	// Dependencies maps module names to versions.
+	// Dependencies maps the modules linked into the binary to their versions. A
+	// replaced module is listed as its replacement.
 	Dependencies map[string]string
+	// Replaced maps the modules whose code comes from another module or from a local
+	// directory to that module or directory.
+	Replaced map[string]string
 	// BuildSettings contains build settings (CGO_ENABLED, GOOS, GOARCH, ldflags, etc.).
 	BuildSettings map[string]string
 	// VCS contains version control info (vcs, vcs.revision, vcs.time, vcs.modified).
@@ -69,6 +76,12 @@ type RebuildContext struct {
 	ImageRef         string
 	GoVCSURL         string
 	ImageSourceLabel string // org.opencontainers.image.source OCI label
+	// ToolchainPatchLevel is the --toolchain-patch-level value. Empty keeps the Go
+	// version of the original binary unless the updated dependencies need a newer one.
+	ToolchainPatchLevel string
+	// UnknownMainPackage means that the original binary does not say which package it
+	// is, so the rebuild fails unless the source leaves only one choice.
+	UnknownMainPackage bool
 }
 
 // RebuildResult contains the outcome of a rebuild attempt.
@@ -78,6 +91,9 @@ type RebuildResult struct {
 	Success bool
 	// Strategy is the strategy that was used.
 	Strategy string
+	// BuildState is the state in which the binary was built. RebuiltInfoFile in it
+	// describes the new binary; see ParseRebuiltInfo.
+	BuildState *llb.State
 	// Error is the error if rebuild failed.
 	Error error
 	// Warnings are non-fatal issues encountered.
