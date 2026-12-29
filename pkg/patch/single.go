@@ -2,11 +2,14 @@ package patch
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -192,7 +195,14 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 
-	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
+	if common.ReportExaminedNothing(updates, opts.PkgTypes) {
+		return nil, fmt.Errorf("%w: %s", errNothingExamined, common.NoOSResults)
+	}
+
+	reportHasNoUpdates := updates != nil && !updates.HasFixes()
+	if reportHasNoUpdates && len(updates.OSUpdates)+len(updates.LangUpdates) > 0 {
+		log.Warn("None of the reported vulnerabilities has a fix that the patch level allows, so there is nothing to install.")
+	}
 
 	// Create the BuildKit client after report parsing to preserve parse-error
 	// behavior, then run a shell-less native Chisel preflight before handling an
@@ -477,11 +487,11 @@ func patchSingleArchImageWithSourceAndUpdates(
 		return nil, err
 	}
 	if updates != nil {
-		var osErrored, langErrored []string
+		var validated *unversioned.UpdateManifest
 		if patchResult != nil {
-			osErrored, langErrored = patchResult.OSErroredPackages, patchResult.LangErroredPackages
+			validated = patchResult.ValidatedUpdates
 		}
-		result.Summary = updates.CombinedSummaryAfterPatch(osErrored, langErrored)
+		result.Summary = updates.CombinedSummaryAfterPatch(validated)
 	}
 	return result, nil
 }
@@ -641,8 +651,9 @@ func resolveSinglePlatformSource(ctx context.Context, image string, ref referenc
 // Origin-integrity failures take precedence; other loader errors remain authoritative.
 func selectPatchWaitError(waitErr, patchBuildErr error) error {
 	// The loader/progress goroutines can observe cancellation before Build
-	// returns the integrity failure that caused it. Preserve that cause.
-	if errors.Is(patchBuildErr, errOriginIntegrity) {
+	// returns the integrity, end-of-life or nothing-applied failure that caused
+	// it. Preserve that cause.
+	if errors.Is(patchBuildErr, errOriginIntegrity) || errors.Is(patchBuildErr, errEOLOperatingSystem) || errors.Is(patchBuildErr, common.ErrNothingApplied) {
 		return patchBuildErr
 	}
 	if errors.Is(waitErr, errOriginIntegrity) {
@@ -790,6 +801,10 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 		return nil
 	}
 
+	if os := updates.ForeignOS(); os != "" {
+		return fmt.Errorf("the scan report describes a %s image, and only Linux images can be patched; generate the report for the selected platform", os)
+	}
+
 	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArch == "" {
 		return nil
@@ -886,10 +901,20 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 	}
 
 	log.Debugf("Getting image descriptor for %s...", patchedImageName)
-	patchedDesc, err := utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	var patchedDesc *ispec.Descriptor
+	var err error
+	if pushed {
+		var exported *ispec.Descriptor
+		if patchResult != nil {
+			exported = patchResult.exported
+		}
+		patchedDesc, err = pushedDescriptor(ctx, patchedImageName, exported)
+	} else {
+		patchedDesc, err = utils.GetImageDescriptor(ctx, patchedImageName, runtime)
+	}
 	if patchedDesc == nil && err == nil && runtime == imageloader.Docker {
 		var source *buildkit.ImageSource
-		if keeps, storeErr := localStoreKeepsManifests(ctx); !pushed && (storeErr != nil || !keeps) {
+		if keeps, storeErr := localStoreKeepsManifests(ctx); storeErr != nil || !keeps {
 			// A classic Docker store keeps no manifest for the image just loaded
 			// into it, and a same-named registry image is a different object.
 			// Leave the digest unknown; the annotations added below still
@@ -900,7 +925,6 @@ func createPatchResultWithStates(ctx context.Context, imageName reference.Named,
 			// Older Docker inspection succeeds without exposing a descriptor.
 			// Recover the exported image's exact native archive identity, just as
 			// source capture does, so index assembly retains a real child digest.
-			// A pushed image is identified by its registry manifest.
 			source, err = resolveImageSource(ctx, patchedImageName)
 		}
 		if err == nil && source != nil {
@@ -1067,25 +1091,8 @@ func executePatchBuild(
 ) (*Result, *types.PlatformVEX, error) {
 	var pkgType string
 	var validatedManifest *unversioned.UpdateManifest
-	var originErr error
+	var typedErr error
 	var patchResult *Result // Store the patch result with preserved states
-
-	if updates != nil {
-		// create a new manifest with the successfully patched packages
-		validatedManifest = &unversioned.UpdateManifest{
-			Metadata: unversioned.Metadata{
-				OS: unversioned.OS{
-					Type:    updates.Metadata.OS.Type,
-					Version: updates.Metadata.OS.Version,
-				},
-				Config: unversioned.Config{
-					Arch: updates.Metadata.Config.Arch,
-				},
-			},
-			OSUpdates:   []unversioned.UpdatePackage{},
-			LangUpdates: []unversioned.UpdatePackage{},
-		}
-	}
 
 	solveResponse, err := bkClient.Build(ctx, buildConfig.SolveOpt, copaProduct, func(ctx context.Context, c gwclient.Client) (*gwclient.Result, error) {
 		// Create patch context and options
@@ -1106,7 +1113,6 @@ func executePatchBuild(
 			ExpectedSourceDigest: expectedSourceDigest,
 			RequireBaseManifest:  requireBaseManifest,
 			Updates:              updates,
-			ValidatedUpdates:     validatedManifest,
 			WorkingFolder:        workingFolder,
 			IgnoreError:          ignoreError,
 			ReturnState:          false, // Always solve for Docker export
@@ -1120,8 +1126,8 @@ func executePatchBuild(
 		// Execute the core patching logic
 		result, err := executePatchCoreWithSourceAnnotations(patchCtx, patchOpts, sourceAnnotations)
 		if err != nil {
-			if errors.Is(err, errOriginIntegrity) {
-				originErr = err
+			if errors.Is(err, errOriginIntegrity) || errors.Is(err, errEOLOperatingSystem) || errors.Is(err, common.ErrNothingApplied) {
+				typedErr = err
 			}
 			return nil, err
 		}
@@ -1132,30 +1138,26 @@ func executePatchBuild(
 		// Update validation data for VEX document generation
 		pkgType = result.PackageType
 
-		// Build validated manifest using positive per-target outcomes when available,
-		// falling back to report-minus-errored-names for managers that don't report
-		// structured outcomes. When multiple paths share an image-level VEX identity
-		// (type, name, installedVersion, vulnerabilityID) and any path failed or
-		// remained unresolved, suppress the aggregate VEX fixed claim for that identity.
-		if validatedManifest != nil && updates != nil {
-			populateValidatedManifest(validatedManifest, updates, result.ErroredPackages, result.LangTargetOutcomes, result.LangOutcomePackageTypes)
-		}
+		validatedManifest = result.ValidatedUpdates
 
 		return result.Result, nil
 	}, buildChannel)
 
 	// BuildKit can serialize callback errors and lose Go error identity.
 	// Build waits for the callback; retain its typed integrity failure locally
-	// so the caller cannot downgrade it to an ignorable platform failure.
-	if originErr != nil {
-		return nil, nil, originErr
+	// so the caller cannot downgrade it to an ignorable platform failure, and
+	// its end-of-life and nothing-applied errors so that the user sees that cause.
+	if typedErr != nil {
+		return nil, nil, typedErr
 	}
 
 	// Currently can only validate updates if updating via scanner
 	var patchedImageDigest string
 	if err == nil && solveResponse != nil {
-		digest := solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
-		patchedImageDigest = digest
+		patchedImageDigest = solveResponse.ExporterResponse[exptypes.ExporterImageDigestKey]
+		if patchResult != nil {
+			patchResult.exported = exportedDescriptor(solveResponse.ExporterResponse)
+		}
 	}
 	hasValidatedUpdates := validatedManifest != nil &&
 		(len(validatedManifest.OSUpdates) > 0 || len(validatedManifest.LangUpdates) > 0)
@@ -1186,26 +1188,108 @@ func executePatchBuild(
 	return patchResult, platformVEX, err
 }
 
+// exportedDescriptor returns the manifest that BuildKit reports to have exported,
+// or nil if it reports none. The size is 0 if BuildKit reports only the digest.
+func exportedDescriptor(response map[string]string) *ispec.Descriptor {
+	if encoded := response[exptypes.ExporterImageDescriptorKey]; encoded != "" {
+		var desc ispec.Descriptor
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err == nil {
+			err = json.Unmarshal(data, &desc)
+		}
+		if err == nil && desc.Digest.Validate() == nil {
+			// The caller sets the annotations and the platform.
+			return &ispec.Descriptor{MediaType: desc.MediaType, Digest: desc.Digest, Size: desc.Size}
+		}
+		log.Debugf("Ignoring the exporter's image descriptor %q: %v", encoded, err)
+	}
+	if dgst := digest.Digest(response[exptypes.ExporterImageDigestKey]); dgst.Validate() == nil {
+		return &ispec.Descriptor{Digest: dgst}
+	}
+	return nil
+}
+
+// pushedDescriptor returns the descriptor of the image that BuildKit just pushed.
+// A local image of the same name can be an older one, so only the exporter's
+// answer and the registry count.
+func pushedDescriptor(ctx context.Context, patchedImageName string, exported *ispec.Descriptor) (*ispec.Descriptor, error) {
+	if exported == nil {
+		return utils.GetRemoteImageDescriptor(ctx, patchedImageName)
+	}
+	if exported.MediaType != "" && exported.Size > 0 {
+		return exported, nil
+	}
+	named, err := reference.ParseNormalizedNamed(patchedImageName)
+	if err != nil {
+		return nil, fmt.Errorf("parse pushed image name %q: %w", patchedImageName, err)
+	}
+	return utils.GetRemoteImageDescriptor(ctx, reference.TrimNamed(named).Name()+"@"+exported.Digest.String())
+}
+
 // shouldIncludeOSUpdates returns true if OS updates should be included based on package types.
 func shouldIncludeOSUpdates(pkgTypes []string) bool {
 	return slices.Contains(pkgTypes, utils.PkgTypeOS)
 }
 
+// validatedUpdateManifest returns the updates in the report that the patch
+// verified, or nil without a report. The VEX document and the patch summary are
+// both made from it.
+func validatedUpdateManifest(
+	updates *unversioned.UpdateManifest,
+	osErrored, langErrored []string,
+	outcomes []unversioned.TargetOutcome,
+	outcomePackageTypes []string,
+) *unversioned.UpdateManifest {
+	if updates == nil {
+		return nil
+	}
+	validated := &unversioned.UpdateManifest{
+		Metadata:    updates.Metadata,
+		OSUpdates:   []unversioned.UpdatePackage{},
+		LangUpdates: []unversioned.UpdatePackage{},
+	}
+	populateValidatedManifest(validated, updates, osErrored, langErrored, outcomes, outcomePackageTypes)
+	return validated
+}
+
+// pythonNameSeparators are the characters that PEP 503 treats as one separator.
+var pythonNameSeparators = regexp.MustCompile(`[-_.]+`)
+
+// vexComponent is what a VEX document can tell apart: it names a package by its
+// ecosystem, name and version, and not by the file that contains it.
+type vexComponent struct{ ecosystem, name, version string }
+
+// vexComponentOf returns the component of an update, so that every spelling of a
+// Python name, and a Go module in a binary and in a go.mod file, count as one.
+func vexComponentOf(u *unversioned.UpdatePackage) vexComponent {
+	c := vexComponent{u.Type, u.Name, u.InstalledVersion}
+	switch u.Type {
+	case utils.PythonPackages:
+		c.name = strings.ToLower(pythonNameSeparators.ReplaceAllString(u.Name, "-"))
+	case utils.GoModules, utils.GoBinary:
+		c.ecosystem, c.name = "golang", strings.ToLower(u.Name)
+		c.version = strings.TrimPrefix(u.InstalledVersion, "v")
+	}
+	return c
+}
+
 // populateValidatedManifest fills validatedManifest with updates that were
-// positively verified and eligible for image-level VEX reporting.
+// positively verified and eligible for image-level VEX reporting. OS and language
+// package failures are given separately, because a name is unique only within its
+// ecosystem.
 //
 // For language packages:
 //   - If structured TargetOutcomes were reported for a (Type, Name, PkgPath) instance,
 //     the instance is considered remediated only when Status == TargetStatusVerified
 //     and ObservedVersion satisfies the advisory.
 //   - If an advisory affects multiple paths of the same logical component
-//     (Type, Name, InstalledVersion, VulnerabilityID) and ANY path is unpatched,
+//     (see vexComponentOf) with one VulnerabilityID and ANY path is unpatched,
 //     skipped, or failed, the aggregate VEX fixed claim for that component+advisory
 //     is suppressed so OpenVEX never overstates remediation.
 func populateValidatedManifest(
 	validatedManifest *unversioned.UpdateManifest,
 	updates *unversioned.UpdateManifest,
-	erroredPackages []string,
+	osErrored, langErrored []string,
 	outcomes []unversioned.TargetOutcome,
 	outcomePackageTypes []string,
 ) {
@@ -1213,45 +1297,18 @@ func populateValidatedManifest(
 		return
 	}
 
-	errored := make(map[string]struct{}, len(erroredPackages))
-	for _, e := range erroredPackages {
-		errored[e] = struct{}{}
-	}
 	for _, u := range updates.OSUpdates {
-		if _, bad := errored[u.Name]; !bad {
+		if u.FixedVersion != "" && !slices.Contains(osErrored, u.Name) {
 			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
 		}
 	}
 
-	type targetKey struct{ pkgType, name, pkgPath, installed string }
-	outcomeByTarget := make(map[targetKey]unversioned.TargetOutcome, len(outcomes))
-	reportedTypes := make(map[string]bool, len(outcomePackageTypes))
-	for _, t := range outcomePackageTypes {
-		reportedTypes[t] = true
-	}
-	for _, o := range outcomes {
-		k := targetKey{o.Type, o.Name, o.PkgPath, o.InstalledVersion}
-		// Never let a later verified outcome overwrite a prior failure/skip for
-		// the same (type, name, pkgPath, installed) key (e.g. pathless outcomes across two apps).
-		if existing, exists := outcomeByTarget[k]; exists && existing.Status != unversioned.TargetStatusVerified {
-			continue
-		}
-		outcomeByTarget[k] = o
-		reportedTypes[o.Type] = true
-	}
+	results := common.NewLangResults(langErrored, outcomes, outcomePackageTypes)
 
-	// Only known supported language package types can use the legacy
-	// error-list fallback; unsupported plugin package types have no manager and
-	// must NEVER be credited as fixed.
-	supportedLangTypes := map[string]bool{
-		utils.PythonPackages: true,
-		utils.NodePackages:   true,
-		utils.GoModules:      true,
-		utils.GoBinary:       true,
-		utils.DotNetPackages: true,
+	type vexAggKey struct {
+		component vexComponent
+		vulnID    string
 	}
-
-	type vexAggKey struct{ pkgType, name, installed, vulnID string }
 	blockedAgg := make(map[vexAggKey]bool)
 
 	type candidateRow struct {
@@ -1263,35 +1320,11 @@ func populateValidatedManifest(
 
 	for i := range updates.LangUpdates {
 		u := &updates.LangUpdates[i]
-		aggKey := vexAggKey{u.Type, u.Name, u.InstalledVersion, u.VulnerabilityID}
-		rowOK := false
+		aggKey := vexAggKey{vexComponentOf(u), u.VulnerabilityID}
 		outUpdate := *u
-
-		switch {
-		case u.FixedVersion == "":
-			// Advisory was not satisfied by the selected version (e.g. patch-level cap).
-			rowOK = false
-		case reportedTypes[u.Type]:
-			outcome, hasOutcome := outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, u.InstalledVersion}]
-			if !hasOutcome && u.InstalledVersion != "" {
-				// Fall back to outcomes recorded without InstalledVersion (e.g. synthetic test fixtures).
-				outcome, hasOutcome = outcomeByTarget[targetKey{u.Type, u.Name, u.PkgPath, ""}]
-			}
-			if hasOutcome && outcome.Status == unversioned.TargetStatusVerified {
-				observed := outcome.ObservedVersion
-				if observed != "" {
-					outUpdate.FixedVersion = observed
-					if u.AdvisoryFixedVersions == "" || report.AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, observed) {
-						rowOK = true
-					}
-				}
-			}
-		case supportedLangTypes[u.Type]:
-			_, bad := errored[u.Name]
-			rowOK = !bad
-		default:
-			// Unsupported language type: no manager ran, so never claim fixed.
-			rowOK = false
+		observed, rowOK := results.Fixed(u)
+		if observed != "" {
+			outUpdate.FixedVersion = observed
 		}
 
 		if !rowOK && u.VulnerabilityID != "" {

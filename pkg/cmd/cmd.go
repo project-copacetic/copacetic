@@ -170,6 +170,10 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			if ua.push && ua.ociDir != "" {
+				return errors.New("--push cannot be used with --oci-dir")
+			}
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
@@ -221,7 +225,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 	flags.BoolVarP(&ua.push, "push", "p", false, "Push patched image to destination registry")
 	flags.StringVar(&ua.inputOCILayout, "input-oci-layout", "", "Read the source image from an OCI Image Layout directory (requires --oci-dir; incompatible with --push and --loader)")
 	flags.StringVar(&ua.ociDir, "oci-dir", "",
-		"Create OCI layout at specified directory for multi-platform images (only used when --push is not specified; must not be the current directory or one of its parents)")
+		"Create OCI layout at specified directory for multi-platform images (cannot be used with --push; must not be the current directory or one of its parents)")
 	flags.StringSliceVar(&ua.platform, "platform", nil,
 		"Target platform(s) for multi-arch images when no report directory is provided (e.g., linux/amd64,linux/arm64). "+
 			"Valid platforms: linux/amd64, linux/arm64, linux/riscv64, linux/ppc64le, linux/s390x, linux/386, linux/arm/v7, linux/arm/v6. "+

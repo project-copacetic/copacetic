@@ -70,6 +70,18 @@ func TestNewPatchCmdValidation(t *testing.T) {
 			expectedErrorContains: "--input-oci-layout cannot be used with --push",
 		},
 		{
+			name:                  "FAIL: OCI output rejects push for a named image",
+			args:                  []string{"--image", "alpine:latest", "--oci-dir", "./output", "--push"},
+			expectValidationError: true,
+			expectedErrorContains: "--push cannot be used with --oci-dir",
+		},
+		{
+			name:                  "FAIL: OCI output rejects push in bulk mode",
+			args:                  []string{"--config", "config.yaml", "--oci-dir", "./output", "--push"},
+			expectValidationError: true,
+			expectedErrorContains: "--push cannot be used with --oci-dir",
+		},
+		{
 			name:                  "FAIL: OCI input rejects daemon loader",
 			args:                  []string{"--image", "example.com/acme/app:1.0", "--input-oci-layout", "./input", "--oci-dir", "./output", "--loader", "docker"},
 			expectValidationError: true,

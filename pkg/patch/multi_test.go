@@ -53,7 +53,7 @@ func TestBuildPatchingPlan(t *testing.T) {
 			},
 		},
 		{
-			name: "uses all platforms label when every platform is preserved",
+			name: "says no platforms when every platform is preserved",
 			opts: &types.Options{Image: "docker.io/library/alpine:3.20"},
 			platforms: []types.PatchPlatform{
 				{Platform: platformSpec("linux", "amd64", ""), ShouldPreserve: true},
@@ -64,7 +64,7 @@ func TestBuildPatchingPlan(t *testing.T) {
 				patchedImageName   string
 				preservedPlatforms []string
 			}{
-				targetPlatform:     "all platforms",
+				targetPlatform:     "no platforms",
 				patchedImageName:   "docker.io/library/alpine:3.20-patched",
 				preservedPlatforms: []string{"linux/amd64", "linux/arm64"},
 			},

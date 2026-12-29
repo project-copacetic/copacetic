@@ -32,7 +32,11 @@ func ResolvePatchedTag(imageRef reference.Named, explicitTag, suffix string) (st
 	}
 
 	// otherwise, combine them
-	return fmt.Sprintf("%s-%s", baseTag, suffix), nil
+	tag := fmt.Sprintf("%s-%s", baseTag, suffix)
+	if _, err := reference.WithTag(reference.TrimNamed(imageRef), tag); err != nil {
+		return "", fmt.Errorf("tag %q made from the image tag and suffix %q is not valid: %w", tag, suffix, err)
+	}
+	return tag, nil
 }
 
 // ResolvePatchedImageName merges with suffix rules or uses the explicitTag entirely, returning the final patched image name and tag.
@@ -52,6 +56,9 @@ func ResolvePatchedImageName(imageRef reference.Named, explicitTag, suffix strin
 
 	if !isFullReference {
 		// Case 2: explicitTag is just a tag (e.g., "0.1.0-1")
+		if _, err := reference.WithTag(reference.TrimNamed(imageRef), explicitTag); err != nil {
+			return "", "", fmt.Errorf("%q is not a valid tag (to name another repository, use a full reference such as example.com/app:patched): %w", explicitTag, err)
+		}
 		return imageRef.Name(), explicitTag, nil
 	}
 
@@ -59,6 +66,10 @@ func ResolvePatchedImageName(imageRef reference.Named, explicitTag, suffix strin
 	explicitRef, err := reference.ParseNormalizedNamed(explicitTag)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to parse explicit reference %s: %w", explicitTag, err)
+	}
+
+	if _, pinned := explicitRef.(reference.Digested); pinned {
+		return "", "", fmt.Errorf("explicit reference %s has a digest, which is only known after patching", explicitTag)
 	}
 
 	// Extract tag from the full reference
