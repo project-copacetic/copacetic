@@ -16,6 +16,7 @@ import (
 	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
+	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
 )
 
 // Containerd-backed Docker daemons older than API 1.48 omit descriptors from
@@ -73,7 +74,7 @@ func (s *localArchiveStream) Close() error {
 }
 
 func openLocalImageArchive(ctx context.Context, image string) (io.ReadCloser, error) {
-	cli, err := dockerclient.New(dockerclient.FromEnv)
+	cli, err := connhelpers.NewDockerClient()
 	if err != nil {
 		return nil, err
 	}

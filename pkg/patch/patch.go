@@ -16,7 +16,9 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/buildkit/connhelpers"
 	"github.com/project-copacetic/copacetic/pkg/common"
+	"github.com/project-copacetic/copacetic/pkg/imageloader"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
@@ -140,6 +142,13 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	// so the policy applies to its tooling sources but not to that selector.
 	var err error
 	if opts.InputOCILayout == "" {
+		// Image lookups fall back to the registry if a daemon does not answer. They
+		// must not do so for a context that the user selected by mistake.
+		if opts.Loader != imageloader.Podman {
+			if err := connhelpers.CheckDockerContext(); err != nil {
+				return err
+			}
+		}
 		opts, err = policyPatchOptions(ctx, opts)
 		if err != nil {
 			return err
