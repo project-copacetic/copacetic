@@ -62,6 +62,14 @@ images:
 ```
 - With `target.registry` set, Copa queries the correct registry for existing patched tags and matches reports correctly
 
+## Patching without a report fails because a package repository is unavailable
+
+Without a report, Copa asks the image's package manager whether updates are available. If it finds none but could not reach every enabled repository, including one configured with `skip_if_unavailable`, Copa cannot tell whether the image is up to date and stops with an error. If other repositories have updates, Copa installs those. Copa also stops if updates are available and none of them can be installed, for example because of a dependency conflict, in an image without its own package manager. The build output shows the repository that failed.
+
+Check that BuildKit can reach the repositories, for example through a proxy, that the image has current CA certificates, and that its release is still published. Fix or disable a repository that no longer exists before patching.
+
+If installing updates fails, `--ignore-errors` keeps the image as the package manager left it. Copa then logs a warning with the package manager's output, and the image may still contain outdated packages. Debian and Ubuntu images without their own package manager are an exception: a failed installation always stops the run, because nothing in the image could repair partly installed packages.
+
 ## Getting `downloaded package ... version ... lower than required ... for update` error when trying to patch an image
 
 This error means that the package manager is trying to install a version of the package that is lower than the version that was required from the scanner report. This can happen for a few reasons:

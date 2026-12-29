@@ -17,13 +17,15 @@ import (
 )
 
 type apkManager struct {
+	appliedRecord
 	config        *buildkit.Config
 	workingFolder string
 }
 
 // Depending on go-apk-version lib for APK version comparison rules.
 func isValidAPKVersion(v string) bool {
-	return apkVer.Valid(v)
+	// The library accepts an empty version, which every package would meet.
+	return v != "" && apkVer.Valid(v)
 }
 
 func isLessThanAPKVersion(v1, v2 string) bool {
@@ -39,6 +41,22 @@ func apkReadResultsManifest(b []byte) ([]string, error) {
 	return splitManifestLines(b), nil
 }
 
+// splitAPKResult splits a "<name>-<version>" result line. Names can contain
+// '-' followed by a digit, but the only '-' in a version precedes its "r<n>"
+// revision.
+func splitAPKResult(line string) (name, version string) {
+	end := strings.LastIndexByte(line, '-')
+	if end < 0 {
+		return line, ""
+	}
+	if revision := line[end+1:]; len(revision) > 1 && revision[0] == 'r' && strings.Trim(revision[1:], "0123456789") == "" {
+		if previous := strings.LastIndexByte(line[:end], '-'); previous >= 0 {
+			end = previous
+		}
+	}
+	return line[:end], line[end+1:]
+}
+
 func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionComparer, resultsBytes []byte, ignoreErrors bool) ([]string, error) {
 	lines, err := apkReadResultsManifest(resultsBytes)
 	if err != nil {
@@ -52,34 +70,29 @@ func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 		return nil, err
 	}
 
-	// Not strictly necessary, but sort the two lists to not take a dependency on the
-	// ordering behavior of apk info output
+	// Report problems in a stable order
 	sort.Slice(updates, func(i, j int) bool {
 		return updates[i].Name < updates[j].Name
 	})
 	log.Debugf("Required updates: %s", updates)
 
-	sort.Strings(lines)
 	log.Debugf("Resulting updates: %s", lines)
 
-	// Walk files and check update name is prefix for file name
-	// results.manifest file is expected to the `apk info --installed -v <packages ...>` output for the
-	// specified packages in the order they were specified in:
+	// results.manifest is the `apk info --installed -v <packages ...>` output:
 	//
 	// <package name>-<version>
 	// ...
+	installed := make(map[string]string, len(lines))
+	for _, line := range lines {
+		name, version := splitAPKResult(line)
+		installed[name] = version
+	}
+
 	var allErrors *multierror.Error
 	var errorPkgs []string
-	lineIndex := 0
 	for _, update := range updates {
-		// An update is absent when no result line is left or the next one is
-		// another package's.
-		var line string
-		if lineIndex < len(lines) {
-			line = lines[lineIndex]
-		}
-		nameLen := len(update.Name)
-		if len(line) <= nameLen || line[:nameLen] != update.Name || line[nameLen] != '-' {
+		version, present := installed[update.Name]
+		if !present {
 			if withhold, err := absentPackage(update.Name, update.InstalledVersion, update.FixedVersion, cmp); withhold {
 				errorPkgs = append(errorPkgs, update.Name)
 				if err != nil {
@@ -89,9 +102,6 @@ func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 			continue
 		}
 
-		// Found a match, trim prefix to get version string
-		version := line[nameLen+1:]
-		lineIndex++
 		if !cmp.IsValid(version) {
 			err := fmt.Errorf("invalid version %s found for package %s", version, update.Name)
 			log.Error(err)
@@ -151,6 +161,7 @@ func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.
 		return nil, nil, err
 	}
 
+	am.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
@@ -178,9 +189,10 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 	// If updating all packages, check for upgrades before proceeding with patch
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		checkUpgradable := fmt.Sprintf(`sh -c 'if apk list 2>/dev/null | grep -q "upgradable"; then touch %s; fi'`, updatesAvailableMarker)
+		checkUpgradable := fmt.Sprintf(`packages=$(apk list) || exit $?
+if echo "$packages" | grep -q "upgradable"; then touch %s; fi`, updatesAvailableMarker)
 		stateWithCheck := apkUpdated.Run(
-			llb.Shlex(checkUpgradable),
+			buildkit.Sh(checkUpgradable),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 
@@ -235,17 +247,9 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	} else {
 		// if updates is not specified, update all packages
-		installCmd := `output=$(apk upgrade --no-cache 2>&1); if [ $? -ne 0 ]; then echo "$output" >>error_log.txt; fi`
-		apkInstalled = apkUpdated.Run(
-			buildkit.Sh(installCmd),
-			llb.WithProxy(utils.GetProxy()),
-			llb.WithCustomName("Upgrading all packages")).Root()
-
-		// Validate no errors were encountered if updating all
-		if !ignoreErrors {
-			apkInstalled = apkInstalled.Run(
-				buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-				llb.WithCustomName("Validating package updates")).Root()
+		apkInstalled, err = upgradeAll(ctx, am.config.Client, &apkUpdated, "apk upgrade --no-cache", ignoreErrors)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 

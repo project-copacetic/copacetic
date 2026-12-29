@@ -17,6 +17,7 @@ import (
 )
 
 type pacmanManager struct {
+	appliedRecord
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -139,6 +140,7 @@ func (pm *pacmanManager) InstallUpdates(ctx context.Context, manifest *unversion
 		return nil, nil, err
 	}
 
+	pm.record(updates, errPkgs)
 	return updatedImageState, append(errPkgs, rejected...), nil
 }
 
@@ -163,21 +165,25 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 
 	if updates == nil {
 		const updatesAvailableMarker = "/updates.txt"
-		// 1. Define the shell script properly with valid 2>&1 syntax
-		// Note: We use pacman -Sy to ensure the DB is synced before checking
-		shellScript := fmt.Sprintf("if /usr/bin/pacman -Qu > /dev/null 2>&1; then touch %s; fi", updatesAvailableMarker)
-
-		// 2. Explicitly construct the command args (safer than Shlex for complex scripts)
-		// We use /bin/sh because it is the universal shell path (even on Arch)
+		// pacman -Qu exits with 1 both without updates and on a failure. Only the
+		// messages tell them apart.
+		checkUpgradable := fmt.Sprintf(`errors=$(LC_ALL=C /usr/bin/pacman -Qu 2>&1 >/dev/null)
+status=$?
+if [ "$status" -eq 0 ]; then touch %s; exit 0; fi
+case "$status:$errors" in 1:*"error: "*|1:*"database file for "*) ;; 1:*) exit 0 ;; esac
+echo "pacman -Qu failed with status $status: $errors" >&2
+exit 1`, updatesAvailableMarker)
 		stateWithCheck := pacmanUpdated.Run(
-			llb.Args([]string{shellPath, "-c", shellScript}),
+			llb.Args([]string{shellPath, "-c", checkUpgradable}),
 			llb.WithCustomName("Checking for available updates"),
 		).Root()
 
-		_, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker)
-		if err != nil {
+		if err := requireUpdatesMarker(ctx, pm.config.Client, &stateWithCheck, updatesAvailableMarker); err != nil {
+			if !errors.Is(err, types.ErrNoUpdatesFound) {
+				return nil, nil, fmt.Errorf("failed while checking for available pacman updates: %w", err)
+			}
 			log.Info("No upgradable packages found for this image.")
-			return nil, nil, types.ErrNoUpdatesFound
+			return nil, nil, err
 		}
 	}
 
@@ -216,18 +222,9 @@ func (pm *pacmanManager) upgradePackages(ctx context.Context, updates unversione
 			return nil, nil, err
 		}
 	} else {
-		installCmd := `output=$(/usr/bin/pacman -Su --noconfirm 2>&1); if [ $? -ne 0 ]; then echo "$output" >> error_log.txt; fi`
-		pacmanInstalled = pacmanUpdated.Run(
-			buildkit.Sh(installCmd),
-			llb.WithProxy(utils.GetProxy()),
-			llb.WithCustomName("Upgrading all packages"),
-		).Root()
-
-		if !ignoreErrors {
-			pacmanInstalled = pacmanInstalled.Run(
-				buildkit.Sh("if [ -s error_log.txt ]; then cat error_log.txt; exit 1; fi"),
-				llb.WithCustomName("Validating package updates"),
-			).Root()
+		pacmanInstalled, err = upgradeAll(ctx, pm.config.Client, &pacmanUpdated, "/usr/bin/pacman -Su --noconfirm", ignoreErrors)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
