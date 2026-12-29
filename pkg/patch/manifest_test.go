@@ -12,8 +12,10 @@ import (
 	"github.com/docker/cli/cli/config/configfile"
 	gcrname "github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	gcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -67,6 +69,83 @@ func TestMultiPlatformIndexAnnotationsOmitUnknownLineage(t *testing.T) {
 
 	assert.NotContains(t, annotations, types.AnnotationPatchOriginName)
 	assert.NotContains(t, annotations, types.AnnotationPatchOriginDigest)
+}
+
+func TestCreateMultiPlatformManifestMediaTypes(t *testing.T) {
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "http://")
+
+	// push stores a child manifest and returns it as a patched platform.
+	push := func(t *testing.T, tag, arch string, mediaType gcrtypes.MediaType) types.PatchResult {
+		t.Helper()
+		img, err := random.Image(256, 1)
+		require.NoError(t, err)
+		img = mutate.MediaType(img, mediaType)
+		ref, err := gcrname.ParseReference(host + "/team/app:" + tag + "-" + arch)
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(ref, img))
+		imgDigest, err := img.Digest()
+		require.NoError(t, err)
+		size, err := img.Size()
+		require.NoError(t, err)
+		named, err := reference.ParseNormalizedNamed(ref.String())
+		require.NoError(t, err)
+		return types.PatchResult{
+			OriginalRef: named,
+			PatchedRef:  named,
+			PatchedDesc: &ispec.Descriptor{
+				MediaType:   string(mediaType),
+				Digest:      digest.Digest(imgDigest.String()),
+				Size:        size,
+				Platform:    &ispec.Platform{OS: "linux", Architecture: arch},
+				Annotations: map[string]string{"com.example.child": arch},
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		children      []gcrtypes.MediaType
+		wantMediaType gcrtypes.MediaType
+		wantAnnotated bool
+	}{
+		"docker":                 {[]gcrtypes.MediaType{gcrtypes.DockerManifestSchema2, gcrtypes.DockerManifestSchema2}, gcrtypes.DockerManifestList, false},
+		"docker-single-platform": {[]gcrtypes.MediaType{gcrtypes.DockerManifestSchema2}, gcrtypes.DockerManifestList, false},
+		"oci":                    {[]gcrtypes.MediaType{gcrtypes.OCIManifestSchema1, gcrtypes.OCIManifestSchema1}, gcrtypes.OCIImageIndex, true},
+		"mixed":                  {[]gcrtypes.MediaType{gcrtypes.DockerManifestSchema2, gcrtypes.OCIManifestSchema1}, gcrtypes.OCIImageIndex, true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			items := make([]types.PatchResult, 0, len(tc.children))
+			for i, mediaType := range tc.children {
+				items = append(items, push(t, name, []string{"amd64", "arm64"}[i], mediaType))
+			}
+			named, err := reference.ParseNormalizedNamed(host + "/team/app:" + name)
+			require.NoError(t, err)
+			tagged, ok := named.(reference.NamedTagged)
+			require.True(t, ok)
+
+			require.NoError(t, createMultiPlatformManifest(t.Context(), tagged, items, map[string]string{"com.example.index": "value"}, nil))
+
+			ref, err := gcrname.ParseReference(tagged.String())
+			require.NoError(t, err)
+			index, err := remote.Index(ref)
+			require.NoError(t, err)
+			manifest, err := index.IndexManifest()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMediaType, manifest.MediaType)
+			require.Len(t, manifest.Manifests, len(items))
+			for i, child := range manifest.Manifests {
+				assert.Equal(t, items[i].PatchedDesc.Digest.String(), child.Digest.String())
+			}
+			if tc.wantAnnotated {
+				assert.Equal(t, "value", manifest.Annotations["com.example.index"])
+				assert.NotEmpty(t, manifest.Annotations[copaAnnotationKeyPrefix+".patched"])
+			} else {
+				assert.Empty(t, manifest.Annotations)
+			}
+		})
+	}
 }
 
 func TestCopyPreservedSources(t *testing.T) {

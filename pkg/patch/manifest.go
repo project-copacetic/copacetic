@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -90,12 +91,19 @@ func createMultiPlatformManifest(
 		})
 	}
 
+	// Docker manifest lists cannot carry annotations, and Buildx rejects them.
+	if len(annotations) > 0 && allDockerManifests(srcRefs) {
+		log.Infof("Not adding annotations to %s: all platforms use Docker media types, and Docker manifest lists do not support annotations", imageName.String())
+		annotations = nil
+	}
+
 	log.Infof("Creating manifest list with %d annotations and %d sources", len(annotations), len(srcRefs))
 	for ak, v := range annotations {
 		log.Debugf("Index annotation: %s = %s", ak.Key, v)
 	}
 
-	idxBytes, desc, _, err := resolver.Combine(ctx, srcRefs, annotations, false, nil)
+	// Prefer an index so a single platform without annotations still gets one.
+	idxBytes, desc, _, err := resolver.Combine(ctx, srcRefs, annotations, true, nil)
 	if err != nil {
 		return fmt.Errorf("failed to combine sources into manifest list: %w", err)
 	}
@@ -121,6 +129,17 @@ func createMultiPlatformManifest(
 
 	log.Infof("Successfully pushed multi-platform manifest list to %s", imageName.String())
 	return nil
+}
+
+// allDockerManifests reports whether every source uses a Docker media type, the
+// case in which Buildx creates a Docker manifest list instead of an OCI index.
+func allDockerManifests(srcs []*imagetools.Source) bool {
+	for _, src := range srcs {
+		if !strings.HasPrefix(src.Desc.MediaType, "application/vnd.docker.") {
+			return false
+		}
+	}
+	return true
 }
 
 // copyPreservedSources copies every source that lives outside the target
