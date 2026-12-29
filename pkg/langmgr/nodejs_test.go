@@ -10,6 +10,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateNodePackageName(t *testing.T) {
@@ -488,4 +489,23 @@ func TestNodeAppRootWithMissingPath(t *testing.T) {
 	names, err = report.unpatchedApps(true)
 	assert.NoError(t, err)
 	assert.ElementsMatch(t, []string{"ghost", "lodash"}, names)
+}
+
+// A package directory has one version, so two reported ones must not become one update.
+func TestNodeVersionsInOneDirectoryAreNotMerged(t *testing.T) {
+	row := func(installed, fixed, pkgPath string) unversioned.UpdatePackage {
+		return unversioned.UpdatePackage{Name: "lib", Type: utils.NodePackages, InstalledVersion: installed, FixedVersion: fixed, PkgPath: pkgPath}
+	}
+	nm := &nodejsManager{}
+	state := llb.Scratch()
+	got, unpatched, err := nm.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{
+		row("1.2.3", "1.2.4", "app/node_modules/lib/package.json"), row("2.0.0", "2.0.7", "/app/node_modules/lib"),
+	}}, false)
+	require.NoError(t, err)
+	assert.Same(t, &state, got)
+	assert.Equal(t, []string{"lib"}, unpatched)
+	require.Len(t, nm.targetOutcomes, 2)
+	for _, outcome := range nm.targetOutcomes {
+		assert.Equal(t, unversioned.TargetStatusSkipped, outcome.Status)
+	}
 }

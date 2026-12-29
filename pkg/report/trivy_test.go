@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -584,11 +586,11 @@ func TestPkgTypesFiltering(t *testing.T) {
 			description:            "Should only process library packages when OS is excluded",
 		},
 		{
-			name:                   "exclude_both",
+			name:                   "empty_means_os",
 			pkgTypes:               "",
-			expectedOSUpdates:      0,
+			expectedOSUpdates:      1,
 			expectedLibraryUpdates: 0,
-			description:            "Should not process any packages when both are excluded",
+			description:            "Should process OS packages, the default, when no package types are given",
 		},
 	}
 
@@ -1466,4 +1468,97 @@ func writeTempReport(t *testing.T, report *trivyTypes.Report) string {
 	assert.NoError(t, err)
 	assert.NoError(t, f.Close())
 	return f.Name()
+}
+
+func TestTrivyParserNodeVersion(t *testing.T) {
+	history := []v1.History{
+		{CreatedBy: "ENV NODE_VERSION=18.20.3"},
+		{CreatedBy: "ENV YARN_VERSION=1.22.19"},
+		{CreatedBy: "/bin/sh -c #(nop)  ENV NODE_VERSION=20.11.1"},
+		{CreatedBy: "CMD [\"node\"]"},
+	}
+	tests := []struct {
+		name     string
+		env      []string
+		history  []v1.History
+		wantNode string
+		wantYarn string
+	}{
+		{"config wins over history", []string{"PATH=/bin", "NODE_VERSION=22.1.0"}, history, "22.1.0", "1.22.19"},
+		{"last config value wins", []string{"NODE_VERSION=18.20.3", "NODE_VERSION=22.1.0"}, nil, "22.1.0", ""},
+		{"newest history entry without config", nil, history, "20.11.1", "1.22.19"},
+		{"partial config value is not replaced by an older one", []string{"NODE_VERSION=22"}, history, "", "1.22.19"},
+		{"prerelease in history", nil, append(slices.Clone(history), v1.History{CreatedBy: "ENV NODE_VERSION=22.0.0-rc.1"}), "", "1.22.19"},
+		{"partial history entry is not replaced by an older one", nil, append(slices.Clone(history), v1.History{CreatedBy: "ENV YARN_VERSION=4"}), "20.11.1", ""},
+		{"neither", nil, nil, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rep := &trivyTypes.Report{}
+			rep.Metadata.ImageConfig.Config.Env = tt.env
+			rep.Metadata.ImageConfig.History = tt.history
+			manifest := parseReportToManifest(t, rep, utils.PatchTypePatch)
+			assert.Equal(t, tt.wantNode, manifest.Metadata.NodeVersion)
+			assert.Equal(t, tt.wantYarn, manifest.Metadata.YarnVersion)
+		})
+	}
+}
+
+// Packages that share a name but not the ecosystem or the installed version have their
+// own advisories, and get their own fixes.
+func TestPackageInstancesStayApart(t *testing.T) {
+	result := func(pkgType ftypes.LangType, installed, fixed, vulnID string) trivyTypes.Result {
+		return trivyTypes.Result{
+			Class: utils.LangPackages, Type: pkgType,
+			Vulnerabilities: []trivyTypes.DetectedVulnerability{{
+				VulnerabilityID: vulnID, PkgName: "shared", InstalledVersion: installed, FixedVersion: fixed,
+			}},
+		}
+	}
+	manifest := parseReportToManifest(t, &trivyTypes.Report{Results: []trivyTypes.Result{
+		result(utils.NodePackages, "1.2.3", "1.2.4", "CVE-1"),
+		result(utils.PythonPackages, "1.2.3", "1.2.9", "CVE-2"),
+		result(utils.NodePackages, "2.0.0", "2.0.7", "CVE-3"),
+	}}, utils.PatchTypePatch)
+	got := map[string][4]string{}
+	for i := range manifest.LangUpdates {
+		u := &manifest.LangUpdates[i]
+		got[u.VulnerabilityID] = [4]string{u.Type, u.InstalledVersion, u.FixedVersion, u.AdvisoryFixedVersions}
+	}
+	assert.Equal(t, map[string][4]string{
+		"CVE-1": {utils.NodePackages, "1.2.3", "1.2.4", "1.2.4"},
+		"CVE-2": {utils.PythonPackages, "1.2.3", "1.2.9", "1.2.9"},
+		"CVE-3": {utils.NodePackages, "2.0.0", "2.0.7", "2.0.7"},
+	}, got)
+}
+
+// An installed version without a fix matters to an update that could replace it, but it
+// is no reason to patch.
+func TestOtherInstalledVersionsWithoutFixAreKept(t *testing.T) {
+	result := func(target string, pkgType ftypes.LangType, name, installed, fixed string) trivyTypes.Result {
+		return trivyTypes.Result{
+			Target: target, Class: utils.LangPackages, Type: pkgType,
+			Vulnerabilities: []trivyTypes.DetectedVulnerability{
+				{VulnerabilityID: "CVE-1", PkgName: name, InstalledVersion: installed, FixedVersion: fixed},
+				{VulnerabilityID: "CVE-2", PkgName: name, InstalledVersion: installed, FixedVersion: fixed},
+			},
+		}
+	}
+	rows := func(results ...trivyTypes.Result) (got []string) {
+		manifest := parseReportToManifest(t, &trivyTypes.Report{Results: results}, utils.PatchTypePatch)
+		for i := range manifest.LangUpdates {
+			u := &manifest.LangUpdates[i]
+			got = append(got, strings.Join([]string{u.Name, u.InstalledVersion, u.FixedVersion, u.PkgPath}, " "))
+		}
+		require.Equal(t, 2*len(results), manifest.LibrarySummary.Total)
+		return got
+	}
+	assert.ElementsMatch(t, []string{"my-lib 1.2.3 1.2.4 ", "my-lib 1.2.3 1.2.4 ", "My__Lib 2.0.0  "},
+		rows(result("Python", utils.PythonPackages, "my-lib", "1.2.3", "1.2.4"), result("Python", utils.PythonPackages, "My__Lib", "2.0.0", "")))
+	assert.Contains(t, rows(result("a", utils.DotNetPackages, "lib", "1.2.3", "1.2.4"), result("a", utils.DotNetPackages, "lib", "2.0.0", ""),
+		result("b", utils.DotNetPackages, "lib", "2.0.0", "2.0.7")), "lib 2.0.0  a", "another place has a fix for the same version")
+	assert.ElementsMatch(t, []string{"Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 1.2.3 1.2.4 app/App.deps.json", "Lib 2.0.0  app/App.deps.json"},
+		rows(result("app/App.deps.json", utils.DotNetPackages, "Lib", "1.2.3", "1.2.4"), result("app/App.deps.json", utils.DotNetPackages, "Lib", "2.0.0", "")))
+	assert.Empty(t, rows(result("Python", utils.PythonPackages, "lib", "1.0.0", ""), result("Python", utils.PythonPackages, "lib", "2.0.0", "")), "no attempt without a fix")
+	assert.Len(t, rows(result("Python", utils.PythonPackages, "lib", "1.0.0", "1.0.1"), result("Node.js", utils.NodePackages, "lib", "2.0.0", "")), 2, "another ecosystem")
 }

@@ -1,6 +1,7 @@
 package langmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -368,6 +369,21 @@ func (nm *nodejsManager) InstallUpdates(
 		return currentState, []string{}, nil
 	}
 
+	// A package directory has one version.
+	nodeUpdates, ambiguous := splitAmbiguousUpdates(nodeUpdates, isLessThanNodeVersion, func(u *unversioned.UpdatePackage) string {
+		return u.Name + "\x00" + cmp.Or(nodePackageDirFromPkgPath(u.PkgPath), u.PkgPath)
+	})
+	for i := range ambiguous {
+		u := &ambiguous[i]
+		if u.FixedVersion == "" {
+			continue // There is nothing to apply.
+		}
+		log.Warnf("Skipping %s %s: %s", u.Name, u.InstalledVersion, ambiguousUpdateReason)
+		nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, ambiguousUpdateReason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
+
 	nodeComparer := VersionComparer{isValidNodeVersion, isLessThanNodeVersion}
 	updatesToAttempt, err := GetUniqueLatestUpdates(nodeUpdates, nodeComparer, ignoreErrors)
 	if err != nil {
@@ -379,7 +395,7 @@ func (nm *nodejsManager) InstallUpdates(
 
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Node.js update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	// Validate all package names and versions first. Invalid updates are dropped (and
 	// reported as not patched) under ignore-errors, never passed on: the names and
