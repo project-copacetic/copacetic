@@ -22,7 +22,7 @@ type platformPatchInput struct {
 }
 
 func (input *platformPatchInput) needsPatch() bool {
-	return input.reportErr == nil && (input.updates == nil || len(input.updates.OSUpdates) > 0 || len(input.updates.LangUpdates) > 0)
+	return input.reportErr == nil && (input.updates == nil || input.updates.HasFixes())
 }
 
 // All selected patching children must recover and validate their complete origin

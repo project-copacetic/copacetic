@@ -39,8 +39,11 @@ type packageTypeScanReportParser interface {
 
 // TryParseScanReport parses a scan report. An empty libraryPatchLevel means the user did not set
 // --library-patch-level: Trivy reports use the default "patch", and plugin reports keep the plugin's
-// own fixed versions.
+// own fixed versions. An empty pkgTypes means the default, OS packages.
 func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+	if pkgTypes == "" {
+		pkgTypes = utils.PkgTypeOS
+	}
 	if scanner == "trivy" {
 		if libraryPatchLevel == "" {
 			libraryPatchLevel = utils.PatchTypePatch
@@ -136,8 +139,8 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		if specialLevel, ok := specialPackagePatchLevels[u.Name]; ok {
 			level = specialLevel
 		}
-		selected := SelectOptimalVersionForAdvisories(u.InstalledVersion, fixedVersions, level)
-		if selected != "" && AdvisorySatisfiedByVersion(u.AdvisoryFixedVersions, selected) {
+		selected := SelectVersionForAdvisories(u.Type, u.InstalledVersion, fixedVersions, level)
+		if selected != "" && AdvisorySatisfied(u.Type, u.AdvisoryFixedVersions, selected) {
 			u.FixedVersion = selected
 		} else {
 			u.FixedVersion = ""
