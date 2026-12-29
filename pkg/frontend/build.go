@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/containerd/platforms"
-	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
@@ -279,7 +278,7 @@ func (f *Frontend) buildPatchedImage(ctx context.Context, opts *types.Options, p
 	if err != nil {
 		return llb.State{}, errors.Wrap(err, "failed to set up buildkit config and package manager")
 	}
-	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
+	if err := copabuildkit.VerifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
 		return llb.State{}, err
 	}
 
@@ -341,7 +340,7 @@ func (f *Frontend) keepSuppliedImage(ctx context.Context, opts *types.Options, p
 	if err != nil {
 		return llb.State{}, errors.Wrap(err, "failed to read image to keep as supplied")
 	}
-	if err := verifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
+	if err := copabuildkit.VerifySuppliedPlatform(ctx, f.client, config, platform, opts.Image); err != nil {
 		return llb.State{}, err
 	}
 	annotations, err := frontendResultAnnotations(config.ConfigData, nil)
@@ -354,72 +353,6 @@ func (f *Frontend) keepSuppliedImage(ctx context.Context, opts *types.Options, p
 		metadata: exportMetadata(config.ConfigData, platform, annotations),
 	}
 	return config.ImageState, nil
-}
-
-// readFrontendImageRoot reads an image's index through the gateway. Tests
-// replace it.
-var readFrontendImageRoot = copabuildkit.ReadImageRootWithClient
-
-// verifySuppliedPlatform checks that the supplied image is for platform. A
-// single-platform image resolves whatever platform is requested, and so can
-// an index through BuildKit's compatible-platform matching, and the result
-// would otherwise be exported under the requested platform.
-func verifySuppliedPlatform(ctx context.Context, client gwclient.Client, config *copabuildkit.Config, platform *ocispecs.Platform, image string) error {
-	if platform == nil {
-		return nil
-	}
-	supplied := config.ConfigData
-	if config.PatchedConfigData != nil {
-		supplied = config.PatchedConfigData
-	}
-	var declared ocispecs.Platform
-	if err := json.Unmarshal(supplied, &declared); err != nil {
-		return errors.Wrap(err, "failed to parse image config")
-	}
-	if declared.OS == "" || declared.Architecture == "" {
-		return nil
-	}
-	want, got := platforms.Normalize(*platform), platforms.Normalize(declared)
-	mismatch := errors.Errorf("image %s has no %s image; it is %s", image, platforms.Format(want), platforms.Format(got))
-	if want.OS != got.OS || want.Architecture != got.Architecture {
-		return mismatch
-	}
-	// byConfig is the verdict when the normalized variants decide.
-	var byConfig error
-	if want.Variant != got.Variant {
-		byConfig = mismatch
-	}
-	if declared.Variant != "" || want.Variant == "" {
-		return byConfig
-	}
-	// The config omits the variant requested, so its normalized default
-	// cannot tell a v6 image matched for a v7 request from a v7 image. A
-	// manifest descriptor for exactly that platform in the image's index can;
-	// a nested index is matched again by BuildKit, so it cannot. A single
-	// manifest is the image whatever the platform, and keeps the default.
-	unverifiable := func(reason string) error {
-		return errors.Errorf("cannot verify that image %s is %s: its config names no variant and %s", image, platforms.Format(want), reason)
-	}
-	if config.SuppliedImage == "" {
-		return unverifiable("it has no digest")
-	}
-	index, err := readFrontendImageRoot(ctx, client, config.SuppliedImage, platform)
-	switch {
-	case errors.Is(err, copabuildkit.ErrImageRootUnavailable):
-		return unverifiable("this BuildKit cannot read its manifest")
-	case err != nil:
-		return errors.Wrapf(err, "failed to verify the platform of image %s", image)
-	case index == nil:
-		return byConfig
-	}
-	descriptor, err := (&copabuildkit.ImageSource{Index: index}).PlatformDescriptor(platform)
-	switch {
-	case err != nil || descriptor.Platform == nil || platforms.Normalize(*descriptor.Platform).Variant != want.Variant:
-		return mismatch
-	case !v1types.MediaType(descriptor.MediaType).IsImage():
-		return unverifiable("its index names a nested index for that platform")
-	}
-	return nil
 }
 
 func currentFrontendImageState(config *copabuildkit.Config) llb.State {

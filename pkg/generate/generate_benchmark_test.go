@@ -24,7 +24,7 @@ func BenchmarkCreateTarStreamWithSparseHardlinks(b *testing.B) {
 	b.SetBytes(int64(len(patchLayer)))
 	for i := 0; i < b.N; i++ {
 		outputPath := filepath.Join(outDir, fmt.Sprintf("context-%06d.tar", i))
-		if err := createTarStream("debian:12", patchLayer, outputPath); err != nil {
+		if err := createTarStream("debian:12", testPatchLayer(patchLayer), outputPath); err != nil {
 			b.Fatal(err)
 		}
 		if err := os.Remove(outputPath); err != nil {

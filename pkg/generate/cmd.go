@@ -36,7 +36,6 @@ type generateArgs struct {
 	output            string
 	bkOpts            buildkit.Opts
 	platform          []string
-	loader            string
 	pkgTypes          string
 	libraryPatchLevel string
 	progress          string
@@ -89,7 +88,6 @@ This command produces a build context with the patch diff layer and a Dockerfile
 				BkCertPath:        ga.bkOpts.CertPath,
 				BkKeyPath:         ga.bkOpts.KeyPath,
 				Platforms:         ga.platform,
-				Loader:            ga.loader,
 				PkgTypes:          ga.pkgTypes,
 				LibraryPatchLevel: ga.libraryPatchLevel,
 				Progress:          progressui.DisplayMode(ga.progress),
@@ -114,10 +112,13 @@ This command produces a build context with the patch diff layer and a Dockerfile
 	flags.StringVarP(&ga.format, "format", "f", "openvex", "Output format, defaults to 'openvex'")
 	flags.StringVarP(&ga.output, "output", "o", "", "Output file path")
 	flags.StringSliceVar(&ga.platform, "platform", nil,
-		"Target platform(s) for multi-arch images when no report directory is provided (e.g., linux/amd64,linux/arm64). "+
+		"Platform to patch (e.g., linux/arm64). A build context is for a single platform. "+
 			"Valid platforms: linux/amd64, linux/arm64, linux/riscv64, linux/ppc64le, linux/s390x, linux/386, linux/arm/v7, linux/arm/v6. "+
-			"If platform flag is used, only specified platforms are patched and the rest are preserved. If not specified, all platforms present in the image are patched.")
-	flags.StringVarP(&ga.loader, "loader", "l", "", "Loader to use for loading images. Options: 'docker', 'podman', or empty for auto-detection based on buildkit address")
+			"Defaults to the platform of the report or, without a report, of this host.")
+	flags.StringP("loader", "l", "", "Has no effect")
+	if err := flags.MarkDeprecated("loader", "generate writes a build context and loads no image, so it has no effect"); err != nil {
+		panic(err)
+	}
 	flags.StringVar(&ga.outputContext, "output-context", "", "Path to save the generated tar context (instead of stdout)")
 	flags.StringVar(&ga.progress, "progress", "auto", "Set the buildkit display mode (auto, plain, tty, quiet or rawjson). Set to quiet to discard all output.")
 

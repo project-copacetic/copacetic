@@ -89,6 +89,10 @@ Azure Linux based images will use `ghcr.io/project-copacetic/copacetic/azurelinu
 
 These RPM-based distros will use `ghcr.io/project-copacetic/copacetic/cbl-mariner/base/core:2.0`
 
+Amazon Linux images without package-management tools use `amazonlinux:<major version>`.
+For Amazon Linux 2023, Copa installs updates from the `latest` release, because
+the repositories of a dated release never receive any.
+
 Fedora images without package-management tools use `fedora:<version>` for the
 chroot update operation. Copa reads repository definitions from the target
 image, including Fedora 45's `/usr/share/dnf5/repos.d`, rather than the tooling
