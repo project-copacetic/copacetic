@@ -370,6 +370,15 @@ func TestNormalizeOSIdentifierComprehensive(t *testing.T) {
 		{"RHEL single digit", "rhel", "9", "rhel", "9"},
 		{"Rocky Linux", "rocky", "8.5", "rocky", "8"},
 		{"Alma Linux", "alma", "9.1", "alma", "9"},
+		{"AlmaLinux", "almalinux", "8.10", "almalinux", "8"},
+		{"Red Hat", "redhat", "7.9", "rhel", "7"},
+		{"Oracle Linux", "oracle", "7.9", "oracle-linux", "7"},
+		{"CentOS Stream", "centos-stream", "9", "centos-stream", "9"},
+
+		// SUSE tests
+		{"openSUSE Leap", "opensuse-leap", "15.5", "opensuse", "15.5"},
+		{"SLES", "sles", "15.7", "sles", "15.7"},
+		{"SLES without service pack", "sles", "15", "sles", "15.0"},
 
 		// Amazon Linux tests
 		{"Amazon Linux", "amazon", "2", "amazon-linux", "2"},

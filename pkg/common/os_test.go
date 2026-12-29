@@ -92,6 +92,21 @@ VERSION_ID="8.5"`,
 			wantVersion: "8.5",
 		},
 		{
+			name: "Arch Linux without VERSION_ID",
+			osRelease: `NAME="Arch Linux"
+ID=arch
+BUILD_ID=rolling`,
+			wantType: utils.OSTypeArchLinux,
+		},
+		{
+			name: "Debian unstable",
+			osRelease: `NAME="Debian GNU/Linux"
+VERSION_CODENAME=forky
+ID=debian`,
+			wantType:    utils.OSTypeDebian,
+			wantVersion: "forky",
+		},
+		{
 			name: "Fedora Linux 45",
 			osRelease: `NAME="Fedora Linux"
 ID=fedora

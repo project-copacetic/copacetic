@@ -86,6 +86,12 @@ func TestCanonicalOSType(t *testing.T) {
 		{name: "unknown os", input: "windows", expected: ""},
 		{name: "empty string", input: "", expected: ""},
 		{name: "random string", input: "someunknownos", expected: ""},
+		{name: "arch inside another word", input: "Search Appliance", expected: ""},
+
+		// Arch Linux variations
+		{name: "archlinux", input: "archlinux", expected: OSTypeArchLinux},
+		{name: "Arch Linux", input: "Arch Linux", expected: OSTypeArchLinux},
+		{name: "arch ID", input: "arch", expected: OSTypeArchLinux},
 	}
 
 	for _, tt := range tests {

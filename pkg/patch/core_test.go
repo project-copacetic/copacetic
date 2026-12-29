@@ -535,6 +535,71 @@ func TestSetupPackageManagerExitOnEOLWithLocalChiselRelease(t *testing.T) {
 	ref.AssertExpectations(t)
 }
 
+func TestSetupPackageManagerDetectsOSFromImage(t *testing.T) {
+	originalBaseURL := utils.GetEOLAPIBaseURL()
+	defer utils.SetEOLAPIBaseURL(originalBaseURL)
+
+	tests := []struct {
+		name        string
+		osRelease   string
+		wantEOLPath string
+		wantPkgType string
+	}{
+		{"CentOS Stream", "NAME=\"CentOS Stream\"\nID=centos\nVERSION_ID=\"8\"\n", "/centos-stream/releases/8", "rpm"},
+		{"CentOS Linux", "NAME=\"CentOS Linux\"\nID=centos\nVERSION_ID=\"8\"\n", "/centos/releases/8", "rpm"},
+		{"RHEL", "NAME=\"Red Hat Enterprise Linux\"\nID=rhel\nVERSION_ID=\"7.9\"\n", "/rhel/releases/7", "rpm"},
+		{"rolling release", "NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n", "", "pacman"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eolPath := ""
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				eolPath = r.URL.Path
+				_, err := w.Write([]byte(`{"result":{"isEol":false,"isMaintained":true}}`))
+				assert.NoError(t, err)
+			}))
+			defer server.Close()
+			utils.SetEOLAPIBaseURL(server.URL)
+
+			client := new(mocks.MockGWClient)
+			ref := new(mocks.MockReference)
+			result := gwclient.NewResult()
+			result.SetRef(ref)
+			client.On("Solve", mock.Anything, mock.Anything).Return(result, nil)
+			ref.On("StatFile", mock.Anything, gwclient.StatRequest{Path: "/etc/os-release"}).
+				Return(&fsutiltypes.Stat{Path: "/etc/os-release", Size: int64(len(tt.osRelease))}, nil)
+			ref.On("ReadFile", mock.Anything, mock.Anything).Return([]byte(tt.osRelease), nil)
+
+			config := &buildkit.Config{Client: client, ImageState: llb.Scratch(), Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}
+			manager, err := setupPackageManager(t.Context(), client, config, &Options{WorkingFolder: t.TempDir()})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPkgType, manager.GetPackageType())
+			assert.Equal(t, tt.wantEOLPath, eolPath)
+		})
+	}
+}
+
+func TestSetupPackageManagerReportVersion(t *testing.T) {
+	for _, tt := range []struct {
+		osType, osVersion string
+		wantErr           bool
+	}{
+		{utils.OSTypeArchLinux, "", false},
+		{utils.OSTypeDebian, "", true},
+		{"", "12", true},
+	} {
+		t.Run(tt.osType+" "+tt.osVersion, func(t *testing.T) {
+			updates := &unversioned.UpdateManifest{Metadata: unversioned.Metadata{OS: unversioned.OS{Type: tt.osType, Version: tt.osVersion}}}
+			_, err := setupPackageManager(t.Context(), nil, &buildkit.Config{}, &Options{Updates: updates})
+			if tt.wantErr {
+				require.ErrorContains(t, err, "vulnerability report metadata is incomplete")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func nativeChiselOSReleaseClient(
 	t *testing.T,
 	osRelease []byte,

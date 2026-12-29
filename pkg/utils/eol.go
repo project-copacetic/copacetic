@@ -12,6 +12,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// EOLTypeCentOSStream identifies CentOS Stream in EOL checks. Copa patches it
+// as CentOS, but its releases have other end-of-life dates than CentOS Linux.
+const EOLTypeCentOSStream = "centos-stream"
+
 type EOLProductInfo struct {
 	IsEOL        bool   `json:"isEol"`
 	EOLDate      string `json:"eolFrom"`
@@ -105,10 +109,20 @@ func normalizeOSIdentifier(osType, osVersion string) (apiProduct string, apiVers
 		if len(parts) >= 2 {
 			apiVersion = parts[0] + "." + parts[1]
 		}
-	case OSTypeCentOS, "rhel", OSTypeRocky, OSTypeAlma:
-		parts := strings.Split(apiVersion, ".")
-		if len(parts) > 0 {
-			apiVersion = parts[0]
+	case OSTypeCentOS, EOLTypeCentOSStream, "rhel", OSTypeRocky, OSTypeAlma, OSTypeAlmaLinux:
+		apiVersion, _, _ = strings.Cut(apiVersion, ".")
+	case OSTypeRedHat:
+		apiProduct = "rhel"
+		apiVersion, _, _ = strings.Cut(apiVersion, ".")
+	case OSTypeOracle:
+		apiProduct = "oracle-linux"
+		apiVersion, _, _ = strings.Cut(apiVersion, ".")
+	case OSTypeOpenSUSELeap:
+		apiProduct = "opensuse"
+	case OSTypeSLES:
+		// The first release of a major version has no service pack number.
+		if !strings.Contains(apiVersion, ".") {
+			apiVersion += ".0"
 		}
 	case OSTypeAmazon:
 		apiProduct = "amazon-linux"
