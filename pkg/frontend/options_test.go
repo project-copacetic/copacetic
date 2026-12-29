@@ -71,6 +71,39 @@ func TestParseOptionsChiselRelease(t *testing.T) {
 	}
 }
 
+func TestParseOptionsEmptyPkgTypesMeansDefault(t *testing.T) {
+	client := new(mocks.MockGWClient)
+	client.On("BuildOpts").Return(gwclient.BuildOpts{
+		Opts:    map[string]string{keyImage: "ubuntu:24.04", "build-arg:" + keyPkgTypes: ""},
+		LLBCaps: pb.Caps.CapSet(pb.Caps.All()),
+	})
+	opts, err := ParseOptions(t.Context(), client)
+	require.NoError(t, err)
+	assert.Equal(t, utils.PkgTypeOS, opts.PkgTypes)
+}
+
+// The options only the CLI supports are reported to the user, as a warning on
+// a build step of its own.
+func TestParseOptionsWarnsAboutIgnoredOptions(t *testing.T) {
+	client := new(mocks.MockGWClient)
+	client.On("BuildOpts").Return(gwclient.BuildOpts{
+		Opts: map[string]string{
+			keyImage: "ubuntu:24.04", keyPatchedTag: "patched", "build-arg:" + keyOutput: "vex.json", keySuffix: "",
+		},
+		LLBCaps: pb.Caps.CapSet(pb.Caps.All()),
+	})
+	client.On("Solve", mock.Anything, mock.Anything).Return(gwclient.NewResult(), nil).Once()
+	var warning string
+	client.On("Warn", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { warning = args.String(2) }).
+		Return(errors.New("warnings not supported")).Once()
+
+	_, err := ParseOptions(t.Context(), client)
+	require.NoError(t, err)
+	client.AssertExpectations(t)
+	assert.Contains(t, warning, "build: tag, output.")
+}
+
 func TestParseOptionsChiselReleaseDirectoryWithNamedPrefixUsesContext(t *testing.T) {
 	tests := []struct {
 		name string

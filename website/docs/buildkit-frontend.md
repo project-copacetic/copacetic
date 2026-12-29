@@ -112,20 +112,15 @@ The Copa BuildKit frontend accepts the following options via `--build-arg` (or `
 | ---------- | ----------------------------------- | ----------- | ------------------------- |
 | `platform` | Target platform(s), comma-separated | Auto-detect | `linux/amd64,linux/arm64` |
 
-### Output Options
+### Output
 
-| Option   | Description                  | Default | Example           |
-| -------- | ---------------------------- | ------- | ----------------- |
-| `tag`    | Custom tag for output image  | -       | `v1.0.0-patched`  |
-| `suffix` | Suffix for output image name | -       | `-copa-patched`   |
-| `output` | VEX document output path     | -       | `vex.json`        |
-| `format` | VEX document format          | -       | `openvex`, `csaf` |
+BuildKit names and stores the patched image, so set its name with the build's `--output` (or `-t` with Docker Buildx). The frontend cannot write files next to the image. The CLI's `tag`, `suffix`, `output` and `format` options therefore have no effect here, and the build shows a warning if they are given. To get a VEX document, use the [Copa CLI](./output.md).
 
 ### Behavior Options
 
 | Option           | Description                                                               | Default          | Example          |
 | ---------------- | ------------------------------------------------------------------------- | ---------------- | ---------------- |
-| `ignore-errors`  | Continue patching on non-critical errors                                  | `false`          | `true`           |
+| `ignore-errors`  | Continue patching on non-critical errors, and return the image unpatched if none of the reported fixes can be applied or the report did not scan the selected packages | `false`          | `true`           |
 | `chisel-release` | Native Chisel release name or path in the dedicated `chisel-release` build context | Target inference | `ubuntu-24.04`   |
 
 ### Ubuntu Chiseled images
@@ -242,7 +237,7 @@ buildctl build \
 ```
 
 :::note Platform Naming
-Copa uses each report for the platform it declares, whatever the file is named. A report that declares no platform is used for the platform its file name names, such as `linux-amd64.json` for `linux/amd64`, so a consistent naming convention is still recommended. A requested platform with no report is kept as supplied.
+Copa reads the `.json` files in the directory and uses each report for the platform it declares, whatever the file is named, and without the `platform` option patches the platforms the reports declare. A report that declares no platform is used for the platform its file name names, such as `linux-amd64.json` for `linux/amd64`, so a consistent naming convention is still recommended. A requested platform with no report is kept as supplied.
 :::
 
 ## Advanced Examples

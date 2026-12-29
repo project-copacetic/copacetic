@@ -3,6 +3,7 @@ package patch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/moby/buildkit/client"
@@ -19,7 +20,7 @@ func TestOriginPreflightRequiresOnlyPatchingPlatforms(t *testing.T) {
 	t.Cleanup(func() { bkNewClient = previous })
 	unavailable := errors.New("builder unavailable")
 	platform := types.PatchPlatform{Platform: platformSpec("linux", "amd64", "")}
-	for _, scenario := range []string{originPreflightPreserved, "empty-report", "report-error", "no-report", "os-update", "library-update"} {
+	for _, scenario := range []string{originPreflightPreserved, "empty-report", "report-error", "no-report", "os-update", "library-update", "no-allowed-fix"} {
 		t.Run(scenario, func(t *testing.T) {
 			input := platformPatchInput{updates: &unversioned.UpdateManifest{}}
 			switch scenario {
@@ -28,8 +29,10 @@ func TestOriginPreflightRequiresOnlyPatchingPlatforms(t *testing.T) {
 			case "no-report":
 				input.updates = nil
 			case "os-update":
-				input.updates.OSUpdates = []unversioned.UpdatePackage{{Name: "busybox"}}
+				input.updates.OSUpdates = []unversioned.UpdatePackage{{Name: "busybox", FixedVersion: "1.0.1"}}
 			case "library-update":
+				input.updates.LangUpdates = []unversioned.UpdatePackage{{Name: "library", FixedVersion: "1.0.1"}}
+			case "no-allowed-fix":
 				input.updates.LangUpdates = []unversioned.UpdatePackage{{Name: "library"}}
 			}
 			inputs := map[string]platformPatchInput{buildkit.PlatformKey(platform.Platform): input}
@@ -63,6 +66,9 @@ func TestOriginIntegrityWinsConcurrentErrors(t *testing.T) {
 		got = selectPatchWaitError(integrity, other)
 		require.ErrorIs(t, got, errOriginIntegrity)
 	}
+	// The loader can fail first on the empty export of a stopped patch.
+	eol := fmt.Errorf("%w: debian 8", errEOLOperatingSystem)
+	require.ErrorIs(t, selectPatchWaitError(errors.New("loader stream failed"), eol), errEOLOperatingSystem)
 	ordinary := errors.New("package update failed")
 	require.Same(t, ordinary, selectPatchWaitError(ordinary, nil))
 }

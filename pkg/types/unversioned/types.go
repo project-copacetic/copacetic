@@ -1,5 +1,10 @@
 package unversioned
 
+import (
+	"slices"
+	"strings"
+)
+
 // PatchSummary captures counts of vulnerabilities by patch outcome.
 type PatchSummary struct {
 	Total   int `json:"total"`   // vulns considered (after pkg-type filtering)
@@ -8,6 +13,10 @@ type PatchSummary struct {
 }
 
 type UpdateManifest struct {
+	// OSNotExamined means that the report names a distribution but has no results of
+	// a scan of its packages. Not every scanner says so.
+	OSNotExamined bool `json:"-"`
+
 	Metadata       Metadata           `json:"metadata"`
 	OSUpdates      UpdatePackages     `json:"osupdates"`
 	LangUpdates    LangUpdatePackages `json:"langupdates"`
@@ -35,40 +44,54 @@ func (m *UpdateManifest) CombinedSummary() *PatchSummary {
 	return s
 }
 
-// CombinedSummaryAfterPatch is CombinedSummary with the vulnerabilities of the
-// packages the patch reported as not patched counted as skipped instead of
-// patched. OS and language package failures are given separately, because a
-// name is unique only within its ecosystem. Returns nil if no summary is
-// available.
-func (m *UpdateManifest) CombinedSummaryAfterPatch(osErrored, langErrored []string) *PatchSummary {
+// CombinedSummaryAfterPatch is CombinedSummary with only the vulnerabilities in
+// validated, the updates the patch verified, counted as patched. The VEX document
+// is written from the same updates, so the two always agree. Returns nil if no
+// summary is available.
+func (m *UpdateManifest) CombinedSummaryAfterPatch(validated *UpdateManifest) *PatchSummary {
 	s := m.CombinedSummary()
 	if s == nil {
 		return s
 	}
 	// The report has one update per vulnerability with a usable fix.
-	skip := func(updates []UpdatePackage, erroredPackages []string) {
-		if len(erroredPackages) == 0 {
-			return
+	patched := 0
+	if validated != nil {
+		if m.OSSummary != nil {
+			patched += len(validated.OSUpdates)
 		}
-		errored := make(map[string]struct{}, len(erroredPackages))
-		for _, name := range erroredPackages {
-			errored[name] = struct{}{}
-		}
-		for i := range updates {
-			u := &updates[i]
-			if _, ok := errored[u.Name]; ok && u.FixedVersion != "" && s.Patched > 0 {
-				s.Patched--
-				s.Skipped++
-			}
+		if m.LibrarySummary != nil {
+			patched += len(validated.LangUpdates)
 		}
 	}
-	if m.OSSummary != nil {
-		skip(m.OSUpdates, osErrored)
-	}
-	if m.LibrarySummary != nil {
-		skip(m.LangUpdates, langErrored)
+	if patched < s.Patched {
+		s.Skipped += s.Patched - patched
+		s.Patched = patched
 	}
 	return s
+}
+
+// HasFixes reports whether any update names a version to install. A finding
+// with no fix, or none the patch level allows, has an empty FixedVersion.
+func HasFixes(updates []UpdatePackage) bool {
+	return slices.ContainsFunc(updates, func(u UpdatePackage) bool { return u.FixedVersion != "" })
+}
+
+// HasFixes reports whether the report leaves anything to install.
+func (m *UpdateManifest) HasFixes() bool {
+	return HasFixes(m.OSUpdates) || HasFixes(m.LangUpdates)
+}
+
+// ForeignOS returns the operating system that the report declares if it is not
+// Linux, which is the only one Copa patches, and "" otherwise. Not every scanner
+// reports the OS of the image config, but some name the OS as the distribution.
+func (m *UpdateManifest) ForeignOS() string {
+	if os := strings.ToLower(strings.TrimSpace(m.Metadata.Config.OS)); os != "" && os != "linux" {
+		return os
+	}
+	if osType := strings.ToLower(strings.TrimSpace(m.Metadata.OS.Type)); slices.Contains([]string{"windows", "darwin", "freebsd"}, osType) {
+		return osType
+	}
+	return ""
 }
 
 type UpdatePackages []UpdatePackage
@@ -121,12 +144,15 @@ const (
 // TargetOutcome records the positively observed result of attempting to patch a single
 // package instance (identified by Type, Name, and PkgPath).
 type TargetOutcome struct {
-	Type             string              `json:"type"`
-	Name             string              `json:"name"`
-	PkgPath          string              `json:"pkgPath,omitempty"`
-	InstalledVersion string              `json:"installedVersion,omitempty"`
-	SelectedVersion  string              `json:"selectedVersion,omitempty"`
-	ObservedVersion  string              `json:"observedVersion,omitempty"`
-	Status           TargetOutcomeStatus `json:"status"`
-	Reason           string              `json:"reason,omitempty"`
+	Type             string `json:"type"`
+	Name             string `json:"name"`
+	PkgPath          string `json:"pkgPath,omitempty"`
+	InstalledVersion string `json:"installedVersion,omitempty"`
+	// VulnerabilityID limits the outcome to one finding. An empty one covers every
+	// finding of the target.
+	VulnerabilityID string              `json:"vulnerabilityID,omitempty"`
+	SelectedVersion string              `json:"selectedVersion,omitempty"`
+	ObservedVersion string              `json:"observedVersion,omitempty"`
+	Status          TargetOutcomeStatus `json:"status"`
+	Reason          string              `json:"reason,omitempty"`
 }
