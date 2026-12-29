@@ -1,10 +1,13 @@
 package langmgr
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Masterminds/semver"
@@ -230,9 +233,10 @@ func (dnm *dotnetManager) InstallUpdates(
 		return imageState, errPkgsReported, fmt.Errorf("failed to determine unique latest .NET updates: %w", err)
 	}
 
+	errPkgsReported = append(errPkgsReported, invalidUpdateNames(dotnetUpdates, dotnetComparer)...)
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No .NET update packages were specified to apply.")
-		return imageState, []string{}, nil
+		return imageState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique .NET packages: %v", updatesToAttempt)
 
@@ -314,12 +318,51 @@ if [ -s /tmp/deps_file ]; then
 	echo "Found deps.json: $DEPS_FILE"
 	echo "$DEPS_FILE" > /tmp/deps_file_path
 	dirname "$DEPS_FILE" > /tmp/app_dir
-	FRAMEWORK=$(grep -o "Microsoft.NETCore.App/[0-9.]*" "$DEPS_FILE" | head -1 | cut -d "/" -f2 || echo "8.0")
-	echo "$FRAMEWORK" > /tmp/framework_version
 else
 	echo "ERROR: no .NET application manifest found" >&2
 	exit 1
 fi`
+
+// dotnetRuntimeTargetPattern matches runtimeTarget.name in a .deps.json file, such as
+// ".NETCoreApp,Version=v8.0" or ".NETCoreApp,Version=v8.0/linux-x64".
+var dotnetRuntimeTargetPattern = regexp.MustCompile(`^\.NETCoreApp,Version=v(\d+)\.(\d+)(/.*)?$`)
+
+// dotnetTargetFramework returns the version (such as "6.0") and moniker ("net6.0") of
+// the framework that an application was built for, according to its .deps.json.
+// Assemblies for a newer framework may not load in it, so there is no default.
+func dotnetTargetFramework(depsJSON []byte) (frameworkVersion, moniker string, err error) {
+	var manifest struct {
+		RuntimeTarget struct {
+			Name string `json:"name"`
+		} `json:"runtimeTarget"`
+	}
+	if err := json.Unmarshal(bytes.TrimPrefix(depsJSON, []byte("\xef\xbb\xbf")), &manifest); err != nil {
+		return "", "", fmt.Errorf("parsing .deps.json: %w", err)
+	}
+	m := dotnetRuntimeTargetPattern.FindStringSubmatch(manifest.RuntimeTarget.Name)
+	if m == nil {
+		return "", "", fmt.Errorf("cannot determine the target framework from runtimeTarget.name %q", manifest.RuntimeTarget.Name)
+	}
+	frameworkVersion = m[1] + "." + m[2]
+	if major, err := strconv.Atoi(m[1]); err != nil || major < 5 {
+		return frameworkVersion, "netcoreapp" + frameworkVersion, nil
+	}
+	return frameworkVersion, "net" + frameworkVersion, nil
+}
+
+// oldestDotnetSDK is the oldest SDK image that is used. An SDK can build for every
+// earlier framework, and the images of older SDKs are based on Debian releases whose
+// package repositories are gone.
+const oldestDotnetSDK = 8
+
+// dotnetSDKVersion returns the tag of the SDK image that builds for a framework version.
+func dotnetSDKVersion(frameworkVersion string) string {
+	major, _, _ := strings.Cut(frameworkVersion, ".")
+	if n, err := strconv.Atoi(major); err != nil || n < oldestDotnetSDK {
+		return fmt.Sprintf("%d.0", oldestDotnetSDK)
+	}
+	return frameworkVersion
+}
 
 func (dnm *dotnetManager) upgradePackages(
 	ctx context.Context,
@@ -397,7 +440,7 @@ func (dnm *dotnetManager) upgradePackages(
 //
 // Flow:
 // 1. Discovery: Find deps.json anywhere in the image (excluding system paths)
-// 2. Extract framework version from deps.json to select matching SDK image
+// 2. Read the target framework from deps.json to select matching SDK image
 // 3. Create temp project with PackageReference for fixed versions
 // 4. dotnet publish to get patched DLLs with correct metadata
 // 5. Copy DLLs to app directory (only replacing existing ones)
@@ -434,19 +477,21 @@ func (dnm *dotnetManager) patchRuntimeImage(
 		llb.WithProxy(utils.GetProxy()),
 	).Root()
 
-	// Extract the detected framework version to use the correct SDK image
-	frameworkVersionBytes, err := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/framework_version")
+	// The application's own framework selects the SDK image and the assemblies.
+	depsPath, err := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, "/tmp/deps_file_path")
 	if err != nil {
-		log.Warnf("Could not extract framework version: %v, defaulting to 8.0", err)
-		frameworkVersionBytes = []byte("8.0")
+		return nil, nil, nil, fmt.Errorf("locating the .NET application manifest: %w", err)
 	}
-	frameworkVersion := strings.TrimSpace(string(frameworkVersionBytes))
-	if frameworkVersion == "" {
-		frameworkVersion = "8.0"
+	depsJSON, err := buildkit.ExtractFileFromState(ctx, dnm.config.Client, &discoveryState, strings.TrimSpace(string(depsPath)))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("reading the .NET application manifest: %w", err)
+	}
+	frameworkVersion, targetFramework, err := dotnetTargetFramework(depsJSON)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%s: %w", strings.TrimSpace(string(depsPath)), err)
 	}
 
-	// Use the detected framework version to select the appropriate SDK image
-	sdkImage := fmt.Sprintf("mcr.microsoft.com/dotnet/sdk:%s", frameworkVersion)
+	sdkImage := "mcr.microsoft.com/dotnet/sdk:" + dotnetSDKVersion(frameworkVersion)
 	log.Infof("Using SDK image: %s (detected framework: %s)", sdkImage, frameworkVersion)
 
 	// Build SDK image options - use target platform to ensure native deps match target architecture
@@ -483,15 +528,6 @@ func (dnm *dotnetManager) patchRuntimeImage(
 			fmt.Fprintf(&packageRefs, "    <PackageReference Include=\"%s\" Version=\"%s\" />\n", safeName, safeVersion)
 		}
 	}
-
-	// Convert framework version (e.g., "8.0.11") to TFM format (e.g., "net8.0")
-	// Extract major.minor from the detected version for the TargetFramework
-	tfmVersion := frameworkVersion
-	parts := strings.Split(frameworkVersion, ".")
-	if len(parts) >= 2 {
-		tfmVersion = parts[0] + "." + parts[1]
-	}
-	targetFramework := fmt.Sprintf("net%s", tfmVersion)
 
 	patchCsproj := buildPatchCsproj(targetFramework, packageRefs.String())
 	createProjectCmd := fmt.Sprintf(`sh -c 'mkdir -p /patch && cat > /patch/patch.csproj << "EOF"
@@ -590,7 +626,6 @@ rm -f /tmp/original.deps.json
 rm -f /tmp/deps_file_path
 rm -f /tmp/deps_file
 rm -f /tmp/app_dir
-rm -f /tmp/framework_version
 '`
 	cleanedState := depsUpdatedState.Run(
 		llb.Shlex(cleanupScript),

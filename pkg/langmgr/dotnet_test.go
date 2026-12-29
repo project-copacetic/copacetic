@@ -525,3 +525,45 @@ func TestPathlessDotnetDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func TestDotnetTargetFramework(t *testing.T) {
+	for _, tt := range []struct{ name, version, moniker string }{
+		{".NETCoreApp,Version=v6.0", "6.0", "net6.0"},
+		{".NETCoreApp,Version=v8.0/linux-x64", "8.0", "net8.0"},
+		{".NETCoreApp,Version=v10.0", "10.0", "net10.0"},
+		{".NETCoreApp,Version=v3.1", "3.1", "netcoreapp3.1"},
+		{".NETStandard,Version=v2.0/", "", ""},
+		{".NETFramework,Version=v4.8", "", ""},
+		{"", "", ""},
+	} {
+		// Framework-dependent apps do not mention Microsoft.NETCore.App at all.
+		deps := `{"runtimeTarget":{"name":"` + tt.name + `","signature":""},"targets":{"` + tt.name + `":{"App/1.0.0":{}}}}`
+		version, moniker, err := dotnetTargetFramework([]byte(deps))
+		assert.Equal(t, tt.version == "", err != nil, tt.name)
+		assert.Equal(t, tt.version, version)
+		assert.Equal(t, tt.moniker, moniker)
+	}
+	assert.Equal(t, "8.0", dotnetSDKVersion("3.1"))
+	assert.Equal(t, "8.0", dotnetSDKVersion("6.0"))
+	assert.Equal(t, "9.0", dotnetSDKVersion("9.0"))
+	assert.Equal(t, "10.0", dotnetSDKVersion("10.0"))
+	_, _, err := dotnetTargetFramework([]byte("not json"))
+	assert.Error(t, err)
+}
+
+func TestDotnetUnknownFrameworkIsNotPatched(t *testing.T) {
+	files := map[string][]byte{
+		"/tmp/deps_file_path": []byte("/app/App.deps.json\n"),
+		"/app/App.deps.json":  []byte(`{"targets":{}}`),
+	}
+	reads := 0
+	manager := &dotnetManager{config: &buildkit.Config{Client: &fakeGatewayClient{ref: &fakeGatewayReference{files: files, reads: &reads}}}}
+	state := llb.Image("app")
+	updates := unversioned.LangUpdatePackages{{Name: "Foo", Type: utils.DotNetPackages, PkgPath: "app/App.deps.json", InstalledVersion: "1.0.0", FixedVersion: "2.0.0"}}
+	_, unpatched, err := manager.InstallUpdates(t.Context(), &state, &unversioned.UpdateManifest{LangUpdates: updates}, true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Foo"}, unpatched)
+	require.Len(t, manager.LastTargetOutcomes(), 1)
+	assert.Equal(t, unversioned.TargetStatusFailed, manager.LastTargetOutcomes()[0].Status)
+	assert.Contains(t, manager.LastTargetOutcomes()[0].Reason, "target framework")
+}

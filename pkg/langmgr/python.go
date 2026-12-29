@@ -126,16 +126,45 @@ func isLessThanPythonVersion(v1, v2 string) bool {
 // preventing shell metacharacter injection when the path is interpolated into commands.
 var validVenvRootPattern = regexp.MustCompile(`^[A-Za-z0-9/_.\-~]+$`)
 
+// pythonMinorVersionPattern finds the Python version in a path such as
+// /usr/lib/python3.12/site-packages.
+var pythonMinorVersionPattern = regexp.MustCompile(`python(\d+\.\d+)`)
+
 // staleSitePackagesCleanupScript removes the old copy of each package from a
 // site-packages directory before the upgraded files are copied in. $1 is the
 // site-packages directory; the remaining arguments come in pairs of a package's
-// lowercase hyphenated name (removed as a top-level directory) and a glob that
-// matches the package's *.dist-info directory name. The glob is expanded unquoted.
-const staleSitePackagesCleanupScript = `sp="$1"; shift; ` +
-	`while [ "$#" -ge 2 ]; do p="$1"; g="$2"; shift 2; ` +
-	`rm -rf "$sp/$p" 2>/dev/null || true; ` +
-	`for d in "$sp"/$g-[0-9]*.dist-info; do [ -d "$d" ] && rm -rf "$d" || true; done; ` +
-	`done`
+// lowercase hyphenated name and a glob that matches the package's *.dist-info
+// directory name. The glob is expanded unquoted.
+//
+// The files to remove are those that the dist-info RECORD lists. Only without a
+// RECORD is a top-level directory with the package's name taken to be the package.
+const staleSitePackagesCleanupScript = `sp="$1"; shift
+real=$(cd "$sp" && pwd -P) || exit 0
+# inside succeeds if the directory $1, with symlinks resolved, is in site-packages.
+inside() { case "$(cd "$1" 2>/dev/null && pwd -P)/" in "$real"/*) return 0 ;; esac; return 1; }
+while [ "$#" -ge 2 ]; do
+  p="$1"; g="$2"; shift 2; recorded=
+  for d in "$sp"/$g-[0-9]*.dist-info; do
+    [ -d "$d" ] || continue
+    if [ -f "$d/RECORD" ]; then
+      recorded=1
+      while IFS= read -r line || [ -n "$line" ]; do
+        # RECORD is CSV: a name with a comma or a quote is quoted, with quotes doubled.
+        case "$line" in
+          \"*\"\"*) continue ;;
+          \"*) f="${line#?}"; f="${f%%\"*}" ;;
+          *) f="${line%%,*}" ;;
+        esac
+        case "$f" in ""|/*|..|../*|*/..|*/../*) continue ;; */*) dir="$sp/${f%/*}" ;; *) dir="$sp" ;; esac
+        inside "$dir" || continue
+        rm -f "$sp/$f" 2>/dev/null || true
+        case "$f" in */*.py) if [ -d "$dir/__pycache__" ] && inside "$dir/__pycache__"; then rm -rf "$dir/__pycache__"; fi ;; esac
+      done < "$d/RECORD"
+    fi
+    rm -rf "$d" || true
+  done
+  if [ -z "$recorded" ]; then rm -rf "$sp/$p" 2>/dev/null || true; fi
+done`
 
 var pep503SeparatorRe = regexp.MustCompile(`[-_.]+`)
 
@@ -205,6 +234,13 @@ func validateVenvRoot(venvRoot string) error {
 		return fmt.Errorf("venv root must not contain path traversal sequences: %s", venvRoot)
 	}
 	return nil
+}
+
+// isUserSiteRoot reports whether a root returned by deriveVenvRoot is a user
+// installation (`pip install --user`). It has no interpreter of its own: the system
+// Python uses it in addition to the system site-packages.
+func isUserSiteRoot(root string) bool {
+	return filepath.Base(root) == ".local"
 }
 
 // systemPythonPrefixes are path prefixes that are NOT virtual environments.
@@ -347,13 +383,45 @@ func explicitSitePackagesTargetDir(pkgPath string) string {
 	return ""
 }
 
+// unpatchablePython is an update that Copa does not attempt.
+type unpatchablePython struct {
+	update unversioned.UpdatePackage
+	reason string
+}
+
+// splitUnpatchablePython sets aside the updates that pip cannot apply to the copy that
+// was reported, so that they are reported as unpatched instead of being applied to
+// another copy.
+func splitUnpatchablePython(updates unversioned.LangUpdatePackages) (patchable unversioned.LangUpdatePackages, unpatchable []unpatchablePython) {
+	for _, u := range updates {
+		reason := ""
+		switch {
+		case isNestedSitePackage(u.PkgPath):
+			// Running an unbounded `pip install --upgrade` on the parent package (e.g.
+			// setuptools) can jump across major versions regardless of --library-patch-level.
+			reason = fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", extractVendorParent(u.PkgPath))
+		case u.PkgPath != "" && explicitSitePackagesTargetDir(u.PkgPath) == "":
+			// For example `pip install --target /var/task`. Nothing says which Python
+			// uses the directory, and pip would install into its own site-packages.
+			reason = "not in a site-packages or dist-packages directory of a Python installation"
+		case isValidPythonVersion(u.InstalledVersion) && !isLessThanPythonVersion(u.InstalledVersion, u.FixedVersion):
+			reason = fmt.Sprintf("installed version %s is not older than fixed version %s", u.InstalledVersion, u.FixedVersion)
+		default:
+			patchable = append(patchable, u)
+			continue
+		}
+		unpatchable = append(unpatchable, unpatchablePython{update: u, reason: reason})
+	}
+	return patchable, unpatchable
+}
+
 // groupPackagesByEnv separates packages into those belonging to the system Python
-// installation and those residing in virtual environments.
-// Packages whose PkgPath points inside another package's directory (vendored
-// copies) are skipped with a warning — pip cannot patch them independently.
+// installation and those residing in virtual environments or user installations.
+// Vendored copies (see splitUnpatchablePython) are in neither.
 // Returns:
 //   - system: packages with no PkgPath or a system site-packages PkgPath
-//   - venvs: map from venv root (e.g. "/opt/venv") to the packages found there
+//   - venvs: map from venv root (e.g. "/opt/venv"), or the site-packages directory of
+//     a user installation, to the packages found there
 func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 	system unversioned.LangUpdatePackages,
 	venvs map[string]unversioned.LangUpdatePackages,
@@ -361,21 +429,16 @@ func groupPackagesByEnv(updates unversioned.LangUpdatePackages) (
 	venvs = make(map[string]unversioned.LangUpdatePackages)
 	for _, pkg := range updates {
 		if isNestedSitePackage(pkg.PkgPath) {
-			parentMsg := "skipping unbounded parent upgrade"
-			if parent := extractVendorParent(pkg.PkgPath); parent != "" {
-				parentMsg = fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", parent)
-			}
-			log.Warnf(
-				"Skipping direct pip install for %s@%s: path %q is inside another package's directory — "+
-					"vendored copies cannot be independently patched via pip (%s)",
-				pkg.Name, pkg.InstalledVersion, pkg.PkgPath, parentMsg,
-			)
 			continue
 		}
 		root := deriveVenvRoot(pkg.PkgPath)
 		if root == "" {
 			system = append(system, pkg)
 		} else {
+			if isUserSiteRoot(root) {
+				// Every Python version has its own directory below ~/.local.
+				root = explicitSitePackagesTargetDir(pkg.PkgPath)
+			}
 			venvs[root] = append(venvs[root], pkg)
 		}
 	}
@@ -420,9 +483,18 @@ func (pm *pythonManager) InstallUpdates(
 		return currentState, errPkgsReported, fmt.Errorf("failed to determine unique latest Python updates: %w", err)
 	}
 
+	errPkgsReported = append([]string{}, invalidUpdateNames(pythonUpdates, pythonComparer)...)
+	updatesToAttempt, unpatchable := splitUnpatchablePython(updatesToAttempt)
+	for i := range unpatchable {
+		u := &unpatchable[i].update
+		log.Warnf("Skipping %s@%s at %q: %s", u.Name, u.InstalledVersion, u.PkgPath, unpatchable[i].reason)
+		pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, unpatchable[i].reason)
+		errPkgsReported = append(errPkgsReported, u.Name)
+	}
+	errPkgsReported = utils.DeduplicateStringSlice(errPkgsReported)
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Python update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	log.Debugf("Attempting to update latest unique pips: %v", updatesToAttempt)
 
@@ -590,23 +662,6 @@ func (pm *pythonManager) InstallUpdates(
 		)
 		if err != nil {
 			return workingState, errPkgsReported, err
-		}
-	}
-
-	// Vendored copies embedded inside another package's directory cannot be
-	// independently patched via pip, and running an unbounded `pip install --upgrade`
-	// on the parent package (e.g. setuptools) can jump across major versions
-	// regardless of --library-patch-level. Record them explicitly as skipped
-	// instead of silently performing an unbounded parent upgrade.
-	for i := range updatesToAttempt {
-		u := &updatesToAttempt[i]
-		if isNestedSitePackage(u.PkgPath) {
-			parent := extractVendorParent(u.PkgPath)
-			reason := fmt.Sprintf("vendored inside %q; skipping unbounded parent upgrade", parent)
-			pm.recordOutcome(u, "", unversioned.TargetStatusSkipped, reason)
-			if !slices.Contains(errPkgsReported, u.Name) {
-				errPkgsReported = append(errPkgsReported, u.Name)
-			}
 		}
 	}
 
@@ -1012,9 +1067,8 @@ func (pm *pythonManager) upgradePackagesToSitePackagesDir(
 	// owning system interpreter (/usr/bin/python3, not PATH which may be shadowed
 	// by a venv). If the minor version still cannot be determined, fail instead of
 	// silently pulling python:3-slim with an incompatible CPython ABI.
-	versionRegex := regexp.MustCompile(`python(\d+\.\d+)`)
 	toolingTag := ""
-	if m := versionRegex.FindStringSubmatch(sitePkgsDir); len(m) == 2 {
+	if m := pythonMinorVersionPattern.FindStringSubmatch(sitePkgsDir); len(m) == 2 {
 		toolingTag = fmt.Sprintf("%s-slim", m[1])
 	} else if detectedVer := pm.detectPythonMinorVersion(ctx, currentState, sitePkgsDir); detectedVer != "" {
 		toolingTag = fmt.Sprintf("%s-slim", detectedVer)
@@ -1160,7 +1214,12 @@ func (pm *pythonManager) upgradeVenvPackages(
 
 	// Locate pip inside the venv.
 	pipPath := ""
-	for _, candidate := range []string{venvRoot + "/bin/pip", venvRoot + "/bin/pip3"} {
+	candidates := []string{venvRoot + "/bin/pip", venvRoot + "/bin/pip3"}
+	if isUserSiteRoot(deriveVenvRoot(venvRoot)) {
+		// A pip found there installs into the system site-packages if it can write to it.
+		candidates = nil
+	}
+	for _, candidate := range candidates {
 		exists, err := pm.detectPipAt(ctx, currentState, candidate)
 		if err != nil {
 			log.Warnf("Error checking for pip at %s: %v", candidate, err)
@@ -1237,9 +1296,8 @@ func (pm *pythonManager) upgradeVenvPackagesWithTooling(
 	log.Infof("Detected venv site-packages path: %s", sitePkgsPath)
 
 	// Infer Python version from detected path.
-	versionRegex := regexp.MustCompile(`python(\d+\.\d+)`)
 	toolingTag := defaultToolingPythonTag
-	if m := versionRegex.FindStringSubmatch(sitePkgsPath); len(m) == 2 {
+	if m := pythonMinorVersionPattern.FindStringSubmatch(sitePkgsPath); len(m) == 2 {
 		toolingTag = fmt.Sprintf("%s-slim", m[1])
 	}
 	toolingImage := fmt.Sprintf(toolingImageTemplate, toolingTag)
@@ -1326,9 +1384,8 @@ func (pm *pythonManager) upgradePackagesWithTooling(
 	log.Infof("Detected Python site-packages path: %s", sitePkgsPath)
 
 	// Infer python version from path
-	versionRegex := regexp.MustCompile(`python(\d+\.\d+)`)
 	pyVersion := ""
-	if m := versionRegex.FindStringSubmatch(sitePkgsPath); len(m) == 2 {
+	if m := pythonMinorVersionPattern.FindStringSubmatch(sitePkgsPath); len(m) == 2 {
 		pyVersion = m[1]
 	}
 
@@ -1430,31 +1487,41 @@ print(json.dumps(dict(
     python_version=".".join(platform.python_version_tuple()[:2]),
     sys_platform=sys.platform, extra="")))
 paths = [os.path.realpath(p) for p in site.getsitepackages() if os.path.isdir(p)]
-if os.path.realpath(sys.argv[1]) in paths:
+if os.path.realpath(sys.argv[1]) in paths or sys.argv[2:] == ["user"]:
     for path in paths:
         print(path)`
 
 func (pm *pythonManager) targetPythonEnvironment(ctx context.Context, candidate *llb.State, siteDir string) (string, []string) {
 	const result = "/copa-python-sites"
 	root := deriveVenvRoot(siteDir)
+	// A user installation belongs to the system Python of the version in its path.
+	userVersion := ""
+	if m := pythonMinorVersionPattern.FindStringSubmatch(siteDir); isUserSiteRoot(root) && m != nil {
+		userVersion = m[1]
+	}
 	const script = `py=/usr/bin/python3
- if [ -n "$2" ]; then
+ if [ -n "$4" ]; then
+    py="/usr/local/bin/python$4"
+    if [ ! -x "$py" ]; then py="/usr/bin/python$4"; fi
+ elif [ -n "$2" ]; then
     py="$2/bin/python"
     if [ ! -x "$py" ]; then py="$2/bin/python3"; fi
  elif [ -x /usr/local/bin/python3 ] && [ "${1#/usr/local/}" != "$1" ]; then
     py=/usr/local/bin/python3
  fi
- "$py" -I -S -c "$3" "$1" > ` + result
-	probe := candidate.Run(llb.Args([]string{"sh", "-c", script, "copa-sites", siteDir, root, pythonTargetEnvironment}), llb.Network(llb.NetModeNone)).Root()
+ "$py" -I -S -c "$3" "$1" ${4:+user} > ` + result
+	probe := candidate.Run(llb.Args([]string{"sh", "-c", script, "copa-sites", siteDir, root, pythonTargetEnvironment, userVersion}), llb.Network(llb.NetModeNone)).Root()
 	data, err := buildkit.ExtractFileFromState(ctx, pm.config.Client, &probe, result)
 	if err != nil || len(data) == 0 {
 		return "null", nil
 	}
 	markers, dirs, _ := strings.Cut(string(data), "\n")
-	if root != "" {
+	var paths []string
+	if userVersion != "" {
+		paths = append(paths, siteDir)
+	} else if root != "" {
 		return markers, nil
 	}
-	var paths []string
 	for _, dir := range strings.Split(dirs, "\n") {
 		if filepath.IsAbs(dir) && filepath.Clean(dir) == dir && validVenvRootPattern.MatchString(dir) &&
 			(strings.HasSuffix(dir, sitePackagesSuffix) || strings.HasSuffix(dir, distPackagesSuffix)) && !slices.Contains(paths, dir) {

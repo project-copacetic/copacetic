@@ -14,6 +14,7 @@ import (
 	"github.com/moby/buildkit/client/llb"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
+	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/project-copacetic/copacetic/pkg/utils"
 	log "github.com/sirupsen/logrus"
@@ -377,9 +378,10 @@ func (nm *nodejsManager) InstallUpdates(
 		return currentState, errPkgsReported, fmt.Errorf("failed to determine unique latest Node updates: %w", err)
 	}
 
+	errPkgsReported = append(errPkgsReported, invalidUpdateNames(nodeUpdates, nodeComparer)...)
 	if len(updatesToAttempt) == 0 {
 		log.Warn("No Node.js update packages were specified to apply.")
-		return currentState, []string{}, nil
+		return currentState, errPkgsReported, nil
 	}
 	// Validate all package names and versions first. Invalid updates are dropped (and
 	// reported as not patched) under ignore-errors, never passed on: the names and
@@ -428,6 +430,10 @@ func (nm *nodejsManager) InstallUpdates(
 		}
 		return currentState, errPkgsReported, nil
 	}
+
+	// A parent can bring the fixed version of a package whose own update was left out.
+	fixed := func(name string) bool { return nm.verifiedEverywhere(updatesToAttempt, name) }
+	skipped, failedDownloads = slices.DeleteFunc(skipped, fixed), slices.DeleteFunc(failedDownloads, fixed)
 
 	if len(failedDownloads) > 0 {
 		errPkgsReported = append(errPkgsReported, failedDownloads...)
@@ -514,6 +520,15 @@ func (nm *nodejsManager) upgradePackages(
 	return &state, nil
 }
 
+// verifiedEverywhere reports whether every update of the named package is verified.
+func (nm *nodejsManager) verifiedEverywhere(updates unversioned.LangUpdatePackages, name string) bool {
+	return !slices.ContainsFunc(updates, func(u unversioned.UpdatePackage) bool {
+		return u.Name == name && !slices.ContainsFunc(nm.targetOutcomes, func(o unversioned.TargetOutcome) bool {
+			return o.Name == name && o.PkgPath == u.PkgPath && o.InstalledVersion == u.InstalledVersion && o.Status == unversioned.TargetStatusVerified
+		})
+	})
+}
+
 // Only conventional system prefixes imply global ownership. Applications
 // can have their own lib/node_modules tree.
 func globalNodePrefix(root string) bool {
@@ -571,10 +586,23 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	if err := nm.evaluateState(ctx, &staged); err != nil {
 		return state, err
 	}
+	droppedDirs, err := nm.readDroppedDirs(ctx, report)
+	if err != nil {
+		return state, err
+	}
+	dropped := func(u *unversioned.UpdatePackage) bool {
+		rel := strings.TrimPrefix(strings.TrimPrefix(nodePackageDirFromPkgPath(u.PkgPath), root), "/")
+		return slices.ContainsFunc(droppedDirs, func(dir string) bool { return strings.HasPrefix(rel, dir+"/") })
+	}
 	candidate := staged
 	if tooling != "" {
 		candidate = state
-		for _, u := range batch {
+		for i := range batch {
+			u := &batch[i]
+			if dropped(u) {
+				// Copying the parent replaces this directory.
+				continue
+			}
 			dir := nodePackageDirFromPkgPath(u.PkgPath)
 			src := filepath.Join(workRoot, strings.TrimPrefix(dir, root))
 			observed, err := nm.readInstalledNodePackageVersion(ctx, &staged, src, u.Name)
@@ -588,10 +616,29 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 		}
 	}
 	observed := make([]string, len(batch))
-	for i, u := range batch {
-		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, nodePackageDirFromPkgPath(u.PkgPath), u.Name)
+	for i := range batch {
+		u := &batch[i]
+		dir := nodePackageDirFromPkgPath(u.PkgPath)
+		if dropped(u) {
+			// The parent's new version may bundle another version, or none at all.
+			exists, err := common.StateFileExists(ctx, nm.config.Client, &candidate, nm.config.Platform, filepath.Join(dir, "package.json"))
+			if err != nil {
+				return state, err
+			}
+			if !exists {
+				continue
+			}
+		}
+		version, err := nm.readInstalledNodePackageVersion(ctx, &candidate, dir, u.Name)
 		if err != nil {
 			return state, err
+		}
+		if dropped(u) {
+			if isValidNodeVersion(version) && isLessThanNodeVersion(version, u.InstalledVersion) {
+				return state, fmt.Errorf("the new version of a parent package lowers %s from %s to %s at %s", u.Name, u.InstalledVersion, version, u.PkgPath)
+			}
+			observed[i] = version
+			continue
 		}
 		if version != u.FixedVersion && version != u.InstalledVersion {
 			return state, fmt.Errorf("unexpected version %s at %s", version, u.PkgPath)
@@ -600,9 +647,16 @@ func (nm *nodejsManager) patchNodeTree(ctx context.Context, current *llb.State, 
 	}
 	for i := range batch {
 		u := &batch[i]
-		if observed[i] == u.FixedVersion {
+		switch {
+		case observed[i] == u.FixedVersion:
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
-		} else {
+		case dropped(u) && observed[i] == "":
+			nm.recordOutcome(u, "", unversioned.TargetStatusSkipped, "removed along with its replaced parent package")
+		case dropped(u) && isValidNodeVersion(observed[i]) && !isLessThanNodeVersion(observed[i], u.FixedVersion):
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusVerified, "")
+		case dropped(u):
+			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "the replaced parent package bundles a version without the fix")
+		default:
 			nm.recordOutcome(u, observed[i], unversioned.TargetStatusSkipped, "installed version unchanged")
 		}
 	}
