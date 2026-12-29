@@ -36,4 +36,5 @@ type UpdatePackage struct {
 	Type             string `json:"type"`
 	Class            string `json:"class"`
 	PkgPath          string `json:"pkgPath,omitempty"`
+	PURL             string `json:"purl,omitempty"`
 }

@@ -49,13 +49,13 @@ func TestCreateMultiVEXDocument(t *testing.T) {
 						{
 							id: "pkg:oci/" + amd64Image,
 							subcomponents: []string{
-								"pkg:apk/alpine/openssl@1.1.1?arch=amd64",
+								"pkg:apk/alpine/openssl@1.1.1?arch=x86_64",
 							},
 						},
 						{
 							id: "pkg:oci/" + arm64Image,
 							subcomponents: []string{
-								"pkg:apk/alpine/openssl@1.1.1?arch=arm64",
+								"pkg:apk/alpine/openssl@1.1.1?arch=aarch64",
 							},
 						},
 					},
@@ -72,20 +72,20 @@ func TestCreateMultiVEXDocument(t *testing.T) {
 				{
 					vulnerability: sharedCVE,
 					products: []expectedProduct{
-						{id: "pkg:oci/" + amd64Image, subcomponents: []string{"pkg:apk/alpine/openssl@1.1.1?arch=amd64"}},
-						{id: "pkg:oci/" + arm64Image, subcomponents: []string{"pkg:apk/alpine/openssl@1.1.1?arch=arm64"}},
+						{id: "pkg:oci/" + amd64Image, subcomponents: []string{"pkg:apk/alpine/openssl@1.1.1?arch=x86_64"}},
+						{id: "pkg:oci/" + arm64Image, subcomponents: []string{"pkg:apk/alpine/openssl@1.1.1?arch=aarch64"}},
 					},
 				},
 				{
 					vulnerability: amdOnlyCVE,
 					products: []expectedProduct{
-						{id: "pkg:oci/" + amd64Image, subcomponents: []string{"pkg:apk/alpine/zlib@1.2.0?arch=amd64"}},
+						{id: "pkg:oci/" + amd64Image, subcomponents: []string{"pkg:apk/alpine/zlib@1.2.0?arch=x86_64"}},
 					},
 				},
 				{
 					vulnerability: armOnlyCVE,
 					products: []expectedProduct{
-						{id: "pkg:oci/" + arm64Image, subcomponents: []string{"pkg:apk/alpine/curl@8.0.0?arch=arm64"}},
+						{id: "pkg:oci/" + arm64Image, subcomponents: []string{"pkg:apk/alpine/curl@8.0.0?arch=aarch64"}},
 					},
 				},
 			},
@@ -135,14 +135,14 @@ func TestCreateMultiVEXDocument(t *testing.T) {
 						{
 							id: "pkg:oci/" + amd64Image,
 							subcomponents: []string{
-								"pkg:apk/alpine/openssl@1.1.1?arch=amd64",
+								"pkg:apk/alpine/openssl@1.1.1?arch=x86_64",
 								"pkg:pypi/requests@2.31.0",
 							},
 						},
 						{
 							id: "pkg:oci/" + arm64Image,
 							subcomponents: []string{
-								"pkg:apk/alpine/openssl@1.1.1?arch=amd64",
+								"pkg:apk/alpine/openssl@1.1.1?arch=x86_64",
 							},
 						},
 					},
@@ -236,9 +236,9 @@ func TestCreateVEXDocumentMatchesSingleImageMultiDocument(t *testing.T) {
       "vulnerability": {"@id": "CVE-2020-1234", "name": "CVE-2020-1234"},
       "products": [
         {
-          "@id": "pkg:oci/registry.example/app:patched",
+          "@id": "pkg:oci/app?repository_url=registry.example%2Fapp&tag=patched",
           "subcomponents": [
-            {"@id": "pkg:apk/alpine/test1@1.0?arch=x86_64&distro=alpine-3.20"}
+            {"@id": "pkg:apk/alpine/test1@1.0?arch=x86_64&distro=3.20"}
           ]
         }
       ],
@@ -248,7 +248,7 @@ func TestCreateVEXDocumentMatchesSingleImageMultiDocument(t *testing.T) {
       "vulnerability": {"@id": "GHSA-xxxx-yyyy-zzzz", "name": "GHSA-xxxx-yyyy-zzzz"},
       "products": [
         {
-          "@id": "pkg:oci/registry.example/app:patched",
+          "@id": "pkg:oci/app?repository_url=registry.example%2Fapp&tag=patched",
           "subcomponents": [
             {"@id": "pkg:pypi/requests@2.31.0"}
           ]

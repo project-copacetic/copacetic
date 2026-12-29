@@ -174,7 +174,8 @@ func TestConvertPkgPath(t *testing.T) {
 				"vulnerabilityID": "CVE-2021-23337",
 				"type": "node-pkg",
 				"class": "lang-pkgs",
-				"pkgPath": "app/node_modules/lodash/package.json"
+				"pkgPath": "app/node_modules/lodash/package.json",
+				"purl": "pkg:npm/lodash@4.17.15"
 			},
 			{
 				"name": "minimist",
@@ -192,5 +193,7 @@ func TestConvertPkgPath(t *testing.T) {
 	if assert.Len(t, got.LangUpdates, 2) {
 		assert.Equal(t, "app/node_modules/lodash/package.json", got.LangUpdates[0].PkgPath)
 		assert.Empty(t, got.LangUpdates[1].PkgPath, "pkgPath is optional and must default to empty")
+		assert.Equal(t, "pkg:npm/lodash@4.17.15", got.LangUpdates[0].PURL)
+		assert.Empty(t, got.LangUpdates[1].PURL, "purl is optional and must default to empty")
 	}
 }

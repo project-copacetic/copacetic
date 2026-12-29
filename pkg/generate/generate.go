@@ -204,7 +204,8 @@ func extractPatchLayer(
 					Version: updates.Metadata.OS.Version,
 				},
 				Config: unversioned.Config{
-					Arch: updates.Metadata.Config.Arch,
+					Arch:    updates.Metadata.Config.Arch,
+					Variant: updates.Metadata.Config.Variant,
 				},
 			},
 			OSUpdates:   []unversioned.UpdatePackage{},
