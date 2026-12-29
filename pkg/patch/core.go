@@ -54,6 +54,7 @@ type Options struct {
 	WorkingFolder string
 	IgnoreError   bool
 	ChiselRelease string
+	RepoMirrors   []string
 
 	// Optional error channel for patch command integration
 	ErrorChannel chan error
@@ -573,6 +574,7 @@ func explicitNativeChiselOS(
 // setupPackageManager creates and configures the appropriate package manager
 // based on the image's operating system.
 func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildkit.Config, opts *Options) (pkgmgr.PackageManager, error) {
+	managerOptions := pkgmgr.PackageManagerOptions{ChiselRelease: opts.ChiselRelease, RepoMirrors: opts.RepoMirrors}
 	if opts.Updates == nil {
 		osType, osVersion, explicitNative, err := explicitNativeChiselOS(ctx, c, config, opts.ChiselRelease)
 		if err != nil {
@@ -615,16 +617,12 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 			}
 		}
 
-		return pkgmgr.GetPackageManagerWithOptions(osType, osVersion, config, opts.WorkingFolder, pkgmgr.PackageManagerOptions{
-			ChiselRelease: opts.ChiselRelease,
-		})
+		return pkgmgr.GetPackageManagerWithOptions(osType, osVersion, config, opts.WorkingFolder, managerOptions)
 	}
 
 	// Use OS information from the vulnerability report
 	if opts.Updates.Metadata.OS.Type == "" || opts.Updates.Metadata.OS.Version == "" {
 		return nil, fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version)
 	}
-	return pkgmgr.GetPackageManagerWithOptions(opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version, config, opts.WorkingFolder, pkgmgr.PackageManagerOptions{
-		ChiselRelease: opts.ChiselRelease,
-	})
+	return pkgmgr.GetPackageManagerWithOptions(opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version, config, opts.WorkingFolder, managerOptions)
 }

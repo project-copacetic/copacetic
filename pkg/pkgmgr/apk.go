@@ -16,7 +16,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const apkTool = "apk"
+
 type apkManager struct {
+	mirrors       repoMirrors
 	config        *buildkit.Config
 	workingFolder string
 }
@@ -116,7 +119,8 @@ func validateAPKPackageVersions(updates unversioned.UpdatePackages, cmp VersionC
 	return errorPkgs, allErrors.ErrorOrNil()
 }
 
-func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (*llb.State, []string, error) {
+func (am *apkManager) InstallUpdates(ctx context.Context, manifest *unversioned.UpdateManifest, ignoreErrors bool) (patched *llb.State, skipped []string, retErr error) {
+	defer am.mirrors.collect(ctx, am.config, &retErr)
 	// If manifest is nil, update all packages
 	if manifest == nil {
 		updatedImageState, _, err := am.upgradePackages(ctx, nil, ignoreErrors)
@@ -164,13 +168,7 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	imageStateCurrent := am.config.ImageState
-	if am.config.PatchedConfigData != nil {
-		imageStateCurrent = am.config.PatchedImageState
-	}
-
-	apkUpdated := imageStateCurrent.Run(
-		llb.Shlex("apk update"),
+	apkUpdated := am.mirrors.run(suppliedImageState(am.config), "/", []string{apkTool, "update"},
 		llb.WithProxy(utils.GetProxy()),
 		llb.IgnoreCache,
 		llb.WithCustomName("Updating package database")).Root()
@@ -249,18 +247,9 @@ func (am *apkManager) upgradePackages(ctx context.Context, updates unversioned.U
 		}
 	}
 
-	// If the image has been patched before, diff the base image and patched image to retain previous patches
-	if am.config.PatchedConfigData != nil {
-		return repatchMerge(am.config, &apkUpdated, &apkInstalled), resultManifestBytes, nil
-	}
-
-	// Diff the installed updates and merge that into the target image
-	patchDiff := llb.Diff(apkUpdated, apkInstalled)
-	patchMerge := llb.Merge([]llb.State{am.config.ImageState, patchDiff})
-
-	return &patchMerge, resultManifestBytes, nil
+	return mergePackageUpdates(am.config, &apkUpdated, &apkInstalled), resultManifestBytes, nil
 }
 
 func (am *apkManager) GetPackageType() string {
-	return "apk"
+	return apkTool
 }

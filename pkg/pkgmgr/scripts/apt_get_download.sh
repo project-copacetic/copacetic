@@ -92,7 +92,11 @@ download_external_full_status_closure() {
 
 : > "$RESULT_MANIFEST"
 
-apt-get -o Acquire::Retries=3 update
+if [ "${COPA_STRICT_APT_UPDATE:-false}" = true ]; then
+    apt-get -o Acquire::Retries=3 --error-on=any update
+else
+    apt-get -o Acquire::Retries=3 update
+fi
 mkdir -p "$DOWNLOAD_DIR/partial"
 if [ "$DPKG_INSTALLATION_MODE" = "external-full-status" ]; then
     if [ ! -s "$RESOLVER_STATUS_FILE" ]; then

@@ -18,6 +18,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
+	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
 	"github.com/project-copacetic/copacetic/pkg/report"
 	"github.com/project-copacetic/copacetic/pkg/tui"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -45,6 +46,8 @@ var (
 
 // Patch command applies package updates to an OCI image given a vulnerability report for a given set of options.
 func Patch(ctx context.Context, opts *types.Options) error {
+	ctx, warnUnused := pkgmgr.WithRepoMirrorWarnings(ctx, opts.RepoMirrors)
+	defer warnUnused()
 	allowedProgressModes := map[string]struct{}{
 		"auto":    {},
 		"plain":   {},
