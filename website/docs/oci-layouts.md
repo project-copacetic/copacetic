@@ -27,7 +27,7 @@ copa patch \
 - If the path already exists, or its filesystem cannot do this (for example some FUSE or network mounts), Copa writes the layout into the directory next to what it already holds, and never empties it. The new `index.json` and `oci-layout` are written last and replace an earlier layout's only once the export succeeds. Blobs of an earlier layout that the new one does not use are left in place. If the export fails or is canceled, Copa removes the blobs and files it added, or the whole directory if it created it, and leaves everything that was already there as it was.
 - `--oci-dir` is not written for a single-platform image patched by name; that image is loaded into the local image store instead.
 - Preserved platforms keep their original blobs and layer compression. New patch layers use `--compression` (default `uncompressed`); see the [Quick Start](./quick-start.md) for details.
-- In [bulk mode](./bulk-image-patching.md), `--oci-dir` applies to every job in the config.
+- In [bulk mode](./bulk-image-patching.md), `--oci-dir` applies to every job in the config. If there is more than one job, each layout is written to its own directory below it.
 
 ## Patching an Image from a Layout
 

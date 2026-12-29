@@ -1,6 +1,7 @@
 package helm
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +22,7 @@ func TestResolveImageValuePaths_SimpleImage(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "nginx", Tag: "1.25.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -40,7 +41,7 @@ func TestResolveImageValuePaths_RegistryPrefix(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "docker.io/library/nginx", Tag: "1.25.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -68,7 +69,7 @@ func TestResolveImageValuePaths_MultiComponent(t *testing.T) {
 		{Repository: "defaultbackend-amd64", Tag: "1.5"},
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 2)
@@ -96,7 +97,7 @@ func TestResolveImageValuePaths_ExplicitOverride(t *testing.T) {
 		"myimage": "customKey.repo-parent", // User provides the path
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, explicit)
+	paths, err := ResolveImageValuePaths(values, images, images, explicit)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -104,7 +105,7 @@ func TestResolveImageValuePaths_ExplicitOverride(t *testing.T) {
 	assert.Equal(t, "customKey.repo-parent.tag", paths[0].TagPath)
 }
 
-func TestResolveImageValuePaths_ExplicitTakesPriority(t *testing.T) {
+func TestResolveImageValuePaths_ExplicitAddsToDetected(t *testing.T) {
 	values := map[string]interface{}{
 		"image": map[string]interface{}{
 			"repository": "nginx",
@@ -116,12 +117,11 @@ func TestResolveImageValuePaths_ExplicitTakesPriority(t *testing.T) {
 		"nginx": "custom.path",
 	}
 
-	paths, err := ResolveImageValuePaths(values, images, explicit)
+	paths, err := ResolveImageValuePaths(values, images, images, explicit)
 	require.NoError(t, err)
 
-	require.Len(t, paths, 1)
-	// Should use explicit path, not auto-detected
-	assert.Equal(t, "custom.path.repository", paths[0].RepositoryPath)
+	// The explicit path is added; the detected one still holds the image.
+	assert.Equal(t, []string{"image.repository", "custom.path.repository"}, repositoryPaths(paths))
 }
 
 func TestResolveImageValuePaths_NoMatch(t *testing.T) {
@@ -132,7 +132,7 @@ func TestResolveImageValuePaths_NoMatch(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "unknown-image", Tag: "1.0.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.Error(t, err)
 	assert.Nil(t, paths)
 }
@@ -145,7 +145,7 @@ func TestResolveImageValuePaths_RepositoryWithoutTag(t *testing.T) {
 		},
 	}
 	images := []ChartImage{{Repository: "nginx", Tag: "1.25.0"}}
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -163,7 +163,7 @@ func TestResolveImageValuePaths_ReversePrefix(t *testing.T) {
 	}
 	images := []ChartImage{{Repository: "timberio/vector", Tag: "0.53.0"}}
 
-	paths, err := ResolveImageValuePaths(values, images, nil)
+	paths, err := ResolveImageValuePaths(values, images, images, nil)
 	require.NoError(t, err)
 
 	require.Len(t, paths, 1)
@@ -325,15 +325,26 @@ func TestBuildPatchedChart_SanitizesSourceRepository(t *testing.T) {
 }
 
 func TestPatchedChartVersionChangesWithMappings(t *testing.T) {
-	first := patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "1-patched"}})
-	second := patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "2-patched"}})
-	assert.Equal(t, first, patchedChartVersion("1.0.0", []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: "1-patched"}}))
-	assert.NotEqual(t, first, second)
+	original := &Chart{Metadata: Metadata{Version: "1.0.0"}, Archive: []byte("chart")}
+	repository := "https://charts.example.com"
+	version := func(original *Chart, patchedTag, valuesKey string) string {
+		result, err := patchedChartVersion(original, repository, []ImageMapping{{OriginalRepo: "nginx", OriginalTag: "1", PatchedRepo: "nginx", PatchedTag: patchedTag}},
+			map[string]interface{}{valuesKey: patchedTag})
+		require.NoError(t, err)
+		return result
+	}
+	first := version(original, "1-patched", "image")
+	assert.Equal(t, first, version(original, "1-patched", "image"))
+	assert.NotEqual(t, first, version(original, "2-patched", "image"))
+	assert.NotEqual(t, first, version(original, "1-patched", "other"))
+	assert.NotEqual(t, first, version(&Chart{Metadata: original.Metadata, Archive: []byte("rebuilt chart")}, "1-patched", "image"))
+	repository = "https://mirror.example.com"
+	assert.NotEqual(t, first, version(original, "1-patched", "image"), "the wrapper names the repository")
 }
 
 // --- Helper function tests ---
 
-func TestImageMatchesValue(t *testing.T) {
+func TestMatchRepositoryPattern(t *testing.T) {
 	tests := []struct {
 		imageRepo string
 		valueRepo string
@@ -346,12 +357,16 @@ func TestImageMatchesValue(t *testing.T) {
 		{"timberio/vector", "docker.io/timberio/vector", true},
 		{"nginx", "redis", false},
 		{"nginx", "my-nginx", false},
+		{"quay.io/acme/nginx", "acme/nginx", true},
+		{"quay.io/acme/nginx", "nginx", false},
+		{"nginx", "quay.io/acme/nginx", false},
+		{"quay.io/acme/nginx", "docker.io/acme/nginx", false},
 		{"", "", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.imageRepo+"_vs_"+tt.valueRepo, func(t *testing.T) {
-			assert.Equal(t, tt.want, imageMatchesValue(tt.imageRepo, tt.valueRepo))
+			assert.Equal(t, tt.want, MatchRepositoryPattern(tt.imageRepo, tt.valueRepo))
 		})
 	}
 }
@@ -403,7 +418,7 @@ func TestResolveImageValuePaths_NameSchema(t *testing.T) {
 			"name": "ghcr.io/stakater/reloader", "tag": "v1.2.1",
 		}},
 	}
-	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "ghcr.io/stakater/reloader", Tag: "v1.2.1"}}, nil)
+	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "ghcr.io/stakater/reloader", Tag: "v1.2.1"}}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, "reloader.image.name", paths[0].RepositoryPath)
@@ -414,7 +429,7 @@ func TestBuildPatchedChart_RegistryRepositorySchema(t *testing.T) {
 	images := []ChartImage{{Repository: "docker.io/bitnami/nginx", Tag: "1.0.0"}}
 	paths, err := ResolveImageValuePaths(map[string]interface{}{"image": map[string]interface{}{
 		"registry": "docker.io", "repository": "bitnami/nginx", "tag": "1.0.0",
-	}}, images, nil)
+	}}, images, images, nil)
 	require.NoError(t, err)
 
 	patched, err := BuildPatchedChart(original, ChartSourceSpec{Repository: "oci://example.com/charts"}, []ImageMapping{{
@@ -438,25 +453,168 @@ func TestResolveImageValuePaths_UsesTagToDisambiguate(t *testing.T) {
 		"first":  map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v1"}},
 		"second": map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v2"}},
 	}
-	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "example/app", Tag: "v2"}}, nil)
+	paths, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "example/app", Tag: "v2"}}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, "second.image.repository", paths[0].RepositoryPath)
 }
 
-func TestResolveImageValuePaths_RejectsAmbiguousPaths(t *testing.T) {
-	values := map[string]interface{}{
-		"first":  map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v1"}},
-		"second": map[string]interface{}{"image": map[string]interface{}{"repository": "example/app", "tag": "v1"}},
+func repositoryPaths(mappings []ValuePathMapping) []string {
+	paths := make([]string, len(mappings))
+	for i := range mappings {
+		paths[i] = mappings[i].RepositoryPath
 	}
-	_, err := ResolveImageValuePaths(values, []ChartImage{{Repository: "example/app", Tag: "v1"}}, nil)
-	require.ErrorContains(t, err, "ambiguous values paths")
+	return paths
+}
+
+func TestResolveImageValuePaths_Locations(t *testing.T) {
+	type values = map[string]interface{}
+	tests := []struct {
+		name     string
+		values   values
+		images   []ChartImage
+		explicit map[string]string
+		want     []string
+		wantErr  string
+	}{
+		{
+			name:   "same image in two places",
+			values: values{"a": values{"repository": "nginx", "tag": "1.0"}, "b": values{"repository": "docker.io/library/nginx", "tag": "1.0"}},
+			images: []ChartImage{{Repository: "nginx", Tag: "1.0"}},
+			want:   []string{"a.repository", "b.repository"},
+		},
+		{
+			name:     "explicit path does not hide the other place",
+			values:   values{"a": values{"repository": "nginx", "tag": "1.0"}, "b": values{"repository": "nginx", "tag": "1.0"}},
+			images:   []ChartImage{{Repository: "nginx", Tag: "1.0"}},
+			explicit: map[string]string{"nginx": "a"},
+			want:     []string{"a.repository", "b.repository"},
+		},
+		{
+			name:     "explicit path belongs to the tag it holds",
+			values:   values{"a": values{"repository": "vector", "tag": "0.53"}, "b": values{"repository": "vector", "tag": "0.52"}},
+			images:   []ChartImage{{Repository: "vector", Tag: "0.52"}, {Repository: "vector", Tag: "0.53"}},
+			explicit: map[string]string{"vector": "a"},
+			want:     []string{"b.repository", "a.repository"},
+		},
+		{
+			name:   "default tag in two places",
+			values: values{"a": values{"repository": "app", "tag": ""}, "b": values{"repository": "app", "tag": ""}},
+			images: []ChartImage{{Repository: "app", Tag: "v2"}},
+			want:   []string{"a.repository", "b.repository"},
+		},
+		{
+			name:    "places with different unknown tags",
+			values:  values{"a": values{"repository": "app", "tag": ""}, "b": values{"repository": "app", "tag": "1"}},
+			images:  []ChartImage{{Repository: "app", Tag: "v2"}},
+			wantErr: "ambiguous values paths",
+		},
+		{
+			name:    "one place for two tags",
+			values:  values{"a": values{"repository": "app", "tag": ""}},
+			images:  []ChartImage{{Repository: "app", Tag: "v1"}, {Repository: "app", Tag: "v2"}},
+			wantErr: "it would be set for both",
+		},
+		{
+			name:    "same name in another namespace",
+			values:  values{"image": values{"repository": "nginx", "tag": "1.0"}},
+			images:  []ChartImage{{Repository: "quay.io/acme/nginx", Tag: "1.0"}},
+			wantErr: "could not detect values path",
+		},
+		{
+			name:    "complete reference with another tag",
+			values:  values{"image": "nginx:1.1"},
+			images:  []ChartImage{{Repository: "nginx", Tag: "1.0"}},
+			wantErr: "could not detect values path",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			paths, err := ResolveImageValuePaths(tt.values, tt.images, tt.images, tt.explicit)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, repositoryPaths(paths))
+		})
+	}
+}
+
+func TestBuildPatchedChart_ValueShapes(t *testing.T) {
+	type values = map[string]interface{}
+	tests := []struct {
+		name     string
+		values   values
+		rendered string
+		patched  string
+		want     values
+	}{
+		{
+			name:   "image with separate tag",
+			values: values{"image": "nginx", "imageTag": "1.0"}, rendered: "nginx", patched: "nginx",
+			want: values{"image": "nginx", "imageTag": "1.0-patched"},
+		},
+		{
+			name:   "registry, image and tag",
+			values: values{"registry": "quay.io", "image": "acme/app", "tag": "1.0"}, rendered: "quay.io/acme/app", patched: "quay.io/acme/app",
+			want: values{"registry": "quay.io", "image": "acme/app", "tag": "1.0-patched"},
+		},
+		{
+			name:     "registry is never empty",
+			values:   values{"image": values{"registry": "docker.io", "repository": "library/nginx", "tag": "1.0"}},
+			rendered: "docker.io/library/nginx", patched: "nginx",
+			want: values{"image": values{"registry": "docker.io", "repository": "library/nginx", "tag": "1.0-patched"}},
+		},
+		{
+			name:     "registry set elsewhere is not repeated",
+			values:   values{"image": values{"repository": "acme/app", "tag": "1.0"}},
+			rendered: "quay.io/acme/app", patched: "quay.io/acme/app",
+			want: values{"image": values{"repository": "acme/app", "tag": "1.0-patched"}},
+		},
+		{
+			name:     "registry set elsewhere is replaced by a full name",
+			values:   values{"image": values{"repository": "acme/app", "tag": "1.0"}},
+			rendered: "quay.io/acme/app", patched: "ghcr.io/me/app",
+			want: values{"image": values{"repository": "ghcr.io/me/app", "tag": "1.0-patched"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			paths, err := ResolveImageValuePaths(tt.values, []ChartImage{{Repository: tt.rendered, Tag: "1.0"}}, nil, nil)
+			require.NoError(t, err)
+			chart, err := BuildPatchedChart(&Chart{Metadata: Metadata{Name: "app", Version: "1"}}, ChartSourceSpec{Repository: "oci://example.com/charts"},
+				[]ImageMapping{{OriginalRepo: tt.rendered, OriginalTag: "1.0", PatchedRepo: tt.patched, PatchedTag: "1.0-patched"}}, paths)
+			require.NoError(t, err)
+			assert.Equal(t, values{"app": tt.want}, chart.Values)
+		})
+	}
+}
+
+func TestVerifyWrapperImages(t *testing.T) {
+	orig := RunHelm
+	t.Cleanup(func() { RunHelm = orig })
+	RunHelm = func(_ context.Context, args ...string) ([]byte, error) {
+		require.Equal(t, "template", args[0])
+		require.FileExists(t, filepath.Join(args[2], "charts", "app-1.tgz"))
+		return []byte("apiVersion: v1\nkind: Pod\nspec:\n  containers:\n  - image: nginx:1.0-patched\n  - image: redis:7.0\n"), nil
+	}
+	wrapper, err := BuildPatchedChart(&Chart{Metadata: Metadata{Name: "app", Version: "1"}}, ChartSourceSpec{Repository: "oci://example.com/charts"}, nil, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, VerifyWrapperImages(context.Background(), wrapper, []ChartImage{
+		{Repository: "redis", Tag: "7.0"}, {Repository: "docker.io/library/nginx", Tag: "1.0-patched"},
+	}))
+	err = VerifyWrapperImages(context.Background(), wrapper, []ChartImage{
+		{Repository: "redis", Tag: "7.0-patched"}, {Repository: "nginx", Tag: "1.0-patched"},
+	})
+	require.ErrorContains(t, err, "do not reach every image")
 }
 
 func TestBuildPatchedChart_ScalarImageSchema(t *testing.T) {
 	original := &Chart{Metadata: Metadata{APIVersion: "v2", Name: "app", Version: "1.0.0"}}
 	images := []ChartImage{{Repository: "ghcr.io/acme/app", Tag: "v1"}}
-	paths, err := ResolveImageValuePaths(map[string]interface{}{"workload": map[string]interface{}{"image": "ghcr.io/acme/app:v1"}}, images, nil)
+	paths, err := ResolveImageValuePaths(map[string]interface{}{"workload": map[string]interface{}{"image": "ghcr.io/acme/app:v1"}}, images, images, nil)
 	require.NoError(t, err)
 	patched, err := BuildPatchedChart(original, ChartSourceSpec{Repository: "oci://example.com/charts"}, []ImageMapping{{
 		OriginalRepo: "ghcr.io/acme/app", OriginalTag: "v1", PatchedRepo: "ghcr.io/acme/app", PatchedTag: "v1-patched",

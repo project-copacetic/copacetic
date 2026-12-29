@@ -20,6 +20,8 @@ type ChartSpec struct {
 
 // OverrideSpec defines a tag variant substitution for chart-discovered images.
 // From and To are substrings of the image tag (e.g., From: "distroless-libc", To: "debian").
+// Its key in PatchConfig.Overrides is a repository; without a registry, such as
+// "timberio/vector", it matches that path in any registry.
 type OverrideSpec struct {
 	From      string `yaml:"from"`
 	To        string `yaml:"to"`
@@ -36,6 +38,8 @@ type PatchConfig struct {
 	ChartTarget   *ChartTargetSpec        `yaml:"chartTarget,omitempty"` // Where to push patched wrapper charts
 	Overrides     map[string]OverrideSpec `yaml:"overrides,omitempty"`   // Tag variant overrides for chart images
 	Images        []ImageSpec             `yaml:"images,omitempty"`      // Explicitly listed images
+
+	chartPlatforms []string // Platforms of chart images that have no entry in Images
 }
 
 // ChartTargetSpec defines where to push patched wrapper charts.

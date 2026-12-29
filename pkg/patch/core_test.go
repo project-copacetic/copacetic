@@ -531,6 +531,7 @@ func TestSetupPackageManagerExitOnEOLWithLocalChiselRelease(t *testing.T) {
 		ExitOnEOL:     true,
 	})
 	require.ErrorContains(t, err, "exiting due to EOL operating system: ubuntu 20.04")
+	require.ErrorIs(t, err, errEOLOperatingSystem)
 	client.AssertExpectations(t)
 	ref.AssertExpectations(t)
 }
@@ -774,14 +775,14 @@ func TestResult_Initialization(t *testing.T) {
 	result := &Result{
 		PackageType:      "deb",
 		ErroredPackages:  []string{"pkg1", "pkg2"},
-		ValidatedUpdates: []unversioned.UpdatePackage{{Name: "pkg3", FixedVersion: "1.0.1"}},
+		ValidatedUpdates: &unversioned.UpdateManifest{OSUpdates: []unversioned.UpdatePackage{{Name: "pkg3", FixedVersion: "1.0.1"}}},
 	}
 
 	assert.Equal(t, "deb", result.PackageType)
 	assert.Equal(t, []string{"pkg1", "pkg2"}, result.ErroredPackages)
 	assert.NotNil(t, result.ValidatedUpdates)
-	assert.Len(t, result.ValidatedUpdates, 1)
-	assert.Equal(t, "pkg3", result.ValidatedUpdates[0].Name)
+	assert.Len(t, result.ValidatedUpdates.OSUpdates, 1)
+	assert.Equal(t, "pkg3", result.ValidatedUpdates.OSUpdates[0].Name)
 }
 
 // Test Result with empty fields.
@@ -797,16 +798,18 @@ func TestResult_Empty(t *testing.T) {
 // Test Result with multiple validated updates.
 func TestResult_MultipleValidatedUpdates(t *testing.T) {
 	result := &Result{
-		PackageType:      "rpm",
-		ValidatedUpdates: []unversioned.UpdatePackage{{Name: "pkg1", FixedVersion: "1.0.1"}, {Name: "pkg2", FixedVersion: "2.0.1"}, {Name: "pkg3", FixedVersion: "3.0.1"}},
+		PackageType: "rpm",
+		ValidatedUpdates: &unversioned.UpdateManifest{OSUpdates: []unversioned.UpdatePackage{
+			{Name: "pkg1", FixedVersion: "1.0.1"}, {Name: "pkg2", FixedVersion: "2.0.1"}, {Name: "pkg3", FixedVersion: "3.0.1"},
+		}},
 	}
 
 	assert.Equal(t, "rpm", result.PackageType)
 	assert.NotNil(t, result.ValidatedUpdates)
-	assert.Len(t, result.ValidatedUpdates, 3)
-	assert.Equal(t, "pkg1", result.ValidatedUpdates[0].Name)
-	assert.Equal(t, "pkg2", result.ValidatedUpdates[1].Name)
-	assert.Equal(t, "pkg3", result.ValidatedUpdates[2].Name)
+	assert.Len(t, result.ValidatedUpdates.OSUpdates, 3)
+	assert.Equal(t, "pkg1", result.ValidatedUpdates.OSUpdates[0].Name)
+	assert.Equal(t, "pkg2", result.ValidatedUpdates.OSUpdates[1].Name)
+	assert.Equal(t, "pkg3", result.ValidatedUpdates.OSUpdates[2].Name)
 }
 
 // Test Context struct initialization.

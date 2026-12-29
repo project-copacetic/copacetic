@@ -529,6 +529,22 @@ func TestValidateReportPlatform(t *testing.T) {
 			target: v1.Platform{OS: LINUX, Architecture: "arm", Variant: "v7"},
 		},
 		{
+			name: "report of a Windows image",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "windows", Arch: "amd64"},
+			}},
+			target:        v1.Platform{OS: LINUX, Architecture: "amd64"},
+			expectedError: "describes a windows image",
+		},
+		{
+			name: "report of a Windows image without an architecture",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
+				Config: unversioned.Config{OS: "Windows"},
+			}},
+			target:        v1.Platform{OS: LINUX, Architecture: "amd64"},
+			expectedError: "describes a windows image",
+		},
+		{
 			name: "normalizes architecture alias",
 			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{
 				Config: unversioned.Config{Arch: "x86_64"},
@@ -636,6 +652,12 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 		},
 	}
 
+	// OS packages were scanned without a finding. The library finding is left out.
+	report := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(report, []byte(`{"SchemaVersion":2,"Metadata":{"OS":{"Family":"debian","Name":"12"},"ImageConfig":{"os":"linux","architecture":"amd64"}},`+
+		`"Results":[{"Class":"os-pkgs","Type":"debian"},{"Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":`+
+		`[{"VulnerabilityID":"CVE-1","PkgName":"requests","InstalledVersion":"2.31.0","FixedVersion":"2.31.1"}]}]}`), 0o600))
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bkNewClient = tt.newClient
@@ -643,7 +665,7 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 				context.Background(),
 				&types.Options{
 					Image:             "localhost:65535/test-image:latest",
-					Report:            filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+					Report:            report,
 					Scanner:           "trivy",
 					PkgTypes:          utils.PkgTypeOS,
 					LibraryPatchLevel: utils.PatchTypePatch,
@@ -659,6 +681,43 @@ func TestPatchSingleArchImageReturnsNoUpdatesFoundAfterFiltering(t *testing.T) {
 			assert.Equal(t, result.OriginalRef.String(), result.PatchedRef.String())
 		})
 	}
+}
+
+// Trivy names the distribution also when it scanned only libraries.
+func TestPatchSingleArchImageRejectsReportWithoutOSScan(t *testing.T) {
+	opts := &types.Options{
+		Image: "localhost:65535/test-image:latest", Report: filepath.Join("..", "report", "testdata", "trivy_python_venv.json"),
+		Scanner: "trivy", PkgTypes: utils.PkgTypeOS, LibraryPatchLevel: utils.PatchTypePatch,
+	}
+	_, err := patchSingleArchImage(t.Context(), opts, types.PatchPlatform{Platform: v1.Platform{OS: LINUX, Architecture: "amd64"}}, false, nil)
+	require.ErrorIs(t, err, errNothingExamined)
+	require.ErrorContains(t, err, "no results for OS packages")
+}
+
+// A finding whose only fix the patch level rules out leaves nothing to install.
+func TestPatchSingleArchImageReturnsNoUpdatesFoundWithoutAllowedFix(t *testing.T) {
+	originalBKNewClient := bkNewClient
+	t.Cleanup(func() { bkNewClient = originalBKNewClient })
+	bkNewClient = func(context.Context, buildkit.Opts) (*buildkitclient.Client, error) {
+		return nil, errors.New("unable to construct BuildKit client")
+	}
+	result, err := patchSingleArchImage(
+		t.Context(),
+		&types.Options{
+			Image:             "localhost:65535/test-image:latest",
+			Report:            filepath.Join("..", "report", "testdata", "pkg_types_test.json"),
+			Scanner:           "trivy",
+			PkgTypes:          utils.PkgTypeLibrary,
+			LibraryPatchLevel: utils.PatchTypePatch, // the only fix is a minor update
+		},
+		types.PatchPlatform{Platform: v1.Platform{OS: LINUX, Architecture: "amd64"}},
+		false,
+		nil,
+	)
+	require.ErrorIs(t, err, types.ErrNoUpdatesFound)
+	require.NotNil(t, result)
+	assert.Equal(t, result.OriginalRef.String(), result.PatchedRef.String())
+	assert.Equal(t, &unversioned.PatchSummary{Total: 1, Skipped: 1}, result.Summary)
 }
 
 func TestEmptyReportPreflightUsesNativeSuppliedPatchedImage(t *testing.T) {

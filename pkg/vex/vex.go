@@ -76,7 +76,7 @@ func writeVEXDocumentFile(file string, write func(io.Writer) error) error {
 	}
 
 	dir := filepath.Dir(file)
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(file)+".tmp-*")
+	tmpFile, err := os.CreateTemp(dir, ".copa-vex-*.tmp")
 	if err != nil {
 		return err
 	}

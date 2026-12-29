@@ -274,6 +274,12 @@ func remoteImageDescriptor(ctx context.Context, imageRef string) (*ocispec.Descr
 	return ociDesc, nil
 }
 
+// GetRemoteImageDescriptor retrieves the image descriptor from the registry, without
+// looking for a local image of the same name.
+func GetRemoteImageDescriptor(ctx context.Context, imageRef string) (*ocispec.Descriptor, error) {
+	return remoteImageDescriptor(ctx, imageRef)
+}
+
 // GetImageDescriptor retrieves the image descriptor for a given image reference using the specified runtime.
 // It first tries to inspect the image using the specified runtime client (local).
 // If the image is not found locally or a local error occurs, it tries to get the image descriptor from the remote registry.
