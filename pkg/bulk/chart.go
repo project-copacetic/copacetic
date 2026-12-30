@@ -2,6 +2,7 @@ package bulk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -93,10 +94,14 @@ func PatchChart(ctx context.Context, opts *types.Options) error {
 
 	// Step 3: Patch each discovered image sequentially.
 	var mappings []ChartImageMapping
+	var policyErr error
 	for _, ref := range refs {
 		if err := runPatchJob(ctx, ref, opts); err != nil {
 			if !opts.IgnoreError {
 				return err
+			}
+			if blocksImageOutput(opts, err) {
+				policyErr = errors.Join(policyErr, err)
 			}
 			continue
 		}
@@ -110,6 +115,11 @@ func PatchChart(ctx context.Context, opts *types.Options) error {
 		})
 	}
 
+	// Finish independent image jobs, but never publish a wrapper that
+	// would still reference a rejected image.
+	if policyErr != nil {
+		return policyErr
+	}
 	if len(mappings) == 0 {
 		log.Warn("No images were successfully patched, skipping patched chart generation.")
 		return nil

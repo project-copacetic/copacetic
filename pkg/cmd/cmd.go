@@ -73,7 +73,7 @@ func NewPatchCmd() *cobra.Command {
 copa patch -i example.com/acme/app:1.0 --input-oci-layout ./input-layout --oci-dir ./patched-layout (OCI Layout Input)
 copa patch --config copa-bulk-config.yaml --push (Bulk Image Patching)
 copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/stakater/charts --chart-registry oci://ghcr.io/myorg/charts --push (Single Chart Patching)`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (runErr error) {
 			// Validate library patch level
 			if err := validateLibraryPatchLevel(ua.libraryPatchLevel, ua.pkgTypes); err != nil {
 				return err
@@ -170,6 +170,15 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				}
 			}
 
+			// Handle the no-update sentinel before Cobra renders it as an error.
+			// A policy rejection must still fail the command.
+			defer func() {
+				if types.IsNoUpdates(runErr) {
+					runErr = nil
+					log.Info("Image is already up-to-date. No patch was applied.")
+				}
+			}()
+
 			if hasConfig {
 				if ua.appImage != "" || ua.patchedTag != "" {
 					return errors.New("--config cannot be used with --image or --tag")
@@ -228,7 +237,7 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 			"If platform flag is used, only specified platforms are patched and the rest are preserved. If not specified, all platforms present in the image are patched.")
 	flags.StringVarP(&ua.loader, "loader", "l", "", "Loader to use for loading images. Options: 'docker', 'podman', or empty for auto-detection based on buildkit address")
 	flags.StringVar(&ua.eolAPIBaseURL, "eol-api-url", "", "EOL API base URL, defaults to 'https://endoflife.date/api/v1/products'")
-	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Exit with error when EOL (End of Life) operating system is detected")
+	flags.BoolVar(&ua.exitOnEOL, "exit-on-eol", false, "Stop before patching if any selected platform has a confirmed EOL operating system, including with a report")
 	flags.StringVar(&ua.progress, "progress", "auto", "Set the buildkit display mode (auto, plain, tty, quiet or rawjson). Set to quiet to discard all output.")
 	flags.StringVar(&ua.compression, "compression", patch.DefaultLocalExportCompression,
 		"Layer compression for patched-platform local export (BuildKit values such as 'uncompressed', 'gzip', 'estargz', or 'zstd')")

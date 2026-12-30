@@ -18,32 +18,40 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/types"
 )
 
+// Keep the same policy snapshot and resolve mode from tag selection through
+// child authorization. Registry outputs use pull, ordinary patch inputs local.
+type imagePolicy struct {
+	rules *policytypes.Policy
+	mode  llb.ResolveMode
+}
+
+func readImagePolicy(mode llb.ResolveMode) (imagePolicy, error) {
+	policy, err := readSourcePolicy()
+	if err != nil {
+		return imagePolicy{}, err
+	}
+	return imagePolicy{rules: policy, mode: mode}, validateSourcePolicy(policy)
+}
+
 // Resolve input conversions before discovery pins the image. Otherwise an exact
 // tag selector would no longer match the immutable reference used by the build.
 // The policy is still supplied to BuildKit for its other sources, including tooling.
 func policyImageReference(ctx context.Context, image string) (string, error) {
-	policy, err := readSourcePolicy()
+	p, err := readImagePolicy(llb.ResolveModePreferLocal)
 	if err != nil {
 		return "", err
 	}
-	if policy == nil {
+	if p.rules == nil {
 		return image, nil
-	}
-	if err := validateSourcePolicy(policy); err != nil {
-		return "", err
 	}
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return "", err
 	}
 	named = reference.TagNameOnly(named)
-	const imageScheme = "docker-image://"
-	op := &pb.SourceOp{
-		Identifier: imageScheme + named.String(),
-		Attrs:      map[string]string{pb.AttrImageResolveMode: llb.ResolveModePreferLocal.String()},
-	}
+	op := p.sourceOp(imageSourceScheme + named.String())
 	requested := maps.Clone(op.Attrs)
-	if _, err := sourcepolicy.NewEngine([]*policytypes.Policy{policy}).Evaluate(ctx, op); err != nil {
+	if _, err := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules}).Evaluate(ctx, op); err != nil {
 		return "", fmt.Errorf("evaluate patch input source policy: %w", err)
 	}
 	// Copa captures and pins the input itself, so an attribute such as a
@@ -52,10 +60,10 @@ func policyImageReference(ctx context.Context, image string) (string, error) {
 	if changed := changedSourceAttrs(requested, op.Attrs); len(changed) > 0 {
 		return "", fmt.Errorf("source policy sets attributes on patch input %s that Copa cannot apply: %s", named.String(), strings.Join(changed, ", "))
 	}
-	if op.Identifier == imageScheme+named.String() {
+	if op.Identifier == imageSourceScheme+named.String() {
 		return image, nil // Keep the supplied locator when no conversion occurred.
 	}
-	converted, ok := strings.CutPrefix(op.Identifier, imageScheme)
+	converted, ok := strings.CutPrefix(op.Identifier, imageSourceScheme)
 	if !ok {
 		return "", fmt.Errorf("source policy converted patch input to an unsupported image source")
 	}
@@ -101,6 +109,12 @@ func policyPatchOptions(ctx context.Context, opts *types.Options) (*types.Option
 	return &selected, nil
 }
 
+func authorizePinnedInput(
+	ctx context.Context, policy *policytypes.Policy, requested string, pinned ...string,
+) (*policytypes.Policy, error) {
+	return imagePolicy{policy, llb.ResolveModePreferLocal}.authorizePinnedInput(ctx, requested, pinned...)
+}
+
 // authorizePinnedInput carries a source policy's decision for the requested
 // input to the digest-pinned references Copa reads instead. Without it, an
 // exact-tag ALLOW after a wildcard DENY stops matching once the input is pinned.
@@ -110,9 +124,8 @@ func policyPatchOptions(ctx context.Context, opts *types.Options) (*types.Option
 // but not the requested input, such as a DENY for that digest, keeps its
 // decision, and the input is rejected. Tooling, recovered originals and every
 // other source keep the policy as written.
-func authorizePinnedInput(
-	ctx context.Context, policy *policytypes.Policy, requested string, pinned ...string,
-) (*policytypes.Policy, error) {
+func (p imagePolicy) authorizePinnedInput(ctx context.Context, requested string, pinned ...string) (*policytypes.Policy, error) {
+	policy := p.rules
 	if policy == nil || len(pinned) == 0 {
 		return policy, nil
 	}
@@ -120,7 +133,7 @@ func authorizePinnedInput(
 	if err != nil {
 		return nil, err
 	}
-	if allowed, err := policyAllowsUnchanged(ctx, policy, requestedID); err != nil || !allowed {
+	if allowed, err := p.allowsUnchanged(ctx, requestedID); err != nil || !allowed {
 		// A denied or converted input keeps the policy's own decision.
 		return policy, err
 	}
@@ -139,19 +152,15 @@ func authorizePinnedInput(
 			continue
 		}
 		seen[id] = struct{}{}
-		_, err = sourcepolicy.NewEngine([]*policytypes.Policy{policy}).Evaluate(ctx, imageSourceOp(id))
-		if err == nil {
-			continue // Already allowed, or converted by the policy itself.
+		needed, err := p.needsPinnedAllow(ctx, requestedID, id)
+		if errors.Is(err, sourcepolicy.ErrSourceDenied) {
+			return nil, fmt.Errorf("source policy denies pinned patch input %s: %w", named.String(), err)
 		}
-		if !errors.Is(err, sourcepolicy.ErrSourceDenied) {
-			return nil, fmt.Errorf("evaluate pinned patch input source policy: %w", err)
-		}
-		denied, err := pinnedRulesDeny(ctx, policy, requestedID, id)
 		if err != nil {
 			return nil, fmt.Errorf("evaluate pinned patch input source policy: %w", err)
 		}
-		if denied {
-			return nil, fmt.Errorf("source policy denies pinned patch input %s: %w", named.String(), sourcepolicy.ErrSourceDenied)
+		if !needed {
+			continue
 		}
 		extra = append(extra, &policytypes.Rule{
 			Action:   policytypes.PolicyAction_ALLOW,
@@ -165,46 +174,102 @@ func authorizePinnedInput(
 	return &policytypes.Policy{Version: policy.Version, Rules: append(slices.Clone(policy.Rules), extra...)}, nil
 }
 
-// pinnedRulesDeny evaluates pinnedID against only the ALLOW and DENY rules that
-// match it but not requestedID, in policy order. Those rules decide something
-// about the pinned content itself, so their DENY must win over the requested
-// input's ALLOW. The BuildKit engine decides every match.
-func pinnedRulesDeny(ctx context.Context, policy *policytypes.Policy, requestedID, pinnedID string) (bool, error) {
-	var rules []*policytypes.Rule
-	for _, rule := range policy.Rules {
-		if rule.Action != policytypes.PolicyAction_ALLOW && rule.Action != policytypes.PolicyAction_DENY {
-			continue
-		}
-		pinned, err := policyRuleMatches(ctx, rule, pinnedID)
-		if err != nil {
-			return false, err
-		}
-		if !pinned {
-			continue
-		}
-		requested, err := policyRuleMatches(ctx, rule, requestedID)
-		if err != nil {
-			return false, err
-		}
-		if !requested {
-			rules = append(rules, rule)
-		}
-	}
-	_, err := sourcepolicy.NewEngine([]*policytypes.Policy{{Version: policy.Version, Rules: rules}}).Evaluate(ctx, imageSourceOp(pinnedID))
-	if errors.Is(err, sourcepolicy.ErrSourceDenied) {
-		return true, nil
-	}
-	return false, err
+// Check the effective policy after authorizePinnedInput adds exact ALLOWs.
+// BuildKit evaluates metadata without attributes and the filesystem with
+// the resolution mode used by the image source.
+func (t *lifecycleTarget) validateSource(ctx context.Context, policy *policytypes.Policy, source string) error {
+	input := imagePolicy{rules: policy, mode: t.resolveMode()}
+	return input.validateSelected(ctx, t.image, source)
 }
 
-// policyRuleMatches reports whether the rule's selector matches id.
-func policyRuleMatches(ctx context.Context, rule *policytypes.Rule, id string) (bool, error) {
-	probe := &policytypes.Policy{Rules: []*policytypes.Rule{{Action: policytypes.PolicyAction_DENY, Selector: rule.Selector}}}
-	_, err := sourcepolicy.NewEngine([]*policytypes.Policy{probe}).Evaluate(ctx, imageSourceOp(id))
-	if errors.Is(err, sourcepolicy.ErrSourceDenied) {
-		return true, nil
+func (p imagePolicy) validateSelected(ctx context.Context, selected, source string) error {
+	reuse := p.mode == llb.ResolveModeForcePull
+	mismatch := errOriginIntegrity
+	if reuse {
+		mismatch = types.ErrImageReuseConversion
 	}
-	return false, err
+	_, expected, pinned := strings.Cut(selected, "@")
+	if _, actual, _ := strings.Cut(source, "@"); pinned && actual != expected {
+		return fmt.Errorf("%w: expected %s, got %s", mismatch, expected, actual)
+	}
+	if p.rules == nil {
+		return nil
+	}
+	id, err := imageSourceIdentifier(source)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOriginIntegrity, err)
+	}
+	engine := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules})
+	for _, attrs := range []map[string]string{{pb.AttrImageResolveMode: p.mode.String()}, nil} {
+		op := &pb.SourceOp{Identifier: id, Attrs: maps.Clone(attrs)}
+		_, err := engine.Evaluate(ctx, op)
+		// A layer limit can change the filesystem without changing the digest.
+		if !maps.Equal(attrs, op.Attrs) {
+			return fmt.Errorf("%w: source policy changes selected image attributes for %s", mismatch, source)
+		}
+		if op.Identifier != id {
+			// An ordinary patch can read the same immutable content from a mirror.
+			// Reuse, on the other hand, must check the exact published reference.
+			converted, image := strings.CutPrefix(op.Identifier, imageSourceScheme)
+			_, actual, _ := strings.Cut(converted, "@")
+			if !pinned || reuse || !image || actual != expected {
+				return fmt.Errorf("%w: source policy changes selected image %s", mismatch, source)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%w: evaluate source policy for selected image %s: %w", errOriginIntegrity, source, err)
+		}
+	}
+	return nil
+}
+
+// A digest needs an exact ALLOW if either the filesystem or metadata read
+// loses the tag's allowance. Never override a denial specific to the digest.
+func (p imagePolicy) needsPinnedAllow(ctx context.Context, requestedID, pinnedID string) (bool, error) {
+	engine := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules})
+	needed := false
+	for _, op := range []*pb.SourceOp{p.sourceOp(pinnedID), {Identifier: pinnedID}} {
+		metadata := op.Attrs == nil
+		mutated, err := engine.Evaluate(ctx, op)
+		if err == nil {
+			continue
+		}
+		if mutated || !errors.Is(err, sourcepolicy.ErrSourceDenied) {
+			return false, err
+		}
+		// A filesystem allowance cannot authorize an attribute-free metadata
+		// read. Check the tag even if the filesystem also needed a rule.
+		if metadata {
+			changed, err := engine.Evaluate(ctx, &pb.SourceOp{Identifier: requestedID})
+			if changed || errors.Is(err, sourcepolicy.ErrSourceDenied) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		// Compare the tag and digest for the same operation. Replay only rules
+		// that did not also match the tag, in the original policy order.
+		requested := &pb.SourceOp{Identifier: requestedID, Attrs: op.Attrs}
+		specific := &policytypes.Policy{Version: p.rules.Version}
+		for _, rule := range p.rules.Rules {
+			if rule.Action != policytypes.PolicyAction_ALLOW && rule.Action != policytypes.PolicyAction_DENY {
+				continue
+			}
+			probe := &policytypes.Policy{Rules: []*policytypes.Rule{{Action: policytypes.PolicyAction_DENY, Selector: rule.Selector}}}
+			_, err := sourcepolicy.NewEngine([]*policytypes.Policy{probe}).Evaluate(ctx, requested)
+			if err == nil {
+				specific.Rules = append(specific.Rules, rule)
+			} else if !errors.Is(err, sourcepolicy.ErrSourceDenied) {
+				return false, err
+			}
+		}
+		if _, err := sourcepolicy.NewEngine([]*policytypes.Policy{specific}).Evaluate(ctx, op); err != nil {
+			return false, err
+		}
+		needed = true
+	}
+	return needed, nil
 }
 
 const imageSourceScheme = "docker-image://"
@@ -217,14 +282,14 @@ func imageSourceIdentifier(image string) (string, error) {
 	return imageSourceScheme + reference.TagNameOnly(named).String(), nil
 }
 
-func imageSourceOp(id string) *pb.SourceOp {
-	return &pb.SourceOp{Identifier: id, Attrs: map[string]string{pb.AttrImageResolveMode: llb.ResolveModePreferLocal.String()}}
+func (p imagePolicy) sourceOp(id string) *pb.SourceOp {
+	return &pb.SourceOp{Identifier: id, Attrs: map[string]string{pb.AttrImageResolveMode: p.mode.String()}}
 }
 
-// policyAllowsUnchanged reports whether the policy allows id without converting it.
-func policyAllowsUnchanged(ctx context.Context, policy *policytypes.Policy, id string) (bool, error) {
-	op := imageSourceOp(id)
-	mutated, err := sourcepolicy.NewEngine([]*policytypes.Policy{policy}).Evaluate(ctx, op)
+// allowsUnchanged reports whether the policy allows id without converting it.
+func (p imagePolicy) allowsUnchanged(ctx context.Context, id string) (bool, error) {
+	op := p.sourceOp(id)
+	mutated, err := sourcepolicy.NewEngine([]*policytypes.Policy{p.rules}).Evaluate(ctx, op)
 	if errors.Is(err, sourcepolicy.ErrSourceDenied) {
 		return false, nil
 	}

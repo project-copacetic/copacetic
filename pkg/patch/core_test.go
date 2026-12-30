@@ -1033,6 +1033,19 @@ func TestSourceLineageForPatch(t *testing.T) {
 	}
 }
 
+func TestRepatchChecksSuppliedDigestIndependentlyOfRecordedOrigin(t *testing.T) {
+	child := digest.FromString("captured child")
+	origin := &types.SourceLineage{Kind: types.PatchOriginImage, Name: "example.invalid/app:base", Digest: digest.FromString("base")}
+	cfg := &buildkit.Config{PatchedConfigData: []byte(`{"config":{}}`), SourceLineageValidated: true, SourceLineage: origin, SuppliedImage: "example.invalid/app@" + child.String()}
+	opts := &Options{RequireBaseManifest: true, ExpectedSourceDigest: child, lifecycleChecked: true}
+	got, err := sourceLineageForPatch(cfg, opts)
+	require.NoError(t, err)
+	require.Equal(t, origin, got)
+	cfg.SuppliedImage = "example.invalid/app@" + digest.FromString("different child").String()
+	_, err = sourceLineageForPatch(cfg, opts)
+	require.ErrorContains(t, err, "captured source manifest")
+}
+
 func TestLegacyFallbackCaptureGuard(t *testing.T) {
 	opts := &Options{RequireBaseManifest: true, ExpectedSourceDigest: digest.FromString("captured legacy")}
 	for _, tc := range []struct {

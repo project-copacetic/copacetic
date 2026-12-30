@@ -37,6 +37,18 @@ type packageTypeScanReportParser interface {
 	ParseWithPackageTypes(string, string, string) (*unversioned.UpdateManifest, error)
 }
 
+// ValidatePlatformOS checks the image config OS, not the distribution family.
+// Older scanners may omit it; an explicit OS must match even without an arch.
+func ValidatePlatformOS(manifest *unversioned.UpdateManifest, targetOS string) error {
+	if manifest == nil {
+		return nil
+	}
+	if declared := strings.TrimSpace(manifest.Metadata.Config.OS); declared != "" && !strings.EqualFold(declared, targetOS) {
+		return fmt.Errorf("scan report OS %q does not match target OS %q; generate the report for the selected platform", declared, targetOS)
+	}
+	return nil
+}
+
 // TryParseScanReport parses a scan report. An empty libraryPatchLevel means the user did not set
 // --library-patch-level: Trivy reports use the default "patch", and plugin reports keep the plugin's
 // own fixed versions.

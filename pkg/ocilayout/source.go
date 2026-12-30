@@ -1122,6 +1122,20 @@ func platformEqual(leftPlatform, rightPlatform *ocispec.Platform) bool {
 		left.OSVersion == right.OSVersion && slices.Equal(left.OSFeatures, right.OSFeatures)
 }
 
+// PlatformConfigDigest identifies the image configuration even if BuildKit
+// is unavailable to inspect the filesystem of an otherwise empty report.
+func (s *Source) PlatformConfigDigest(ctx context.Context, target *ocispec.Platform) (digest.Digest, error) {
+	desc, err := s.PlatformDescriptor(ctx, target)
+	if err != nil {
+		return "", err
+	}
+	manifest, err := s.selectedManifest(ctx, desc)
+	if err != nil {
+		return "", err
+	}
+	return manifest.Config.Digest, nil
+}
+
 // PlatformAnnotations returns only manifest-body annotations for the selected
 // platform. Descriptor annotations remain on PlatformDescriptor.
 func (s *Source) PlatformAnnotations(ctx context.Context, target *ocispec.Platform) (map[string]string, error) {

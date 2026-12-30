@@ -106,6 +106,21 @@ func TestPatchReportsResultThatArrivesAfterDeadline(t *testing.T) {
 			},
 		},
 		{
+			name:   "confirmed lifecycle policy",
+			result: errors.Join(types.ErrLifecyclePolicy, context.DeadlineExceeded),
+			wantErr: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, types.ErrLifecyclePolicy)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			},
+		},
+		{
+			name:   "confirmed source mismatch",
+			result: errors.Join(errOriginIntegrity, context.DeadlineExceeded),
+			wantErr: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, errOriginIntegrity)
+			},
+		},
+		{
 			name:   "error caused by the cancellation",
 			result: errors.New("rpc error: code = Canceled desc = context canceled"),
 			wantErr: func(t *testing.T, err error) {
@@ -123,7 +138,7 @@ func TestPatchReportsResultThatArrivesAfterDeadline(t *testing.T) {
 				return tt.result
 			}, 10*time.Second)
 
-			err := Patch(context.Background(), &types.Options{Timeout: 50 * time.Millisecond, Progress: "quiet"})
+			err := Patch(context.Background(), &types.Options{Timeout: 50 * time.Millisecond, Progress: "quiet", ExitOnEOL: true})
 
 			tt.wantErr(t, err)
 		})
