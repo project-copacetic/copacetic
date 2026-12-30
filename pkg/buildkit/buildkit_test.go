@@ -2530,3 +2530,88 @@ func TestDiscoverPlatformsFromReportIncludesArchLinux(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryOnlyReportDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(`{"SchemaVersion":2,"Metadata":{"ImageConfig":{"os":"linux","architecture":"arm64"}},"Results":[]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "scratch.json"), data, 0o600))
+	for _, strict := range []bool{false, true} {
+		found, err := DiscoverReportPlatforms(dir, "trivy", strict, []string{utils.PkgTypeLibrary})
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		require.Equal(t, "arm64", found[0].Architecture)
+	}
+	found, err := DiscoverPlatformsFromReport(dir, "trivy")
+	require.NoError(t, err)
+	require.Empty(t, found)
+	_, err = DiscoverPlatformsFromReportStrict(dir, "trivy")
+	require.ErrorContains(t, err, "unsupported scan report OS")
+
+	// An omitted distribution must not turn an explicit Windows report into a Linux target.
+	data = []byte(`{"SchemaVersion":2,"Metadata":{"ImageConfig":{"os":"windows","architecture":"arm64"}},"Results":[]}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "scratch.json"), data, 0o600))
+	_, err = DiscoverReportPlatforms(dir, "trivy", true, []string{utils.PkgTypeOS, utils.PkgTypeLibrary})
+	require.ErrorContains(t, err, "unsupported scan report OS")
+}
+
+func TestMixedReportDiscoveryWithoutOSFamily(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "scratch.json")
+	const input = `{"apiVersion":"v1alpha2","metadata":{"config":{"arch":"amd64"}},
+		"osupdates":[{"name":"demo","fixedVersion":""},{"name":"other","fixedVersion":%q}],
+		"langupdates":[{"name":"example","type":"python-pkg","installedVersion":"1.0.0","fixedVersion":"1.0.1"}]}`
+	mixed := []string{utils.PkgTypeOS, utils.PkgTypeLibrary}
+	for _, strict := range []bool{false, true} {
+		require.NoError(t, os.WriteFile(file, []byte(fmt.Sprintf(input, "")), 0o600))
+		found, err := DiscoverReportPlatforms(dir, "native", strict, mixed)
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+		require.Equal(t, file, found[0].ReportFile)
+
+		require.NoError(t, os.WriteFile(file, []byte(fmt.Sprintf(input, "1.0.1")), 0o600))
+		found, err = DiscoverReportPlatforms(dir, "native", strict, mixed)
+		if strict {
+			require.ErrorContains(t, err, "unsupported scan report OS")
+		} else {
+			require.NoError(t, err)
+		}
+		require.Empty(t, found)
+		found, err = DiscoverReportPlatforms(dir, "native", strict, []string{utils.PkgTypeLibrary})
+		require.NoError(t, err)
+		require.Len(t, found, 1)
+	}
+}
+
+func TestLinuxLibraryReportDiscovery(t *testing.T) {
+	const input = `{"SchemaVersion":2,"Metadata":{"OS":{"Family":%q},"ImageConfig":{"os":%q,"architecture":"amd64"}},
+		"Results":[{"Class":"os-pkgs","Vulnerabilities":[{"PkgName":"demo","FixedVersion":%q}]},
+		{"Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[{"PkgName":"example","InstalledVersion":"1.0.0","FixedVersion":"1.0.1"}]}]}`
+	mixed := []string{utils.PkgTypeOS, utils.PkgTypeLibrary}
+	for _, tc := range []struct {
+		name, family, osName, fix string
+		selection                 []string
+		want                      bool
+	}{
+		{"library ignores OS rows", "wolfi", "linux", "1.0.1", []string{utils.PkgTypeLibrary}, true},
+		{"no OS fix", "wolfi", "linux", "", mixed, true},
+		{"needs OS manager", "wolfi", "linux", "1.0.1", mixed, false},
+		{"no Linux evidence", "wolfi", "", "", mixed, false},
+		{"non-Linux config", "debian", "windows", "", mixed, false},
+		{"conflicting Windows family", "windows", "linux", "", mixed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data := fmt.Sprintf(input, tc.family, tc.osName, tc.fix)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "scan.json"), []byte(data), 0o600))
+			for _, strict := range []bool{false, true} {
+				found, err := DiscoverReportPlatforms(dir, "trivy", strict, tc.selection)
+				if strict && !tc.want {
+					require.ErrorContains(t, err, "unsupported scan report OS")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, tc.want, len(found) == 1)
+			}
+		})
+	}
+}

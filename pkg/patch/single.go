@@ -191,6 +191,9 @@ func patchSingleArchImageWithSourceAndUpdates(
 	if err != nil {
 		return nil, err
 	}
+	if !multiPlatform && !opts.DryRun {
+		DisplayBehaviorWarnings(updates, opts.ToolchainPatchLevel)
+	}
 
 	reportHasNoUpdates := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) == 0
 
@@ -513,6 +516,13 @@ func preparePatchUpdates(opts *types.Options, targetPlatform *types.PatchPlatfor
 		if !shouldIncludeLibraryUpdates(pkgTypesList) {
 			updates.LangUpdates = []unversioned.UpdatePackage{}
 		}
+		// Dry runs stop before setupPackageManager. Match the core's bypass for
+		// library-only reports and OS rows without a fix.
+		if opts.DryRun && updates.HasInstallableOSUpdates() {
+			if err := validateReportOS(updates.Metadata.OS); err != nil {
+				return nil, fmt.Errorf("report %s: %w", opts.Report, err)
+			}
+		}
 		log.Debugf("Filtered updates to apply: OS=%d, Lang=%d", len(updates.OSUpdates), len(updates.LangUpdates))
 	}
 	return updates, nil
@@ -790,6 +800,9 @@ func validateReportPlatform(updates *unversioned.UpdateManifest, targetPlatform 
 		return nil
 	}
 
+	if osName := updates.Metadata.ImageOS(); osName != "" && osName != LINUX {
+		return fmt.Errorf("unsupported scan report OS %q; generate the report for the selected platform", osName)
+	}
 	reportArch := strings.TrimSpace(updates.Metadata.Config.Arch)
 	if reportArch == "" {
 		return nil
@@ -1218,7 +1231,7 @@ func populateValidatedManifest(
 		errored[e] = struct{}{}
 	}
 	for _, u := range updates.OSUpdates {
-		if _, bad := errored[u.Name]; !bad {
+		if _, bad := errored[u.Name]; u.FixedVersion != "" && !bad {
 			validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, u)
 		}
 	}

@@ -244,6 +244,12 @@ func TestValidateFrontendReportPlatform(t *testing.T) {
 		wantErr string
 	}{
 		{name: "nil report", target: &ocispecs.Platform{OS: osLinux, Architecture: "amd64"}},
+		{
+			name:    "Windows family without config OS",
+			updates: &unversioned.UpdateManifest{Metadata: unversioned.Metadata{OS: unversioned.OS{Type: "windows"}}},
+			target:  &ocispecs.Platform{OS: osLinux, Architecture: "amd64"},
+			wantErr: `unsupported scan report OS "windows"`,
+		},
 		{name: "report without architecture", updates: &unversioned.UpdateManifest{}},
 		{
 			name: "matching normalized architecture",

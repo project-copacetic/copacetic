@@ -182,17 +182,30 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 		return nil, err
 	}
 
-	// Determine if we need OS-level patching or language-only patching.
-	// Language-only mode applies when the report has lang updates but no OS updates
-	// (common for scratch/distroless/busybox Go binary images).
-	langOnlyMode := updates != nil && len(updates.OSUpdates) == 0 && len(updates.LangUpdates) > 0
+	// Filter out OS updates with empty FixedVersion
+	// before passing to the OS package manager, whose version parser rejects empty strings.
+	var osUpdatesToInstall unversioned.UpdatePackages
+	if updates != nil {
+		for i := range updates.OSUpdates {
+			if updates.OSUpdates[i].FixedVersion != "" {
+				osUpdatesToInstall = append(osUpdatesToInstall, updates.OSUpdates[i])
+			}
+		}
+	}
+
+	// Determine if we need OS-level patching or can skip the OS package manager.
+	// Skip OS setup when a report was supplied with zero installable OS updates
+	// (either language-only updates or all OS rows filtered/unfixed), preserving
+	// currentSuppliedImageState so existing patch layers on re-patched images
+	// are never lost.
+	skipOSManager := updates != nil && len(osUpdatesToInstall) == 0 && (len(updates.LangUpdates) > 0 || len(updates.OSUpdates) > 0)
 
 	var manager pkgmgr.PackageManager
 	var patchedImageState *llb.State
 	var osErrPkgs, langErrPkgs []string
 
-	if langOnlyMode {
-		log.Debug("No OS package updates found; skipping OS package manager setup and proceeding with language updates only.")
+	if skipOSManager {
+		log.Debug("No installable OS package updates found; skipping OS package manager setup and preserving supplied image state.")
 		patchedImageState = languageOnlyStartState(config)
 	} else {
 		// Create package manager helper (requires OS metadata in the report)
@@ -202,8 +215,15 @@ func executePatchCoreWithSourceAnnotations(patchCtx *Context, opts *Options, sou
 			return nil, err
 		}
 
+		osManifest := opts.Updates
+		if updates != nil && len(osUpdatesToInstall) != len(updates.OSUpdates) {
+			copied := *updates
+			copied.OSUpdates = osUpdatesToInstall
+			osManifest = &copied
+		}
+
 		var installErr error
-		patchedImageState, osErrPkgs, installErr = manager.InstallUpdates(ctx, opts.Updates, opts.IgnoreError)
+		patchedImageState, osErrPkgs, installErr = manager.InstallUpdates(ctx, osManifest, opts.IgnoreError)
 		if installErr != nil {
 			trySendError(opts.ErrorChannel, installErr)
 			return nil, installErr
@@ -497,12 +517,12 @@ func addResultAnnotations(result *gwclient.Result, annotations map[string]string
 	}
 }
 
-// getValidatedUpdates extracts validated updates (excluding errored packages).
+// getValidatedUpdates excludes unattempted and errored OS updates.
 func getValidatedUpdates(updates *unversioned.UpdateManifest, errPkgs []string) []unversioned.UpdatePackage {
 	var validatedUpdates []unversioned.UpdatePackage
 	if updates != nil {
 		for _, update := range updates.OSUpdates {
-			if !slices.Contains(errPkgs, update.Name) {
+			if update.FixedVersion != "" && !slices.Contains(errPkgs, update.Name) {
 				validatedUpdates = append(validatedUpdates, update)
 			}
 		}
@@ -570,6 +590,18 @@ func explicitNativeChiselOS(
 	return utils.OSTypeUbuntu, version, true, nil
 }
 
+// validateReportOS checks the metadata needed to select an OS manager without
+// opening a BuildKit connection. Reports with no installable OS rows bypass it.
+func validateReportOS(os unversioned.OS) error {
+	if strings.TrimSpace(os.Type) == "" || strings.TrimSpace(os.Version) == "" {
+		return fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", os.Type, os.Version)
+	}
+	if !buildkit.IsSupportedOSType(os.Type) {
+		return fmt.Errorf("unsupported osType %s specified", os.Type)
+	}
+	return nil
+}
+
 // setupPackageManager creates and configures the appropriate package manager
 // based on the image's operating system.
 func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildkit.Config, opts *Options) (pkgmgr.PackageManager, error) {
@@ -621,8 +653,8 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 	}
 
 	// Use OS information from the vulnerability report
-	if opts.Updates.Metadata.OS.Type == "" || opts.Updates.Metadata.OS.Version == "" {
-		return nil, fmt.Errorf("vulnerability report metadata is incomplete: OS type=%q, version=%q", opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version)
+	if err := validateReportOS(opts.Updates.Metadata.OS); err != nil {
+		return nil, err
 	}
 	return pkgmgr.GetPackageManagerWithOptions(opts.Updates.Metadata.OS.Type, opts.Updates.Metadata.OS.Version, config, opts.WorkingFolder, pkgmgr.PackageManagerOptions{
 		ChiselRelease: opts.ChiselRelease,

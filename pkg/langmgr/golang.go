@@ -132,6 +132,12 @@ func isLessThanGoVersion(v1, v2 string) bool {
 	return semver.Compare(v1, v2) < 0
 }
 
+func nonNewerGoTarget(u *unversioned.UpdatePackage) bool {
+	return u.InstalledVersion != "" && u.FixedVersion != "" &&
+		isValidGoVersion(u.InstalledVersion) && isValidGoVersion(u.FixedVersion) &&
+		!isLessThanGoVersion(u.InstalledVersion, u.FixedVersion)
+}
+
 // filterGoDowngrades drops updates whose reported fixed version is not newer than
 // the installed version. A stale advisory would otherwise downgrade a module that
 // has already been patched. Updates with missing or unparsable versions are kept
@@ -143,9 +149,7 @@ func filterGoDowngrades(updates unversioned.LangUpdatePackages) (unversioned.Lan
 	filtered := make(unversioned.LangUpdatePackages, 0, len(updates))
 	var skipped []string
 	for _, u := range updates {
-		if u.InstalledVersion != "" && u.FixedVersion != "" &&
-			isValidGoVersion(u.InstalledVersion) && isValidGoVersion(u.FixedVersion) &&
-			!isLessThanGoVersion(u.InstalledVersion, u.FixedVersion) {
+		if nonNewerGoTarget(&u) {
 			log.Warnf("Skipping Go module %s: installed version %s is not older than fixed version %s", u.Name, u.InstalledVersion, u.FixedVersion)
 			skipped = append(skipped, u.Name)
 			continue
