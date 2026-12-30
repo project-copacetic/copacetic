@@ -5,6 +5,7 @@ linters:
     - copyloopvar
     - errcheck
     - forcetypeassert
+    - gochecksumtype
     - goconst
     - gocritic
     - godot

@@ -15,6 +15,7 @@ const (
 	OSTypeCBLMariner   = "cbl-mariner"
 	OSTypeAzureLinux   = "azurelinux"
 	OSTypeCentOS       = "centos"
+	OSTypeCentOSStream = "centos-stream"
 	OSTypeOracle       = "oracle"
 	OSTypeRedHat       = "redhat"
 	OSTypeRocky        = "rocky"
@@ -33,6 +34,7 @@ var RPMDistros = []string{
 	OSTypeCBLMariner,
 	OSTypeAzureLinux,
 	OSTypeCentOS,
+	OSTypeCentOSStream,
 	OSTypeOracle,
 	OSTypeRedHat,
 	OSTypeRocky,
@@ -43,6 +45,17 @@ var RPMDistros = []string{
 	OSTypeSLES,
 	OSTypeOpenSUSELeap,
 	OSTypeOpenSUSETW,
+}
+
+// DistributionID keeps lifecycle identities distinct even when the same
+// package manager handles both distributions.
+func DistributionID(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "centos stream", OSTypeCentOSStream:
+		return OSTypeCentOSStream
+	default:
+		return CanonicalOSType(name)
+	}
 }
 
 func CanonicalOSType(osType string) string {

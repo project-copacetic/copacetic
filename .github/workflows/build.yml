@@ -306,6 +306,7 @@ jobs:
         run: |
           set -eu -o pipefail
           . .github/workflows/scripts/buildkitenvs/direct/tcp
+          COPA_LIFECYCLE_TEST_CLI="$PWD/copa" go test ./pkg/patch -run '^TestLifecycleCLI$' -count=1 -v
           gotestsum --format testname --junitfile test-results.xml -- ./test/e2e/plugin --addr="${COPA_BUILDKIT_ADDR}" --copa="$(pwd)/copa" --scanner fake -timeout 0
       - name: Test Summary
         uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2

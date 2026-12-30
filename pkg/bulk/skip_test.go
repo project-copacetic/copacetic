@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -319,7 +320,7 @@ func TestExtractVersionNumber(t *testing.T) {
 func TestCheckReportForVulnerabilities(t *testing.T) {
 	t.Run("function signature", func(t *testing.T) {
 		// Verify the function is callable
-		assert.NotNil(t, checkReportForVulnerabilities)
+		assert.NotNil(t, parsePatchReport)
 	})
 
 	t.Run("plugin report honors pkg-types", func(t *testing.T) {
@@ -333,13 +334,13 @@ func TestCheckReportForVulnerabilities(t *testing.T) {
 		}`
 		require.NoError(t, os.WriteFile(reportPath, []byte(report), 0o600))
 
-		hasVulns, err := checkReportForVulnerabilities(reportPath, "native", "os", "")
+		updates, err := parsePatchReport(reportPath, "native", "os", "", false)
 		require.NoError(t, err)
-		assert.False(t, hasVulns)
+		assert.True(t, updates.Empty())
 
-		hasVulns, err = checkReportForVulnerabilities(reportPath, "native", "os,library", "")
+		updates, err = parsePatchReport(reportPath, "native", "os,library", "", false)
 		require.NoError(t, err)
-		assert.True(t, hasVulns)
+		assert.False(t, updates.Empty())
 	})
 }
 
@@ -663,21 +664,25 @@ func TestEvaluatePatchAction(t *testing.T) {
 				return allTags, nil
 			}
 
-			// Mock checkReportForVulnerabilities
-			oldCheck := checkReportForVulnerabilities
-			defer func() { checkReportForVulnerabilities = oldCheck }()
+			// Mock parsePatchReport
+			oldCheck := parsePatchReport
+			defer func() { parsePatchReport = oldCheck }()
 			checkCalled := false
-			checkReportForVulnerabilities = func(reportPath, scanner, pkgTypes, libraryPatchLevel string) (bool, error) {
+			parsePatchReport = func(reportPath, scanner, pkgTypes, libraryPatchLevel string, _ bool) (*unversioned.UpdateManifest, error) {
 				checkCalled = true
 				if tt.reportError != nil {
-					return false, tt.reportError
+					return nil, tt.reportError
 				}
-				return tt.reportResult, nil
+				updates := &unversioned.UpdateManifest{}
+				if tt.reportResult {
+					updates.OSUpdates = unversioned.UpdatePackages{{Name: "example"}}
+				}
+				return updates, nil
 			}
 
-			result := evaluatePatchAction(tt.repo, tt.baseTag, tt.scanner, tt.reports, "os", "patch")
+			result := evaluatePatchAction(tt.repo, tt.baseTag, tt.scanner, tt.reports, "os", "patch", false)
 
-			assert.Equal(t, tt.expectedSkip, result.ShouldSkip, "ShouldSkip mismatch")
+			assert.Equal(t, tt.expectedSkip, result.CleanReport != nil, "ShouldSkip mismatch")
 			assert.Equal(t, tt.expectedReason, result.Reason, "Reason mismatch")
 			assert.Equal(t, tt.expectedResolved, result.ResolvedTag, "ResolvedTag mismatch")
 

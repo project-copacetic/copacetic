@@ -58,6 +58,7 @@ func patchMultiPlatformImage(
 			var err error
 			platforms, err = buildkit.DiscoverPlatformsWithContext(ctx, image, reportDir, opts.Scanner)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return err
 			}
 		} else {
@@ -99,6 +100,7 @@ func patchMultiPlatformImage(
 			return fmt.Errorf("no platforms provided for image %s", image)
 		}
 
+		platforms = slices.Clone(discoveredPlatforms)
 		if len(opts.Platforms) > 0 {
 			// Filter platforms based on user specification and validate
 			var patchPlatforms []types.PatchPlatform
@@ -122,29 +124,29 @@ func patchMultiPlatformImage(
 				shouldPatchMap[key] = true
 			}
 
-			// Process all platforms, marking which should be patched vs preserved
-			for _, p := range discoveredPlatforms {
-				platformCopy := p
-				key := buildkit.PlatformKey(p.Platform)
-				if shouldPatchMap[key] {
-					// Platform should be patched
-					platformCopy.ReportFile = ""
-					platformCopy.ShouldPreserve = false
-				} else {
-					// Platform should be preserved
-					platformCopy.ShouldPreserve = true
-				}
-				platforms = append(platforms, platformCopy)
+			for i := range platforms {
+				key := buildkit.PlatformKey(platforms[i].Platform)
+				platforms[i].ShouldPreserve = !shouldPatchMap[key]
 			}
 		} else {
-			// Patch supported platforms, retaining any source preservation decisions.
-			for _, p := range discoveredPlatforms {
-				platformCopy := p
-				platformCopy.ReportFile = "" // No vulnerability report, just patch with latest packages
-				platforms = append(platforms, platformCopy)
-			}
-			log.Infof("Patching all available platforms")
+			log.Info("Patching all supported platforms")
 		}
+	}
+
+	// A report matching an index child does not make it patchable. Preserve
+	// unsupported children before either preflight can materialize their layers.
+	hasSupported := false
+	for i := range platforms {
+		p := &platforms[i]
+		supported := isSupportedPatchPlatform(&p.Platform)
+		hasSupported = hasSupported || supported
+		p.ShouldPreserve = p.ShouldPreserve || !supported
+		if reportDir == "" || p.ShouldPreserve {
+			p.ReportFile = ""
+		}
+	}
+	if !hasSupported {
+		return fmt.Errorf("no supported patch platforms found in image %s", image)
 	}
 
 	return patchPreparedMultiPlatformImage(ctx, opts, platforms)
@@ -182,6 +184,7 @@ func patchPreparedMultiPlatformImage(
 		var err error
 		source, err = captureMultiPlatformSource(ctx, image)
 		if err != nil {
+			recordSourceGap(opts, "")
 			return fmt.Errorf("capture source index metadata for %s: %w", image, err)
 		}
 		capturedRoot = source.Current.Descriptor.Digest
@@ -192,10 +195,12 @@ func patchPreparedMultiPlatformImage(
 			key := buildkit.PlatformKey(p.Platform)
 			ref, err := platformSourceReference(source.Current, &p.Platform)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return fmt.Errorf("capture source platform %s: %w", buildkit.FormatPlatform(p.Platform), err)
 			}
 			desc, err := sourcePlatformDescriptor(source.Current, &p.Platform)
 			if err != nil {
+				recordSourceGap(opts, "")
 				return fmt.Errorf("capture source descriptor %s: %w", buildkit.FormatPlatform(p.Platform), err)
 			}
 			sourceImages[key], sourceDescriptors[key] = ref, desc
@@ -205,6 +210,7 @@ func patchPreparedMultiPlatformImage(
 		// immutable remote child, before any platform can publish or move the tag.
 		sourceAnnotations, err = captureSelectedSourceAnnotations(ctx, image, source.local, platforms, sourceImages, sourceDescriptors)
 		if err != nil {
+			recordSourceGap(opts, "")
 			return err
 		}
 	}
@@ -228,10 +234,19 @@ func patchPreparedMultiPlatformImage(
 			input.image = sourceImages[key]
 			input.locator = multiPlatformBaseImageLocator(image, source.Current, sourceImages[key])
 			input.digest = sourceDescriptors[key].Digest
+			if !source.Current.Registry {
+				input.localRoot = capturedRoot
+			}
 			input.annotations = sourceAnnotations[key]
 		}
 		patchInputs[key] = input
 	}
+	// A builder outage during origin validation must not mask an EOL
+	// decision that a verified clean report can establish independently.
+	if err := preflightPlatformLifecycle(ctx, opts, platforms, patchInputs); err != nil {
+		return err
+	}
+
 	if source != nil {
 		if err := preflightPlatformOrigins(ctx, opts, platforms, patchInputs, capturedRoot); err != nil {
 			return err
