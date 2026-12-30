@@ -272,3 +272,23 @@ func TestDotnetRequiresObservedVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestGoBinaryVEXRequiresReadback(t *testing.T) {
+	row := unversioned.UpdatePackage{
+		Type: utils.GoBinary, Name: "example.org/foo", PkgPath: "bin/a",
+		InstalledVersion: "v1.2.0", FixedVersion: "v1.2.1", AdvisoryFixedVersions: "v1.2.1", VulnerabilityID: "TEST-1",
+	}
+	in := &unversioned.UpdateManifest{LangUpdates: unversioned.LangUpdatePackages{row}}
+	out := new(unversioned.UpdateManifest)
+	populateValidatedManifest(out, in, nil, nil, nil)
+	require.Empty(t, out.LangUpdates)
+	proof := unversioned.TargetOutcome{Type: row.Type, Name: row.Name, PkgPath: row.PkgPath, InstalledVersion: row.InstalledVersion, ObservedVersion: "v1.2.2", Status: unversioned.TargetStatusVerified}
+	populateValidatedManifest(out, in, nil, []unversioned.TargetOutcome{proof}, []string{utils.GoBinary})
+	require.Len(t, out.LangUpdates, 1)
+	assert.Equal(t, "v1.2.2", out.LangUpdates[0].FixedVersion)
+	row.PkgPath = "bin/b"
+	in.LangUpdates = append(in.LangUpdates, row)
+	out = new(unversioned.UpdateManifest)
+	populateValidatedManifest(out, in, nil, []unversioned.TargetOutcome{proof}, []string{utils.GoBinary})
+	assert.Empty(t, out.LangUpdates)
+}

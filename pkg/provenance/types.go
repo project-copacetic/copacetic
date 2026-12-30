@@ -54,6 +54,10 @@ type BinaryInfo struct {
 	FileMode string
 	// FileOwner is the uid:gid of the original binary (e.g., "0:0").
 	FileOwner string
+	// Synthetic marks BinaryInfo synthesized from fallback flags (e.g. --go-vcs-url)
+	// rather than observed from `go version -m`, so build-setting parity checks
+	// do not compare guessed defaults against real compiler metadata.
+	Synthetic bool
 }
 
 // RebuildContext contains all information needed for a binary rebuild attempt.

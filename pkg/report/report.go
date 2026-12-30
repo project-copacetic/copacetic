@@ -41,11 +41,17 @@ type packageTypeScanReportParser interface {
 // --library-patch-level: Trivy reports use the default "patch", and plugin reports keep the plugin's
 // own fixed versions.
 func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+	return TryParseScanReportWithToolchain(file, scanner, pkgTypes, libraryPatchLevel, "")
+}
+
+// TryParseScanReportWithToolchain applies a separate version policy to the Go
+// compiler before advisory candidates are discarded by library selection.
+func TryParseScanReportWithToolchain(file, scanner, pkgTypes, libraryPatchLevel, toolchainPatchLevel string) (*unversioned.UpdateManifest, error) {
 	if scanner == "trivy" {
 		if libraryPatchLevel == "" {
 			libraryPatchLevel = utils.PatchTypePatch
 		}
-		manifest, err := defaultParseScanReport(file, pkgTypes, libraryPatchLevel)
+		manifest, err := defaultParseScanReport(file, pkgTypes, libraryPatchLevel, toolchainPatchLevel)
 		if manifest != nil && len(manifest.LangUpdates) > 0 {
 			manifest.LibraryPatchLevel = libraryPatchLevel
 		}
@@ -57,7 +63,7 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 	}
 	filterByPkgTypes(manifest, pkgTypes)
 	if manifest != nil && len(manifest.LangUpdates) > 0 {
-		applyLibraryPatchLevel(manifest.LangUpdates, libraryPatchLevel)
+		applyLibraryPatchLevel(manifest.LangUpdates, libraryPatchLevel, toolchainPatchLevel)
 		manifest.LibraryPatchLevel = libraryPatchLevel
 	}
 	return manifest, nil
@@ -71,7 +77,7 @@ func TryParseScanReport(file, scanner, pkgTypes, libraryPatchLevel string) (*unv
 // row's own advisory. With no explicit level, only packages whose rows list several
 // comma-separated candidates are changed, using the default "patch", since such a
 // value can't be installed as is.
-func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel string) {
+func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLevel, toolchainPatchLevel string) {
 	// Deduplicate advisories by vulnerability ID per package instance so
 	// duplicate scanner rows for the same CVE cannot skew coverage selection.
 	type pkgKey struct{ name, pkgType, installed, pkgPath string }
@@ -132,6 +138,9 @@ func applyLibraryPatchLevel(updates []unversioned.UpdatePackage, libraryPatchLev
 		}
 		fixedVersions := candidates[k]
 		level := libraryPatchLevel
+		if u.Name == "stdlib" && u.Type == utils.GoBinary && toolchainPatchLevel != "" {
+			level = toolchainPatchLevel
+		}
 		if level == "" {
 			if !byPkg[k].hasAlternatives {
 				continue
@@ -208,9 +217,9 @@ func customParseScanReport(file, scanner string) (*unversioned.UpdateManifest, e
 	return updateManifest, nil
 }
 
-func defaultParseScanReport(file, pkgTypes, libraryPatchLevel string) (*unversioned.UpdateManifest, error) {
+func defaultParseScanReport(file, pkgTypes, libraryPatchLevel, toolchainPatchLevel string) (*unversioned.UpdateManifest, error) {
 	allParsers := []ScanReportParser{
-		&TrivyParser{},
+		&TrivyParser{toolchainPatchLevel: toolchainPatchLevel},
 	}
 	for _, parser := range allParsers {
 		var manifest *unversioned.UpdateManifest

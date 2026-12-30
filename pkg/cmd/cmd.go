@@ -66,6 +66,7 @@ type patchArgs struct {
 var patchImage = patch.Patch
 
 func NewPatchCmd() *cobra.Command {
+	const implicitToolchainLevel = "default"
 	ua := patchArgs{}
 	patchCmd := &cobra.Command{
 		Use:   "patch",
@@ -74,10 +75,32 @@ func NewPatchCmd() *cobra.Command {
 copa patch -i example.com/acme/app:1.0 --input-oci-layout ./input-layout --oci-dir ./patched-layout (OCI Layout Input)
 copa patch --config copa-bulk-config.yaml --push (Bulk Image Patching)
 copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/stakater/charts --chart-registry oci://ghcr.io/myorg/charts --push (Single Chart Patching)`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			// Validate library patch level
 			if err := validateLibraryPatchLevel(ua.libraryPatchLevel, ua.pkgTypes); err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("toolchain-patch-level") {
+				// pflag leaves a space-separated optional value in args. Never
+				// reinterpret an explicit pin or a positional after the -- delimiter.
+				if ua.toolchainPatchLevel == implicitToolchainLevel {
+					ua.toolchainPatchLevel = utils.PatchTypePatch
+					if len(args) == 1 && cmd.ArgsLenAtDash() != 0 {
+						ua.toolchainPatchLevel = args[0]
+						args = nil
+					}
+				}
+				if err := cobra.NoArgs(cmd, args); err != nil {
+					return err
+				}
+				switch ua.toolchainPatchLevel {
+				case utils.PatchTypePatch, utils.PatchTypeMinor, utils.PatchTypeMajor:
+				default:
+					return fmt.Errorf("invalid toolchain patch level %q", ua.toolchainPatchLevel)
+				}
+				if !strings.Contains(ua.pkgTypes, utils.PkgTypeLibrary) {
+					return errors.New("--toolchain-patch-level can only be used when 'library' is included in --pkg-types")
+				}
 			}
 			// Leave the level empty when the flag isn't set, so plugin reports keep their own fixed versions.
 			if !cmd.Flags().Changed("library-patch-level") {
@@ -258,9 +281,9 @@ copa patch --chart reloader --chart-version 1.2.1 --chart-repo oci://ghcr.io/sta
 				"Only applicable when 'library' is included in --pkg-types. Defaults to 'patch'")
 		flags.StringVar(&ua.toolchainPatchLevel, "toolchain-patch-level", "",
 			"[EXPERIMENTAL] Upgrade the language toolchain (e.g., Go compiler) to fix stdlib vulnerabilities. "+
-				"Values: 'patch' (e.g., 1.23.0 -> 1.23.latest), 'minor' (e.g., 1.23 -> 1.25), 'major'. "+
+				"Values: 'patch' (default when enabled, e.g., 1.23.0 -> 1.23.latest), 'minor' (e.g., 1.23 -> 1.25), 'major'. "+
 				"Currently supported for Go only. Requires 'library' in --pkg-types")
-		flags.Lookup("toolchain-patch-level").NoOptDefVal = utils.PatchTypePatch
+		flags.Lookup("toolchain-patch-level").NoOptDefVal = implicitToolchainLevel
 		flags.StringVar(&ua.goVCSURL, "go-vcs-url", "",
 			"[EXPERIMENTAL] Override Go source repository and ref for binary rebuilds. Format: 'https://github.com/org/repo@ref'")
 	} else {

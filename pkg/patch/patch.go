@@ -345,7 +345,7 @@ func patchWithContext(ctx context.Context, opts *types.Options) error {
 	log.Debugf("Using report file: %s", reportPath)
 	var parsedUpdates *unversioned.UpdateManifest
 	if len(targetPlatforms) == 0 || opts.OCISource != nil {
-		parsedUpdates, err = report.TryParseScanReport(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel)
+		parsedUpdates, err = report.TryParseScanReportWithToolchain(reportPath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel, opts.ToolchainPatchLevel)
 		if err != nil {
 			return err
 		}
@@ -435,7 +435,7 @@ func dryRunReportDir(ctx context.Context, opts *types.Options, reportDir string)
 			continue
 		}
 		filePath := filepath.Join(reportDir, entry.Name())
-		parsedUpdates, parseErr := report.TryParseScanReport(filePath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel)
+		parsedUpdates, parseErr := report.TryParseScanReportWithToolchain(filePath, opts.Scanner, pkgTypes, opts.LibraryPatchLevel, opts.ToolchainPatchLevel)
 		if parseErr != nil {
 			return fmt.Errorf("error parsing report %s: %w", filePath, parseErr)
 		}

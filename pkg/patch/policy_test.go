@@ -133,7 +133,7 @@ func TestEvaluateBehaviorWarnings_ArbitraryPackageAdvisoryAndCWEFallback(t *test
 func TestBuildPatchPlan_StdlibAndEmptyType(t *testing.T) {
 	manifest := &unversioned.UpdateManifest{
 		LangUpdates: unversioned.LangUpdatePackages{
-			{Name: "stdlib", Type: utils.GoBinary, Class: utils.LangPackages, InstalledVersion: "1.21.5", FixedVersion: "1.21.13", VulnerabilityID: "CVE-2024-0001"},
+			{Name: "stdlib", Type: utils.GoBinary, PkgPath: "bin/app", Class: utils.LangPackages, InstalledVersion: "1.21.5", FixedVersion: "1.21.13", VulnerabilityID: "CVE-2024-0001"},
 			{Name: "mystery", Type: "", Class: utils.LangPackages, InstalledVersion: "1.0.0", FixedVersion: "1.0.1", VulnerabilityID: "CVE-2024-0002"},
 		},
 	}
@@ -223,6 +223,9 @@ func TestBuildPatchPlan_SkipsIneligibleDotnetPaths(t *testing.T) {
 
 func TestPreviewSkipsIneligiblePathsWithoutWarnings(t *testing.T) {
 	for _, tc := range []struct{ kind, path, status string }{
+		{utils.GoBinary, "", "skipped"},
+		{utils.GoBinary, "bin/../app", "skipped"},
+		{utils.GoBinary, "bin/app", "planned"},
 		{utils.NodePackages, "app/package.json", "skipped"},
 		{utils.NodePackages, "app/node_modules/other/dist/compiled/demo/package.json", "skipped"},
 		{utils.NodePackages, "app/node_modules/demo/package.json", "planned"},

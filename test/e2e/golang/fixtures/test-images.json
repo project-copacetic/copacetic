@@ -7,7 +7,7 @@
     "skipMainModule": true,
     "expectedBinaryCount": 1,
     "binaryPaths": ["/coredns"],
-    "libraryPatchLevel": "minor"
+    "libraryPatchLevel": "patch"
   },
   {
     "image": "docker.io/prom/pushgateway",

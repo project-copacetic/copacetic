@@ -74,7 +74,7 @@ func BuildPatchPlan(image, platform string, manifest *unversioned.UpdateManifest
 			case c == utils.LangPackages && !langmgr.EligibleLibraryTarget(u):
 				status = planStatusSkipped
 				target = ""
-			case c == utils.LangPackages && (u.Type == utils.GoBinary || u.Type == utils.GoModules) && u.Name == "stdlib" && toolchainPatchLevel == "":
+			case c == utils.LangPackages && u.Name == "stdlib" && (u.Type == utils.GoModules || (u.Type == utils.GoBinary && toolchainPatchLevel == "")):
 				// Go stdlib patching requires explicit --toolchain-patch-level opt-in.
 				status = planStatusSkipped
 				target = ""
