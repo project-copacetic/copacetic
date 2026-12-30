@@ -558,6 +558,59 @@ func TestNpmCheckJS(t *testing.T) {
 		assert.Equal(t, map[string]string{"node_modules/b": "accept"}, got)
 	})
 
+	t.Run("native bindings including symlinks cannot disappear", func(t *testing.T) {
+		for _, link := range []bool{false, true} {
+			tr := newTree(t)
+			tr.pkg("app/node_modules/a", `{"name":"a","version":"1.0.0"}`)
+			dir := filepath.Join(tr.root, "app/node_modules/a")
+			file := filepath.Join(dir, "addon.node")
+			if link {
+				require.NoError(t, os.Symlink("package.json", file))
+			} else {
+				require.NoError(t, os.WriteFile(file, []byte("fixture"), 0o600))
+			}
+			_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+			require.Error(t, err)
+			require.Contains(t, out, "installed native addon would be removed")
+		}
+	})
+
+	t.Run("dangling documentation links do not mask native binding checks", func(t *testing.T) {
+		tr := newTree(t)
+		dir := filepath.Join(tr.root, "app/node_modules/a")
+		require.NoError(t, os.Symlink("docs/README.md", filepath.Join(dir, "README.md")))
+		plan := tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`)
+		got, out, err := tr.check(env.semver, plan)
+		require.NoError(t, err, out)
+		require.Equal(t, "accept", got["node_modules/a"])
+
+		require.NoError(t, os.Symlink("missing.bin", filepath.Join(dir, "addon.node")))
+		_, out, err = tr.check(env.semver, plan)
+		require.Error(t, err)
+		require.Contains(t, out, "addon.node")
+	})
+
+	t.Run("linked native directories are not traversed or silently removed", func(t *testing.T) {
+		tr := newTree(t)
+		dir := filepath.Join(tr.root, "app/node_modules/a")
+		cache := filepath.Join(tr.root, "app/node_modules/native-cache")
+		require.NoError(t, os.Mkdir(cache, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(cache, "addon.node"), []byte("fixture"), 0o600))
+		require.NoError(t, os.Symlink("../native-cache", filepath.Join(dir, "build")))
+		_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+		require.Error(t, err)
+		require.Contains(t, out, "cannot verify native bindings through directory symlink")
+	})
+
+	t.Run("nested dependencies own their directory symlinks", func(t *testing.T) {
+		tr := newTree(t)
+		tr.pkg("app/node_modules/a/node_modules/child", `{"name":"child","version":"1.0.0"}`)
+		require.NoError(t, os.Symlink(".", filepath.Join(tr.root, "app/node_modules/a/node_modules/child/build")))
+		got, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `{"name":"a","version":"1.0.1"}`))
+		require.NoError(t, err, out)
+		require.Equal(t, "accept", got["node_modules/a"])
+	})
+
 	t.Run("malformed staged package.json is an error", func(t *testing.T) {
 		tr := newTree(t)
 		_, out, err := tr.check(env.semver, tr.stage("a", "node_modules/a", `not json`))

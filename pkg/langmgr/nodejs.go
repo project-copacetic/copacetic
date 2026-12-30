@@ -396,6 +396,7 @@ func (nm *nodejsManager) InstallUpdates(
 		log.Warn("No valid Node.js update packages to apply.")
 		return currentState, errPkgsReported, nil
 	}
+	warnRegistryReleases(ctx, utils.NodePackages, updatesToAttempt)
 	log.Debugf("Attempting to update latest unique npm packages: %v", updatesToAttempt)
 
 	// Perform the upgrade. The replace steps record in report the packages they left at
