@@ -64,6 +64,14 @@ VERSION_ID="8"`,
 			wantVersion: "8",
 		},
 		{
+			name: "CentOS Stream",
+			osRelease: `NAME="CentOS Stream"
+ID=centos
+VERSION_ID="9"`,
+			wantType:    "centos-stream",
+			wantVersion: "9",
+		},
+		{
 			name: "CBL-Mariner",
 			osRelease: `NAME="CBL-Mariner/Linux"
 VERSION_ID="2.0"`,

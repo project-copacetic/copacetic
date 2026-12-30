@@ -1,6 +1,7 @@
 package patch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	copachisel "github.com/project-copacetic/copacetic/pkg/chisel"
 	"github.com/project-copacetic/copacetic/pkg/common"
 	"github.com/project-copacetic/copacetic/pkg/langmgr"
+	"github.com/project-copacetic/copacetic/pkg/lifecycle"
 	"github.com/project-copacetic/copacetic/pkg/ocilayout"
 	"github.com/project-copacetic/copacetic/pkg/pkgmgr"
 	"github.com/project-copacetic/copacetic/pkg/types"
@@ -38,7 +40,7 @@ type Options struct {
 	// while content is read through ImageName. Empty means ImageName.
 	BaseImageLocator string
 	// ExpectedSourceDigest is the captured child-manifest digest that the
-	// BuildKit resolution must match on a first multi-platform patch.
+	// BuildKit resolution must match, independently of any recorded base.
 	ExpectedSourceDigest digest.Digest
 	// RequireBaseManifest omits unverified lineage on older re-patched
 	// multi-platform children rather than publishing a top-level index digest as
@@ -66,7 +68,9 @@ type Options struct {
 	GoVCSURL            string
 
 	// EOL configuration
-	ExitOnEOL bool
+	ExitOnEOL        bool
+	lifecycleChecked bool // CLI preflight already handled policy.
+	eolAPIBaseURL    string
 }
 
 // Result contains the result of the core patching operation.
@@ -390,6 +394,15 @@ func initializePatchConfig(ctx context.Context, c gwclient.Client, opts *Options
 }
 
 func sourceLineageForPatch(config *buildkit.Config, opts *Options) (*types.SourceLineage, error) {
+	// On a re-patch SourceLineage describes the original base, not the
+	// supplied child. Check the latter against the lifecycle selection even
+	// when recovery of the recorded base succeeded.
+	if opts.lifecycleChecked && opts.RequireBaseManifest && config != nil && config.SuppliedImage != "" {
+		_, supplied, _ := strings.Cut(config.SuppliedImage, "@")
+		if supplied != opts.ExpectedSourceDigest.String() {
+			return nil, fmt.Errorf("BuildKit source does not match captured source manifest: expected %q, resolved %q", opts.ExpectedSourceDigest, supplied)
+		}
+	}
 	if opts.RequireBaseManifest && (config == nil || config.PatchedConfigData == nil) && !isUnverifiedLegacyFallback(config) {
 		var resolved digest.Digest
 		if config != nil && config.SourceLineage.Valid() {
@@ -596,8 +609,8 @@ func setupPackageManager(ctx context.Context, c gwclient.Client, config *buildki
 		// Local and Git release overrides do not encode an Ubuntu version. The
 		// native Chisel flow validates and materializes those definitions later,
 		// so only run the EOL lookup when a concrete version is available.
-		if osVersion != "" {
-			isEOL, eolDate, checkErr := utils.CheckEOSL(osType, osVersion)
+		if !opts.lifecycleChecked && osVersion != "" {
+			isEOL, eolDate, checkErr := lifecycle.CheckEOSL(cmp.Or(opts.eolAPIBaseURL, utils.GetEOLAPIBaseURL()), osType, osVersion)
 			if checkErr != nil {
 				log.Warnf("Failed to check EOL status for %s %s: %v. Patch attempt will proceed.", osType, osVersion, checkErr)
 			} else if isEOL {

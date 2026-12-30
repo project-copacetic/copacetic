@@ -10,6 +10,7 @@ import (
 	"github.com/project-copacetic/copacetic/pkg/buildkit"
 	"github.com/project-copacetic/copacetic/pkg/types"
 	"github.com/project-copacetic/copacetic/pkg/utils"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
@@ -94,7 +95,12 @@ This command produces a build context with the patch diff layer and a Dockerfile
 				LibraryPatchLevel: ga.libraryPatchLevel,
 				Progress:          progressui.DisplayMode(ga.progress),
 			}
-			return runGenerate(context.Background(), opts)
+			err := runGenerate(context.Background(), opts)
+			if types.IsNoUpdates(err) {
+				log.Info("Image is already up-to-date. No packages to upgrade.")
+				return nil
+			}
+			return err
 		},
 	}
 

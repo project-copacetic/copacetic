@@ -40,6 +40,7 @@ const sidebars = {
         'custom-address',
         'output',
         'scanner-plugins',
+        'lifecycle',
         'bulk-image-patching',
         'chiseled-images',
         "multiplatform-patching",

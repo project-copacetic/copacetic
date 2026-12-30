@@ -1,7 +1,10 @@
 package generate
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -39,6 +42,35 @@ func TestNewGenerateCmdLibraryPatchLevel(t *testing.T) {
 			require.NoError(t, cmd.Execute())
 			require.NotNil(t, got)
 			assert.Equal(t, tt.want, got.LibraryPatchLevel)
+		})
+	}
+}
+
+func TestGenerateCommandNoUpdates(t *testing.T) {
+	old := runGenerate
+	t.Cleanup(func() { runGenerate = old })
+	failure := errors.New("failed to generate context")
+	for _, tc := range []struct {
+		name         string
+		result, want error
+	}{
+		{"up to date", types.ErrNoUpdatesFound, nil},
+		{"wrapped", fmt.Errorf("install: %w", types.ErrNoUpdatesFound), nil},
+		{"mixed", errors.Join(types.ErrNoUpdatesFound, failure), failure},
+		{"failed", failure, failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runGenerate = func(context.Context, *types.Options) error { return tc.result }
+			cmd := NewGenerateCmd()
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs([]string{"-i", "alpine:3.18", "--output-context", filepath.Join(t.TempDir(), "context.tar")})
+			err := cmd.Execute()
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				require.Empty(t, output.String(), "Cobra should not render a no-op as an error")
+			}
 		})
 	}
 }

@@ -13,6 +13,10 @@
 
 For more details and how to get started, please refer to [full documentation](https://project-copacetic.github.io/copacetic/).
 
+## Software lifecycle checks
+
+`--exit-on-eol` checks the OS even with a clean scanner report. Report-driven patches make no lifecycle requests by default. Use `--lifecycle` or `--lifecycle-output PATH` to opt into advisory package inventory, separately from VEX. See [software lifecycle checks](./website/docs/lifecycle.md).
+
 ## Ubuntu Chiseled images
 
 Copa supports both apt-less Ubuntu images that retain a full
