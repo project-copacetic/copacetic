@@ -100,7 +100,15 @@ Update only packages with known vulnerabilities:
    trivy image --vuln-type os --ignore-unfixed -f json -o nginx-report.json $IMAGE
    ```
 
-2. Patch using the vulnerability report:
+2. (Optional) Preview the planned updates without modifying the image using `--dry-run`:
+
+   ```bash
+   copa patch -r nginx-report.json -i $IMAGE --dry-run
+   ```
+
+   Copa shows a summary in a terminal. Redirect stdout (`> plan.json`) for JSON: one object for a report file or an array for a report directory. The [preview](./app-level-patching.md#previewing-a-patch-plan-with---dry-run) uses the report without checking the remote image, so a planned update is not a verified fix.
+
+3. Patch using the vulnerability report:
 
    ```bash
    copa patch -r nginx-report.json -i $IMAGE
